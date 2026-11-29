@@ -5741,12 +5741,18 @@ mod tests {
             // When `templates/` identity lookup fails, catalog listing keeps known-classified
             // entries (root-level characters and explicit `templates/` entries) while omitting
             // uncertain subdirectories, and per-request template guards stay fail-closed.
+            let root_hero = store
+                .create_sheet_from_template("templates/MPMB-2024-Blank.pdf", "RootHero")
+                .unwrap();
+            assert_eq!(root_hero.path, "RootHero.pdf");
+            assert!(!root_hero.is_template);
+
             let tpl_id_guard = fail_file_identity_for_path(canon_dir.join("templates"));
             let degraded = store.list_sheets().unwrap();
             assert!(
                 degraded
                     .iter()
-                    .any(|s| s.path == "PostPublishOk.pdf" && !s.is_template),
+                    .any(|s| s.path == "RootHero.pdf" && !s.is_template),
                 "root character sheet must remain visible in degraded listing: {degraded:?}"
             );
             assert!(
