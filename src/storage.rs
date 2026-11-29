@@ -5746,7 +5746,7 @@ mod tests {
             assert!(
                 degraded
                     .iter()
-                    .any(|s| s.path == "AliasOwner.pdf" && !s.is_template),
+                    .any(|s| s.path == "PostPublishOk.pdf" && !s.is_template),
                 "root character sheet must remain visible in degraded listing: {degraded:?}"
             );
             assert!(
