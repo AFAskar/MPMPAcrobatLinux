@@ -1266,7 +1266,9 @@ PWA_HARNESS = textwrap.dedent(
 
       // 24: Prompt recovery when WS is unavailable and server restarts (srv-9-live -> srv-10-no-ws):
       // 24a: Mismatched HTTP 202 triggers fresh session read which discovers and opens srv-10's prompt.
+      wsLive.close();
       wsLive.onclose();
+      assert.equal(wsLive.readyState, MockWebSocket.CLOSED);
       assert.equal(appState.wsConnected, false);
       let recoveryStateReads = 0;
       fetchHandler = async (path) => {
@@ -1337,10 +1339,29 @@ PWA_HARNESS = textwrap.dedent(
         }),
         false,
       );
-      // WS reconnects and delivers authoritative state from `srv-11-ws` before recovery read returns.
+      // WS reconnects on a NEW replacement socket and delivers authoritative state from
+      // `srv-11-ws` before the recovery read returns.
       connectWs();
       const wsRecovered = sockets[sockets.length - 1];
+      assert.notEqual(wsRecovered, wsLive, 'reconnect must create a replacement WebSocket');
+      assert.equal(appState.ws, wsRecovered, 'replacement socket must become active appState.ws');
       wsRecovered.readyState = MockWebSocket.OPEN;
+      // Stale events on the retired socket must be ignored once replaced.
+      wsLive.onmessage({
+        data: JSON.stringify({
+          type: 'state_updated',
+          state: {
+            open: true,
+            path: 'StaleSocket.pdf',
+            serverInstanceId: 'srv-99-stale-sock',
+            sessionId: 'srv-99-s1',
+            stateSeq: 1,
+            revision: 1,
+            fields: [],
+          },
+        }),
+      });
+      assert.notEqual(appState.lastServerInstanceId, 'srv-99-stale-sock');
       wsRecovered.onmessage({
         data: JSON.stringify({
           type: 'state_updated',
@@ -1438,6 +1459,195 @@ PWA_HARNESS = textwrap.dedent(
         'banner must inform the user they can retry',
       );
       closeNewCharModal(false);
+
+      // 26: Adopting a new server via a busy snapshot must immediately invalidate the
+      // retired server's displayed sheet AND refresh the full session when the prompt clears
+      // (e.g. another client answered and startup failed with clear + error, no full state),
+      // while same-server dialogs preserve the current sheet.
+      assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
+      // Same-server dialog keeps the displayed sheet intact.
+      wsRecovered.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_requested',
+          interaction: {
+            id: 'srv-11-int-same',
+            serverInstanceId: 'srv-11-ws',
+            stateSeq: 5,
+            kind: 'alert',
+            request: { cTitle: 'Same Server', cMsg: 'Keep sheet' },
+          },
+        }),
+      });
+      assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
+      wsRecovered.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_cleared',
+          id: 'srv-11-int-same',
+          serverInstanceId: 'srv-11-ws',
+        }),
+      });
+      assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
+
+      // Server restarts from `srv-11-ws` to `srv-12-busy` waiting on a startup dialog.
+      wsRecovered.close();
+      wsRecovered.onclose();
+      assert.equal(wsRecovered.readyState, MockWebSocket.CLOSED);
+      let postClearRefreshes = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          postClearRefreshes += 1;
+          if (postClearRefreshes === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-12-busy',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-12-int-1',
+                serverInstanceId: 'srv-12-busy',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Startup Prompt', cMsg: 'Busy on restart' },
+              },
+            });
+          }
+          if (postClearRefreshes === 2) {
+            // Startup is still finishing right when `interaction_cleared` fires.
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-12-busy',
+              stateSeq: 1,
+              activeInteraction: null,
+            });
+          }
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-12-busy',
+            sessionId: 'srv-12-s1',
+            stateSeq: 2,
+            path: 'RecoveredAfterClear.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      assert.equal(appState.lastServerInstanceId, 'srv-12-busy');
+      assert.equal(
+        appState.sheet,
+        null,
+        'retiring srv-11-ws via busy snapshot must invalidate retired sheet immediately',
+      );
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-12-int-1');
+      // Another client answers and startup fails: server sends interaction_cleared, then error
+      // with no state_updated broadcast.
+      connectWs();
+      const wsBusy = sockets[sockets.length - 1];
+      assert.notEqual(wsBusy, wsRecovered);
+      assert.equal(appState.ws, wsBusy);
+      wsBusy.readyState = MockWebSocket.OPEN;
+      wsBusy.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_cleared',
+          id: 'srv-12-int-1',
+          serverInstanceId: 'srv-12-busy',
+        }),
+      });
+      await flushMicrotasks();
+      assert.equal(
+        postClearRefreshes,
+        2,
+        'clearing a startup prompt after busy-snapshot instance adoption must refresh full session',
+      );
+      assert.equal(
+        appState.sheet,
+        null,
+        'still-busy post-clear refresh must keep sheet null until startup finishes',
+      );
+      wsBusy.onmessage({
+        data: JSON.stringify({
+          type: 'error',
+          message: 'startup script failed',
+        }),
+      });
+      await flushMicrotasks();
+      assert.equal(
+        postClearRefreshes,
+        3,
+        'startup error without state_updated while pending session refresh must fetch final state',
+      );
+      assert.equal(
+        appState.sheet && appState.sheet.path,
+        'RecoveredAfterClear.pdf',
+        'post-error refresh must populate the live server session',
+      );
+
+      // 27: A 409 interaction_required carrying an unverified restarted server's prompt
+      // must keep the New Character draft open and show a neutral checking message (NOT claim
+      // the blocking dialog already closed) at BOTH create and open sites while triggering
+      // recovery without retiring WS.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'Vex Draft';
+      let unverifiedRecoveryCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new' || path === '/api/session/open') {
+          return jsonResp(
+            {
+              error: 'active interaction',
+              status: 'interaction_required',
+              interaction: {
+                id: 'srv-13-int-1',
+                serverInstanceId: 'srv-13-unverified',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Live Prompt', cMsg: 'Unverified new server' },
+              },
+            },
+            409,
+          );
+        }
+        if (path === '/api/session/state') {
+          unverifiedRecoveryCalls += 1;
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-12-busy',
+            sessionId: 'srv-12-s1',
+            stateSeq: 2,
+            path: 'RecoveredAfterClear.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'Vex Draft');
+      await flushMicrotasks();
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'Vex Draft');
+      assert.equal(unverifiedRecoveryCalls, 1);
+      assert.equal(appState.lastServerInstanceId, 'srv-12-busy');
+      assert.equal(appState.retiredServerInstanceIds.has('srv-12-busy'), false);
+      assert.doesNotMatch(
+        element('banner').textContent,
+        /already closed/i,
+        'unverified restarted-server 409 on create must NOT falsely claim the blocking dialog already closed',
+      );
+      assert.match(element('banner').textContent, /checking server session/i);
+      closeNewCharModal(false);
+
+      await openSheet('RecoveredAfterClear.pdf');
+      await flushMicrotasks();
+      assert.equal(unverifiedRecoveryCalls, 2);
+      assert.equal(appState.lastServerInstanceId, 'srv-12-busy');
+      assert.equal(appState.retiredServerInstanceIds.has('srv-12-busy'), false);
+      assert.doesNotMatch(
+        element('banner').textContent,
+        /already closed/i,
+        'unverified restarted-server 409 on open must NOT falsely claim the blocking dialog already closed',
+      );
+      assert.match(element('banner').textContent, /checking server session/i);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {

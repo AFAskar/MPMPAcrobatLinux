@@ -17,6 +17,7 @@
     retiredServerInstanceIds: new Set(),
     authoritativeEpoch: 0,
     wsAuthoritativeInstanceId: null,
+    pendingSessionRefreshInstanceId: null,
     lastStateSeq: 0,
     sessionFetchSeq: 0,
     appliedSessionFetchSeq: 0,
@@ -221,6 +222,14 @@
           window.open(msg.url, '_blank', 'noopener');
         } else if (msg.type === 'error' && msg.message) {
           showBanner(msg.message, 'err', 6000);
+          if (
+            appState.pendingSessionRefreshInstanceId &&
+            !appState.activeInteraction &&
+            appState.pendingSessionRefreshInstanceId === appState.lastServerInstanceId
+          ) {
+            appState.pendingSessionRefreshInstanceId = null;
+            refreshSession();
+          }
         }
       } catch (_) {}
     };
@@ -314,6 +323,15 @@
     if (switchingInstance) {
       appState.retiredServerInstanceIds.add(appState.lastServerInstanceId);
       appState.lastStateSeq = 0;
+      appState.pendingSessionRefreshInstanceId = null;
+      // Invalidate any displayed sheet belonging to the retired server so it
+      // can never stay on screen if the new server is initially busy or errors.
+      if (appState.sheet) {
+        closeFieldModal();
+        appState.sheet = null;
+        renderTopbar();
+        renderPlay();
+      }
     }
     if (appState.activeInteraction) {
       const activeInst = interactionServerInst(appState.activeInteraction);
@@ -322,7 +340,7 @@
           return false;
         }
         appState.retiredServerInstanceIds.add(activeInst);
-        closeAcrobatModal();
+        closeAcrobatModal(null, null, { suppressSessionRefresh: true });
       }
     }
     appState.lastServerInstanceId = inst;
@@ -382,6 +400,9 @@
         appState.git = state.git;
         renderGit();
       }
+      if (!appState.sheet && (appState.lastServerInstanceId || nextServerInst)) {
+        appState.pendingSessionRefreshInstanceId = appState.lastServerInstanceId || nextServerInst;
+      }
       if (state.activeInteraction) {
         openAcrobatInteraction(state.activeInteraction, {
           allowAdoptNewInstance,
@@ -401,6 +422,7 @@
       if (typeof state.stateSeq === 'number') {
         appState.lastStateSeq = state.stateSeq;
       }
+      appState.pendingSessionRefreshInstanceId = null;
       closeFieldModal();
       appState.sheet = null;
       if (state.git) appState.git = state.git;
@@ -417,7 +439,7 @@
             (interSeq === null ||
               (typeof state.stateSeq === 'number' && state.stateSeq > interSeq)));
         if (stateNewerThanInteraction) {
-          closeAcrobatModal();
+          closeAcrobatModal(null, null, { suppressSessionRefresh: true });
         }
       }
       renderTopbar();
@@ -448,6 +470,7 @@
     if (typeof state.stateSeq === 'number') {
       appState.lastStateSeq = state.stateSeq;
     }
+    appState.pendingSessionRefreshInstanceId = null;
     const sessionChanged = prevPath !== state.path || prevSessionId !== nextSessionId;
     if (sessionChanged) {
       closeFieldModal();
@@ -489,7 +512,7 @@
           (interSeq === null ||
             (typeof state.stateSeq === 'number' && state.stateSeq > interSeq)));
       if (stateNewerThanInteraction) {
-        closeAcrobatModal();
+        closeAcrobatModal(null, null, { suppressSessionRefresh: true });
       }
     }
     const sheetTabActive = $('tab-sheet').classList.contains('active');
@@ -1158,6 +1181,16 @@
     appState.retiredInteractionKeys.add(`${inst}:${id}`);
   }
 
+  function isUnverifiedServerInstanceInteraction(interaction) {
+    const nextInst = interactionServerInst(interaction);
+    return Boolean(
+      nextInst &&
+      !appState.retiredServerInstanceIds.has(nextInst) &&
+      appState.lastServerInstanceId &&
+      nextInst !== appState.lastServerInstanceId,
+    );
+  }
+
   function openAcrobatInteraction(
     interaction,
     { allowAdoptNewInstance = true, fromWs = false, fromStateSnapshot = false } = {},
@@ -1214,6 +1247,9 @@
     // state response from the old server can arrive and retire the new one.
     if (!adoptServerInstance(nextInst, { allowAdoptNewInstance, fromWs })) {
       return false;
+    }
+    if (!appState.sheet && (appState.lastServerInstanceId || nextInst)) {
+      appState.pendingSessionRefreshInstanceId = appState.lastServerInstanceId || nextInst;
     }
     if (appState.activeInteraction) {
       retireInteraction(appState.activeInteraction.id, appState.activeInteraction.serverInstanceId);
@@ -1574,7 +1610,11 @@
     return true;
   }
 
-  function closeAcrobatModal(clearedId = null, clearedServerInstanceId = null) {
+  function closeAcrobatModal(
+    clearedId = null,
+    clearedServerInstanceId = null,
+    { suppressSessionRefresh = false } = {}
+  ) {
     if (clearedId) {
       const clearedKey = interactionKey({
         id: clearedId,
@@ -1602,6 +1642,14 @@
     $('acrobat-modal').classList.add('hidden');
     appState.activeInteraction = null;
     appState.suppressNextBlurSubmit = false;
+    if (
+      !suppressSessionRefresh &&
+      appState.pendingSessionRefreshInstanceId &&
+      appState.pendingSessionRefreshInstanceId === appState.lastServerInstanceId
+    ) {
+      appState.pendingSessionRefreshInstanceId = null;
+      refreshSession();
+    }
   }
 
   $('am-close').addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
@@ -1640,7 +1688,9 @@
         retireInteraction(interId, interServerId);
         openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
       } else {
-        closeAcrobatModal(interId, interServerId);
+        closeAcrobatModal(interId, interServerId, {
+          suppressSessionRefresh: Boolean(res && res.state),
+        });
         if (res.state) {
           const switchedToNewSession = Boolean(
             res.state.open && (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
@@ -1879,10 +1929,13 @@
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {
+        const unverifiedInstance = isUnverifiedServerInstanceInteraction(err.data.interaction);
         const opened = openAcrobatInteraction(err.data.interaction, { allowAdoptNewInstance: false });
         if (opened) {
           closeNewCharModal(false, modalInstance);
           showBanner('Finish or cancel the active dialog before creating a new character', 'warn', 5000);
+        } else if (unverifiedInstance) {
+          showBanner('Checking server session for an active dialog…', 'warn', 5000);
         } else {
           showBanner('The blocking dialog has already closed — you can retry creating this character', 'warn', 5000);
         }
@@ -2070,11 +2123,14 @@
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {
+        const unverifiedInstance = isUnverifiedServerInstanceInteraction(err.data.interaction);
         const opened = openAcrobatInteraction(err.data.interaction, { allowAdoptNewInstance: false });
         showBanner(
           opened
             ? 'Finish or cancel the active dialog before switching sheets'
-            : 'The blocking dialog has already closed — you can retry opening this sheet',
+            : unverifiedInstance
+              ? 'Checking server session for an active dialog…'
+              : 'The blocking dialog has already closed — you can retry opening this sheet',
           'warn',
           5000,
         );

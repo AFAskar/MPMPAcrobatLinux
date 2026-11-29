@@ -497,9 +497,9 @@ impl SheetStore {
 
     pub fn list_sheets(&self) -> Result<Vec<SheetEntry>> {
         let _guard = self.lock.lock().unwrap();
-        let template_dir_ids = collect_template_dir_ids(&self.root)?;
+        let template_scan = collect_template_dir_ids_best_effort(&self.root)?;
         let mut out = Vec::new();
-        collect_pdfs(&self.root, &self.root, &template_dir_ids, None, &mut out)?;
+        collect_pdfs(&self.root, &self.root, &template_scan, None, &mut out)?;
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     }
@@ -2731,10 +2731,19 @@ pub fn write_file_atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+struct TemplateDirIdScan {
+    ids: Vec<FileId>,
+    /// Set when an existing top-level `templates` directory's file identity could
+    /// not be determined. Non-`templates` top-level directories cannot have their
+    /// alias status disproved in that case, so listing skips and warns on them
+    /// while still returning root-level sheets and explicit `templates/` entries.
+    indeterminate: bool,
+}
+
 fn collect_pdfs(
     root: &Path,
     dir: &Path,
-    template_dir_ids: &[FileId],
+    template_scan: &TemplateDirIdScan,
     in_template_dir: Option<bool>,
     out: &mut Vec<SheetEntry>,
 ) -> Result<()> {
@@ -2765,11 +2774,17 @@ fn collect_pdfs(
                 None => {
                     if name_str.eq_ignore_ascii_case("templates") {
                         true
-                    } else if template_dir_ids.is_empty() {
+                    } else if template_scan.indeterminate {
+                        eprintln!(
+                            "WARN: skipping directory {} (template alias status indeterminate)",
+                            path.display()
+                        );
+                        continue;
+                    } else if template_scan.ids.is_empty() {
                         false
                     } else {
                         match file_identity(&path) {
-                            Ok(id) => template_dir_ids.contains(&id),
+                            Ok(id) => template_scan.ids.contains(&id),
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                             Err(err) => {
                                 eprintln!(
@@ -2782,7 +2797,7 @@ fn collect_pdfs(
                     }
                 }
             };
-            collect_pdfs(root, &path, template_dir_ids, Some(child_is_template), out)?;
+            collect_pdfs(root, &path, template_scan, Some(child_is_template), out)?;
         } else if ty.is_file() && name_str.to_ascii_lowercase().ends_with(".pdf") {
             let is_template = in_template_dir.unwrap_or(false);
             match sheet_entry_from_path_with_template(root, &path, Some(is_template)) {
@@ -2835,6 +2850,64 @@ pub fn is_template_path(rel: &str) -> bool {
     });
     matches!(parts.next(), Some(first) if first.eq_ignore_ascii_case("templates"))
         && parts.next().is_some()
+}
+
+fn collect_template_dir_ids_best_effort(root: &Path) -> Result<TemplateDirIdScan> {
+    if !root.exists() {
+        return Ok(TemplateDirIdScan {
+            ids: Vec::new(),
+            indeterminate: false,
+        });
+    }
+    let entries = fs::read_dir(root).with_context(|| {
+        format!(
+            "failed to inspect store root {} for template directory aliases",
+            root.display()
+        )
+    })?;
+    let mut ids = Vec::new();
+    let mut indeterminate = false;
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| {
+            format!(
+                "failed reading store root entry in {} for template directory aliases",
+                root.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.eq_ignore_ascii_case("templates") {
+            continue;
+        }
+        let ty = match entry.file_type() {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!(
+                    "WARN: could not inspect template directory {}: {err:#}",
+                    entry.path().display()
+                );
+                indeterminate = true;
+                continue;
+            }
+        };
+        if !ty.is_dir() {
+            continue;
+        }
+        match file_identity(&entry.path()) {
+            Ok(tpl_id) => ids.push(tpl_id),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "WARN: could not determine file identity of template directory {}: {err:#}",
+                    entry.path().display()
+                );
+                indeterminate = true;
+            }
+        }
+    }
+    Ok(TemplateDirIdScan { ids, indeterminate })
 }
 
 fn collect_template_dir_ids(root: &Path) -> Result<Vec<FileId>> {
@@ -5664,6 +5737,41 @@ mod tests {
                 .is_template_resolved_path("campaigns/Bryn.pdf")
                 .is_err());
             drop(camp_guard);
+
+            // When `templates/` identity lookup fails, catalog listing keeps known-classified
+            // entries (root-level characters and explicit `templates/` entries) while omitting
+            // uncertain subdirectories, and per-request template guards stay fail-closed.
+            let tpl_id_guard = fail_file_identity_for_path(canon_dir.join("templates"));
+            let degraded = store.list_sheets().unwrap();
+            assert!(
+                degraded
+                    .iter()
+                    .any(|s| s.path == "AliasOwner.pdf" && !s.is_template),
+                "root character sheet must remain visible in degraded listing: {degraded:?}"
+            );
+            assert!(
+                degraded
+                    .iter()
+                    .any(|s| s.path == "templates/MPMB-2024-Blank.pdf" && s.is_template),
+                "explicit templates/ sheet must remain visible in degraded listing: {degraded:?}"
+            );
+            assert!(
+                !degraded.iter().any(|s| s.path == "campaigns/Bryn.pdf"),
+                "uncertain top-level directory must be skipped when templates/ identity fails: {degraded:?}"
+            );
+            assert!(
+                store
+                    .is_template_resolved_path("campaigns/Bryn.pdf")
+                    .is_err(),
+                "per-request template classification must remain fail-closed"
+            );
+            assert!(
+                store
+                    .create_sheet_from_template("templates/MPMB-2024-Blank.pdf", "campaigns/Bryn2")
+                    .is_err(),
+                "per-request template creation into uncertain top-level dir must remain fail-closed"
+            );
+            drop(tpl_id_guard);
 
             // Non-regular primary sidecar path (directory) is rejected BEFORE publishing
             // in the shared create-only path even when no startup edits occur.
