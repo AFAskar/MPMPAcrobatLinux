@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import textwrap
@@ -7,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 APP_JS = ROOT / "src/serve/pwa/app.js"
 SW_JS = ROOT / "src/serve/pwa/sw.js"
+STYLE_CSS = ROOT / "src/serve/pwa/style.css"
 
 PWA_HARNESS = textwrap.dedent(
     r"""
@@ -16,7 +18,7 @@ PWA_HARNESS = textwrap.dedent(
 
     const source = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8').replace(
       '  // Boot\n  updateConnDot();\n  connectWs();\n  refreshAll();',
-      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets };'
+      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets, loadPdfPage };'
     );
 
     const elements = new Map();
@@ -159,6 +161,7 @@ PWA_HARNESS = textwrap.dedent(
       submitInteraction,
       handleActionResponse,
       renderSheets,
+      loadPdfPage,
     } = context.harness;
 
     function jsonResp(payload, status = 200) {
@@ -1460,12 +1463,26 @@ PWA_HARNESS = textwrap.dedent(
       );
       closeNewCharModal(false);
 
-      // 26: Adopting a new server via a busy snapshot must immediately invalidate the
-      // retired server's displayed sheet AND refresh the full session when the prompt clears
-      // (e.g. another client answered and startup failed with clear + error, no full state),
-      // while same-server dialogs preserve the current sheet.
+      // 26a: Adopting a new server via a busy snapshot must immediately invalidate the
+      // retired server's displayed sheet AND PDF image/overlay/pending page load, while
+      // same-server dialogs preserve them; clearing the startup prompt refreshes full state
+      // with a real full-state server response.
       assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
-      // Same-server dialog keeps the displayed sheet intact.
+      fetchHandler = async (path) => {
+        if (path.includes('/widgets')) {
+          return jsonResp({
+            pageSize: [612, 792],
+            widgets: [{ name: 'OldWidget', type: 'text', rect: [10, 10, 100, 30] }],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await loadPdfPage();
+      assert.match(element('pdf-img').src, /WsAuthoritative\.pdf/);
+      assert.equal(appState.pageWidgets.length, 1);
+      assert.equal(element('pdf-overlay').children.length, 1);
+
+      // Same-server dialog keeps both the displayed sheet AND the PDF view intact.
       wsRecovered.onmessage({
         data: JSON.stringify({
           type: 'interaction_requested',
@@ -1474,11 +1491,13 @@ PWA_HARNESS = textwrap.dedent(
             serverInstanceId: 'srv-11-ws',
             stateSeq: 5,
             kind: 'alert',
-            request: { cTitle: 'Same Server', cMsg: 'Keep sheet' },
+            request: { cTitle: 'Same Server', cMsg: 'Keep sheet and PDF' },
           },
         }),
       });
       assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
+      assert.match(element('pdf-img').src, /WsAuthoritative\.pdf/);
+      assert.equal(element('pdf-overlay').children.length, 1);
       wsRecovered.onmessage({
         data: JSON.stringify({
           type: 'interaction_cleared',
@@ -1487,6 +1506,20 @@ PWA_HARNESS = textwrap.dedent(
         }),
       });
       assert.equal(appState.sheet && appState.sheet.path, 'WsAuthoritative.pdf');
+      assert.match(element('pdf-img').src, /WsAuthoritative\.pdf/);
+      assert.equal(element('pdf-overlay').children.length, 1);
+
+      // Start an in-flight PDF widgets request for srv-11-ws that will resolve LATE
+      // after srv-11-ws has been retired by srv-12-busy.
+      let resolveLateWidgets;
+      fetchHandler = async (path) => {
+        if (path.includes('/widgets')) {
+          return new Promise((resolve) => { resolveLateWidgets = resolve; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const latePdfLoadPromise = loadPdfPage();
+      assert.match(element('pdf-img').src, /WsAuthoritative\.pdf/);
 
       // Server restarts from `srv-11-ws` to `srv-12-busy` waiting on a startup dialog.
       wsRecovered.close();
@@ -1511,16 +1544,7 @@ PWA_HARNESS = textwrap.dedent(
               },
             });
           }
-          if (postClearRefreshes === 2) {
-            // Startup is still finishing right when `interaction_cleared` fires.
-            return jsonResp({
-              open: true,
-              busy: true,
-              serverInstanceId: 'srv-12-busy',
-              stateSeq: 1,
-              activeInteraction: null,
-            });
-          }
+          // Real post-clear full-state response emitted by server once prompt clears.
           return jsonResp({
             open: true,
             serverInstanceId: 'srv-12-busy',
@@ -1540,9 +1564,35 @@ PWA_HARNESS = textwrap.dedent(
         null,
         'retiring srv-11-ws via busy snapshot must invalidate retired sheet immediately',
       );
+      assert.equal(
+        element('pdf-img').src,
+        '',
+        'retiring srv-11-ws must clear the retired PDF image immediately',
+      );
+      assert.equal(appState.pageWidgets.length, 0);
+      assert.equal(element('pdf-overlay').children.length, 0);
       assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-12-int-1');
-      // Another client answers and startup fails: server sends interaction_cleared, then error
-      // with no state_updated broadcast.
+
+      // Late widget payload from retired srv-11-ws resolves now and MUST be ignored.
+      resolveLateWidgets(
+        jsonResp({
+          pageSize: [612, 792],
+          widgets: [{ name: 'StaleRetiredWidget', type: 'text', rect: [20, 20, 120, 40] }],
+        }),
+      );
+      await latePdfLoadPromise;
+      assert.equal(
+        appState.pageWidgets.length,
+        0,
+        'late widget payload from retired server must not repopulate pageWidgets',
+      );
+      assert.equal(
+        element('pdf-overlay').children.length,
+        0,
+        'late widget payload from retired server must not repopulate pdf-overlay',
+      );
+
+      // Another client answers the startup prompt: server broadcasts interaction_cleared.
       connectWs();
       const wsBusy = sockets[sockets.length - 1];
       assert.notEqual(wsBusy, wsRecovered);
@@ -1562,32 +1612,110 @@ PWA_HARNESS = textwrap.dedent(
         'clearing a startup prompt after busy-snapshot instance adoption must refresh full session',
       );
       assert.equal(
-        appState.sheet,
-        null,
-        'still-busy post-clear refresh must keep sheet null until startup finishes',
+        appState.sheet && appState.sheet.path,
+        'RecoveredAfterClear.pdf',
+        'post-clear full-state refresh must populate the live server session',
       );
-      wsBusy.onmessage({
+      assert.equal(appState.pendingSessionRefreshInstanceId, null);
+
+      // 26b: If the first post-clear GET fails (e.g. HTTP 500), the pending recovery marker
+      // must remain armed so a subsequent startup `error` (without `state_updated`) retries,
+      // while concurrent error triggers deduplicate in-flight reads.
+      wsBusy.close();
+      wsBusy.onclose();
+      let failedRecoveryCalls = 0;
+      let resolveSecondRecovery;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          failedRecoveryCalls += 1;
+          if (failedRecoveryCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-12b-busy',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-12b-int-1',
+                serverInstanceId: 'srv-12b-busy',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Startup Fail Prompt', cMsg: 'Will fail after clear' },
+              },
+            });
+          }
+          if (failedRecoveryCalls === 2) {
+            return jsonResp({ error: 'transient state read failure' }, 500);
+          }
+          return new Promise((resolve) => { resolveSecondRecovery = resolve; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      assert.equal(appState.lastServerInstanceId, 'srv-12b-busy');
+      assert.equal(appState.sheet, null);
+      assert.equal(appState.pendingSessionRefreshInstanceId, 'srv-12b-busy');
+
+      connectWs();
+      const wsBusyB = sockets[sockets.length - 1];
+      assert.notEqual(wsBusyB, wsBusy);
+      wsBusyB.readyState = MockWebSocket.OPEN;
+      wsBusyB.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_cleared',
+          id: 'srv-12b-int-1',
+          serverInstanceId: 'srv-12b-busy',
+        }),
+      });
+      await flushMicrotasks();
+      assert.equal(failedRecoveryCalls, 2);
+      assert.equal(
+        appState.pendingSessionRefreshInstanceId,
+        'srv-12b-busy',
+        'failed post-clear GET must keep pendingSessionRefreshInstanceId armed',
+      );
+      // Startup error arrives without state_updated: starts recovery GET #3; a second
+      // simultaneous error while GET #3 is in flight must deduplicate (not spawn GET #4).
+      wsBusyB.onmessage({
         data: JSON.stringify({
           type: 'error',
           message: 'startup script failed',
         }),
       });
+      wsBusyB.onmessage({
+        data: JSON.stringify({
+          type: 'error',
+          message: 'startup script failed again',
+        }),
+      });
       await flushMicrotasks();
       assert.equal(
-        postClearRefreshes,
+        failedRecoveryCalls,
         3,
-        'startup error without state_updated while pending session refresh must fetch final state',
+        'simultaneous startup errors must deduplicate the in-flight recovery GET',
       );
+      resolveSecondRecovery(
+        jsonResp({
+          open: true,
+          serverInstanceId: 'srv-12b-busy',
+          sessionId: 'srv-12b-s1',
+          stateSeq: 2,
+          path: 'RecoveredAfterError.pdf',
+          revision: 1,
+          fields: [],
+        }),
+      );
+      await flushMicrotasks();
       assert.equal(
-        appState.sheet && appState.sheet.path,
-        'RecoveredAfterClear.pdf',
-        'post-error refresh must populate the live server session',
+        failedRecoveryCalls,
+        3,
+        'once final state is accepted, queued retry flag must not fire an extra GET',
       );
+      assert.equal(appState.sheet && appState.sheet.path, 'RecoveredAfterError.pdf');
+      assert.equal(appState.pendingSessionRefreshInstanceId, null);
 
-      // 27: A 409 interaction_required carrying an unverified restarted server's prompt
+      // 27a: A 409 interaction_required carrying an unverified restarted server's prompt
       // must keep the New Character draft open and show a neutral checking message (NOT claim
-      // the blocking dialog already closed) at BOTH create and open sites while triggering
-      // recovery without retiring WS.
+      // the blocking dialog already closed) when recovery finds NO prompt, without retiring WS.
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
       element('nc-name').value = 'Vex Draft';
       let unverifiedRecoveryCalls = 0;
@@ -1612,10 +1740,10 @@ PWA_HARNESS = textwrap.dedent(
           unverifiedRecoveryCalls += 1;
           return jsonResp({
             open: true,
-            serverInstanceId: 'srv-12-busy',
-            sessionId: 'srv-12-s1',
+            serverInstanceId: 'srv-12b-busy',
+            sessionId: 'srv-12b-s1',
             stateSeq: 2,
-            path: 'RecoveredAfterClear.pdf',
+            path: 'RecoveredAfterError.pdf',
             revision: 1,
             fields: [],
           });
@@ -1627,27 +1755,321 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('new-char-modal').classList.contains('hidden'), false);
       assert.equal(element('nc-name').value, 'Vex Draft');
       assert.equal(unverifiedRecoveryCalls, 1);
-      assert.equal(appState.lastServerInstanceId, 'srv-12-busy');
-      assert.equal(appState.retiredServerInstanceIds.has('srv-12-busy'), false);
+      assert.equal(appState.lastServerInstanceId, 'srv-12b-busy');
+      assert.equal(appState.retiredServerInstanceIds.has('srv-12b-busy'), false);
       assert.doesNotMatch(
         element('banner').textContent,
         /already closed/i,
         'unverified restarted-server 409 on create must NOT falsely claim the blocking dialog already closed',
       );
       assert.match(element('banner').textContent, /checking server session/i);
+
+      // 27b: When WS is down and recovery GET confirms a LIVE prompt on the restarted server,
+      // the Acrobat modal must open unobstructed (New Character modal temporarily hidden while
+      // preserving draft values), then restore the New Character draft and focus once cleared.
+      wsBusyB.close();
+      wsBusyB.onclose();
+      let livePromptRecoveryCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp(
+            {
+              error: 'active interaction',
+              status: 'interaction_required',
+              interaction: {
+                id: 'srv-13-live-int-1',
+                serverInstanceId: 'srv-13-live',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Live Restart Prompt', cMsg: 'Must be clickable above draft' },
+              },
+            },
+            409,
+          );
+        }
+        if (path === '/api/session/state') {
+          livePromptRecoveryCalls += 1;
+          if (livePromptRecoveryCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-13-live',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-13-live-int-1',
+                serverInstanceId: 'srv-13-live',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Live Restart Prompt', cMsg: 'Must be clickable above draft' },
+              },
+            });
+          }
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-13-live',
+            sessionId: 'srv-13-s1',
+            stateSeq: 2,
+            path: 'PostPrompt.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'Vex Draft');
+      await flushMicrotasks();
+      assert.equal(appState.lastServerInstanceId, 'srv-13-live');
+      assert.equal(
+        element('acrobat-modal').classList.contains('hidden'),
+        false,
+        'confirmed live prompt must be visible',
+      );
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'New Character modal must be temporarily hidden so it does not cover the Acrobat prompt',
+      );
+      assert.equal(element('nc-name').value, 'Vex Draft', 'draft values must stay preserved while suspended');
+      // Clearing the Acrobat prompt restores the suspended New Character draft and focus.
+      closeAcrobatModal('srv-13-live-int-1', 'srv-13-live');
+      await flushMicrotasks();
+      assert.equal(element('acrobat-modal').classList.contains('hidden'), true);
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'suspended New Character draft must be restored after Acrobat prompt clears',
+      );
+      assert.equal(element('nc-name').value, 'Vex Draft');
+      assert.equal(
+        context.document.activeElement,
+        element('nc-name'),
+        'focus must return to the restored New Character name input',
+      );
       closeNewCharModal(false);
 
-      await openSheet('RecoveredAfterClear.pdf');
+      // 27c: Unverified restarted-server 409 on openSheet shows neutral checking banner.
+      connectWs();
+      const wsLive13 = sockets[sockets.length - 1];
+      wsLive13.readyState = MockWebSocket.OPEN;
+      wsLive13.onmessage({
+        data: JSON.stringify({
+          type: 'state_updated',
+          state: {
+            open: true,
+            serverInstanceId: 'srv-13-live',
+            sessionId: 'srv-13-s1',
+            stateSeq: 3,
+            path: 'PostPrompt.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      });
+      let openUnverifiedCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') {
+          return jsonResp(
+            {
+              error: 'active interaction',
+              status: 'interaction_required',
+              interaction: {
+                id: 'srv-13b-int-1',
+                serverInstanceId: 'srv-13b-unverified',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Live Prompt', cMsg: 'Unverified new server' },
+              },
+            },
+            409,
+          );
+        }
+        if (path === '/api/session/state') {
+          openUnverifiedCalls += 1;
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-13-live',
+            sessionId: 'srv-13-s1',
+            stateSeq: 3,
+            path: 'PostPrompt.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await openSheet('PostPrompt.pdf');
       await flushMicrotasks();
-      assert.equal(unverifiedRecoveryCalls, 2);
-      assert.equal(appState.lastServerInstanceId, 'srv-12-busy');
-      assert.equal(appState.retiredServerInstanceIds.has('srv-12-busy'), false);
+      assert.equal(openUnverifiedCalls, 1);
+      assert.equal(appState.lastServerInstanceId, 'srv-13-live');
+      assert.equal(appState.retiredServerInstanceIds.has('srv-13-live'), false);
       assert.doesNotMatch(
         element('banner').textContent,
         /already closed/i,
         'unverified restarted-server 409 on open must NOT falsely claim the blocking dialog already closed',
       );
       assert.match(element('banner').textContent, /checking server session/i);
+
+      // 28: Open & template-create actions complete their success UI once independent
+      // recovery confirms the exact (instance, path, session), and clear obsolete busy
+      // banners without navigating or disturbing an authoritative WS session when not confirmed.
+      // 28a: Restart without WS + openSheet confirmed by recovery GET.
+      wsLive13.close();
+      wsLive13.onclose();
+      element('tab-library').classList.add('active');
+      element('tab-play').classList.remove('active');
+      appState.page = 2;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') {
+          return jsonResp({
+            status: 'ok',
+            state: {
+              open: true,
+              serverInstanceId: 'srv-14-open',
+              sessionId: 'srv-14-s1',
+              stateSeq: 1,
+              path: 'ConfirmedHero.pdf',
+              revision: 1,
+              fields: [],
+            },
+          });
+        }
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-14-open',
+            sessionId: 'srv-14-s1',
+            stateSeq: 1,
+            path: 'ConfirmedHero.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await openSheet('ConfirmedHero.pdf');
+      assert.equal(appState.lastServerInstanceId, 'srv-14-open');
+      assert.equal(appState.sheet && appState.sheet.path, 'ConfirmedHero.pdf');
+      assert.equal(appState.page, 0);
+      assert.equal(element('banner').textContent, 'Loaded ConfirmedHero.pdf');
+      assert.equal(element('tab-play').classList.contains('active'), true);
+
+      // 28b: Restart without WS + createCharacterFromTemplate confirmed by recovery GET.
+      element('tab-library').classList.add('active');
+      element('tab-play').classList.remove('active');
+      appState.page = 3;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'ConfirmedVex.pdf', name: 'ConfirmedVex.pdf', is_template: false, size_bytes: 100 },
+            state: {
+              open: true,
+              serverInstanceId: 'srv-15-create',
+              sessionId: 'srv-15-s1',
+              stateSeq: 1,
+              path: 'ConfirmedVex.pdf',
+              revision: 1,
+              fields: [],
+            },
+          });
+        }
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-15-create',
+            sessionId: 'srv-15-s1',
+            stateSeq: 1,
+            path: 'ConfirmedVex.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        if (path === '/api/sheets') {
+          return jsonResp({
+            sheets: [
+              { path: 'ConfirmedVex.pdf', name: 'ConfirmedVex.pdf', is_template: false, size_bytes: 100 },
+              { path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 },
+            ],
+            templates: [{ path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 }],
+            characters: [{ path: 'ConfirmedVex.pdf', name: 'ConfirmedVex.pdf', is_template: false, size_bytes: 100 }],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ConfirmedVex');
+      assert.equal(appState.lastServerInstanceId, 'srv-15-create');
+      assert.equal(appState.sheet && appState.sheet.path, 'ConfirmedVex.pdf');
+      assert.equal(appState.page, 0);
+      assert.equal(element('banner').textContent, 'Created and opened ConfirmedVex.pdf');
+      assert.equal(element('tab-play').classList.contains('active'), true);
+
+      // 28c: Obsolete open/create when recovery confirms a DIFFERENT session (or authoritative WS
+      // holds another instance with an active prompt) must end the busy banner cleanly without
+      // navigating, retiring WS, or dismissing WS's prompt.
+      connectWs();
+      const wsAuth15 = sockets[sockets.length - 1];
+      wsAuth15.readyState = MockWebSocket.OPEN;
+      wsAuth15.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_requested',
+          interaction: {
+            id: 'srv-15-auth-int',
+            serverInstanceId: 'srv-15-create',
+            stateSeq: 2,
+            kind: 'alert',
+            request: { cTitle: 'Authoritative Prompt', cMsg: 'Must stay open' },
+          },
+        }),
+      });
+      element('tab-library').classList.add('active');
+      element('tab-play').classList.remove('active');
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') {
+          return jsonResp({
+            status: 'ok',
+            state: {
+              open: true,
+              serverInstanceId: 'srv-16-stale-http',
+              sessionId: 'srv-16-s1',
+              stateSeq: 1,
+              path: 'ObsoleteHero.pdf',
+              revision: 1,
+              fields: [],
+            },
+          });
+        }
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-16-stale-http',
+            sessionId: 'srv-16-s1',
+            stateSeq: 1,
+            path: 'ObsoleteHero.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await openSheet('ObsoleteHero.pdf');
+      assert.equal(appState.lastServerInstanceId, 'srv-15-create');
+      assert.equal(appState.retiredServerInstanceIds.has('srv-15-create'), false);
+      assert.equal(
+        appState.activeInteraction && appState.activeInteraction.id,
+        'srv-15-auth-int',
+        'delayed HTTP open must not dismiss authoritative WS prompt',
+      );
+      assert.equal(
+        element('tab-play').classList.contains('active'),
+        false,
+        'unconfirmed open must not switch tabs to Play',
+      );
+      assert.equal(
+        element('banner').textContent,
+        '',
+        'obsolete Loading busy banner must be cleared when recovery does not confirm the target',
+      );
+      closeAcrobatModal('srv-15-auth-int', 'srv-15-create');
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
@@ -1687,6 +2109,18 @@ class PwaClientRegressionTests(unittest.TestCase):
             f"PWA regression harness failed:\nstdout={run.stdout}\nstderr={run.stderr}",
         )
         self.assertIn("PWA_CLIENT_REGRESSIONS_OK", run.stdout)
+
+        # Verify modal CSS layering keeps #acrobat-modal above generic .modal-backdrop overlays.
+        css = STYLE_CSS.read_text(encoding="utf-8")
+        backdrop_match = re.search(r"\.modal-backdrop\s*\{[^}]*z-index\s*:\s*(\d+)", css)
+        acrobat_match = re.search(r"#acrobat-modal\s*\{[^}]*z-index\s*:\s*(\d+)", css)
+        self.assertIsNotNone(backdrop_match, ".modal-backdrop must declare a z-index")
+        self.assertIsNotNone(acrobat_match, "#acrobat-modal must declare a z-index")
+        self.assertGreater(
+            int(acrobat_match.group(1)),
+            int(backdrop_match.group(1)),
+            "#acrobat-modal z-index must exceed .modal-backdrop z-index",
+        )
 
 
 if __name__ == "__main__":

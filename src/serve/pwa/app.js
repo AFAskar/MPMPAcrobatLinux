@@ -18,6 +18,9 @@
     authoritativeEpoch: 0,
     wsAuthoritativeInstanceId: null,
     pendingSessionRefreshInstanceId: null,
+    pendingSessionRefreshInFlight: null,
+    pendingSessionRefreshInFlightInst: null,
+    pendingSessionRefreshRetryQueued: false,
     lastStateSeq: 0,
     sessionFetchSeq: 0,
     appliedSessionFetchSeq: 0,
@@ -222,14 +225,7 @@
           window.open(msg.url, '_blank', 'noopener');
         } else if (msg.type === 'error' && msg.message) {
           showBanner(msg.message, 'err', 6000);
-          if (
-            appState.pendingSessionRefreshInstanceId &&
-            !appState.activeInteraction &&
-            appState.pendingSessionRefreshInstanceId === appState.lastServerInstanceId
-          ) {
-            appState.pendingSessionRefreshInstanceId = null;
-            refreshSession();
-          }
+          triggerPendingSessionRefresh({ queueRetryIfInFlight: true });
         }
       } catch (_) {}
     };
@@ -300,6 +296,56 @@
     }
   }
 
+  function triggerPendingSessionRefresh({ queueRetryIfInFlight = false } = {}) {
+    const inst = appState.pendingSessionRefreshInstanceId;
+    if (!inst || inst !== appState.lastServerInstanceId || appState.activeInteraction) {
+      return null;
+    }
+    if (
+      appState.pendingSessionRefreshInFlight &&
+      appState.pendingSessionRefreshInFlightInst === inst
+    ) {
+      if (queueRetryIfInFlight) {
+        appState.pendingSessionRefreshRetryQueued = true;
+      }
+      return appState.pendingSessionRefreshInFlight;
+    }
+    appState.pendingSessionRefreshRetryQueued = false;
+    const p = refreshSession().finally(() => {
+      if (appState.pendingSessionRefreshInFlight === p) {
+        appState.pendingSessionRefreshInFlight = null;
+        appState.pendingSessionRefreshInFlightInst = null;
+        if (
+          appState.pendingSessionRefreshRetryQueued &&
+          appState.pendingSessionRefreshInstanceId === inst &&
+          appState.lastServerInstanceId === inst &&
+          !appState.activeInteraction
+        ) {
+          appState.pendingSessionRefreshRetryQueued = false;
+          triggerPendingSessionRefresh();
+        }
+      }
+    });
+    appState.pendingSessionRefreshInFlight = p;
+    appState.pendingSessionRefreshInFlightInst = inst;
+    return p;
+  }
+
+  function clearPdfView() {
+    appState.pageLoadSeq += 1;
+    appState.page = 0;
+    appState.pageWidgets = [];
+    const img = $('pdf-img');
+    if (img) img.src = '';
+    const pageLabel = $('page-label');
+    if (pageLabel) pageLabel.textContent = 'Page 1 / 1';
+    const prevBtn = $('btn-prev-page');
+    if (prevBtn) prevBtn.disabled = true;
+    const nextBtn = $('btn-next-page');
+    if (nextBtn) nextBtn.disabled = true;
+    renderPdfOverlay();
+  }
+
   function interactionServerInst(inter) {
     return inter && typeof inter.serverInstanceId === 'string' ? inter.serverInstanceId : '';
   }
@@ -324,8 +370,13 @@
       appState.retiredServerInstanceIds.add(appState.lastServerInstanceId);
       appState.lastStateSeq = 0;
       appState.pendingSessionRefreshInstanceId = null;
-      // Invalidate any displayed sheet belonging to the retired server so it
-      // can never stay on screen if the new server is initially busy or errors.
+      appState.pendingSessionRefreshInFlight = null;
+      appState.pendingSessionRefreshInFlightInst = null;
+      appState.pendingSessionRefreshRetryQueued = false;
+      // Invalidate any displayed sheet and PDF view belonging to the retired
+      // server so neither stays on screen if the new server is initially busy
+      // or reports no open sheet.
+      clearPdfView();
       if (appState.sheet) {
         closeFieldModal();
         appState.sheet = null;
@@ -423,8 +474,10 @@
         appState.lastStateSeq = state.stateSeq;
       }
       appState.pendingSessionRefreshInstanceId = null;
+      appState.pendingSessionRefreshRetryQueued = false;
       closeFieldModal();
       appState.sheet = null;
+      clearPdfView();
       if (state.git) appState.git = state.git;
       if (appState.activeInteraction) {
         const activeInst = interactionServerInst(appState.activeInteraction);
@@ -471,6 +524,7 @@
       appState.lastStateSeq = state.stateSeq;
     }
     appState.pendingSessionRefreshInstanceId = null;
+    appState.pendingSessionRefreshRetryQueued = false;
     const sessionChanged = prevPath !== state.path || prevSessionId !== nextSessionId;
     if (sessionChanged) {
       closeFieldModal();
@@ -823,7 +877,7 @@
 
     try {
       const wdata = await api(`/api/session/page/${page}/widgets?sheet=${encodeURIComponent(sheetPath)}${sessionQs}&rev=${encodeURIComponent(String(rev))}`);
-      if (seq !== appState.pageLoadSeq) return;
+      if (seq !== appState.pageLoadSeq || !appState.sheet || !appState.sheet.open) return;
       appState.pageWidgets = wdata.widgets || [];
       appState.pageSize = wdata.pageSize || [612, 792];
       renderPdfOverlay();
@@ -1033,6 +1087,23 @@
     await editField(info.name, inp.value, mode, target);
   });
 
+  function matchesConfirmedSession(expectedState) {
+    if (!expectedState || !expectedState.open) return false;
+    const cur = appState.sheet;
+    if (!cur || !cur.open) return false;
+    const expectedInst =
+      typeof expectedState.serverInstanceId === 'string' ? expectedState.serverInstanceId : '';
+    const curInst =
+      typeof cur.serverInstanceId === 'string' && cur.serverInstanceId
+        ? cur.serverInstanceId
+        : appState.lastServerInstanceId || '';
+    if (expectedInst && curInst !== expectedInst) return false;
+    return (
+      (cur.path || '') === (expectedState.path || '') &&
+      (cur.sessionId || '') === (expectedState.sessionId || '')
+    );
+  }
+
   // --- SESSION ACTIONS ---
   async function handleActionResponse(res) {
     if (!res) return false;
@@ -1040,7 +1111,26 @@
       return openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
     }
     let applied = true;
-    if (res.state) applied = applyHttpSessionState(res.state);
+    if (res.state) {
+      const nextInst =
+        typeof res.state.serverInstanceId === 'string' && res.state.serverInstanceId
+          ? res.state.serverInstanceId
+          : '';
+      if (
+        nextInst &&
+        !appState.retiredServerInstanceIds.has(nextInst) &&
+        appState.lastServerInstanceId &&
+        nextInst !== appState.lastServerInstanceId
+      ) {
+        // Keep rejecting direct adoption of the unverified HTTP snapshot, but
+        // wait for an independent session read to confirm whether the server
+        // now holds this exact instance, path, and session.
+        await refreshSession();
+        applied = matchesConfirmedSession(res.state);
+      } else {
+        applied = applySessionState(res.state, { allowAdoptNewInstance: false });
+      }
+    }
     if (applied && res.message) showBanner(res.message, 'ok', 3000);
     return applied;
   }
@@ -1208,6 +1298,7 @@
     // exact same active interaction ID (e.g. HTTP 202 arriving after WS).
     if (appState.activeInteraction && interactionKey(appState.activeInteraction) === key) {
       adoptServerInstance(nextInst, { allowAdoptNewInstance, fromWs });
+      suspendNewCharModalForAcrobat();
       $('acrobat-modal').classList.remove('hidden');
       return true;
     }
@@ -1294,6 +1385,7 @@
         b.addEventListener('click', () => submitInteraction({ button: code, checked: !!(chkInput && chkInput.checked) }));
         footer.appendChild(b);
       });
+      suspendNewCharModalForAcrobat();
       $('acrobat-modal').classList.remove('hidden');
       return true;
     }
@@ -1606,6 +1698,7 @@
     cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
     footer.appendChild(cancelBtn);
 
+    suspendNewCharModalForAcrobat();
     $('acrobat-modal').classList.remove('hidden');
     return true;
   }
@@ -1642,13 +1735,9 @@
     $('acrobat-modal').classList.add('hidden');
     appState.activeInteraction = null;
     appState.suppressNextBlurSubmit = false;
-    if (
-      !suppressSessionRefresh &&
-      appState.pendingSessionRefreshInstanceId &&
-      appState.pendingSessionRefreshInstanceId === appState.lastServerInstanceId
-    ) {
-      appState.pendingSessionRefreshInstanceId = null;
-      refreshSession();
+    restoreSuspendedNewCharModal();
+    if (!suppressSessionRefresh) {
+      triggerPendingSessionRefresh();
     }
   }
 
@@ -1795,6 +1884,29 @@
   let newCharModalOpenerTemplatePath = null;
   let newCharModalInstanceSeq = 0;
   let activeNewCharModalInstance = null;
+  let suspendedNewCharModalInstance = null;
+
+  function suspendNewCharModalForAcrobat() {
+    if (activeNewCharModalInstance === null) return;
+    const modal = $('new-char-modal');
+    if (!modal || modal.classList.contains('hidden')) return;
+    suspendedNewCharModalInstance = activeNewCharModalInstance;
+    modal.classList.add('hidden');
+  }
+
+  function restoreSuspendedNewCharModal() {
+    if (suspendedNewCharModalInstance === null) return;
+    if (appState.activeInteraction) return;
+    if (suspendedNewCharModalInstance !== activeNewCharModalInstance) {
+      suspendedNewCharModalInstance = null;
+      return;
+    }
+    suspendedNewCharModalInstance = null;
+    const modal = $('new-char-modal');
+    if (modal) modal.classList.remove('hidden');
+    const nameInput = $('nc-name');
+    if (nameInput && typeof nameInput.focus === 'function') nameInput.focus();
+  }
 
   function updateNewCharPreview() {
     const preview = $('nc-preview');
@@ -1820,6 +1932,7 @@
     }
     newCharModalInstanceSeq += 1;
     activeNewCharModalInstance = newCharModalInstanceSeq;
+    suspendedNewCharModalInstance = null;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
       preselectedTemplatePath ||
@@ -1848,6 +1961,7 @@
       }
     }
     activeNewCharModalInstance = null;
+    suspendedNewCharModalInstance = null;
     $('new-char-modal').classList.add('hidden');
     const opener = newCharModalOpener;
     const openerTemplatePath = newCharModalOpenerTemplatePath;
@@ -1894,8 +2008,9 @@
       showBanner('Select a sheet template first', 'warn', 3500);
       return;
     }
+    const creatingMsg = `Creating ${trimmed}…`;
     try {
-      showBanner(`Creating ${trimmed}…`, 'warn', 0);
+      showBanner(creatingMsg, 'warn', 0);
       const body = { template, name: trimmed, open: true, force };
       if (discard) body.discard = discard;
       const res = await api('/api/sheets/new', { method: 'POST', json: body });
@@ -1912,7 +2027,8 @@
         applied &&
         res.status !== 'interaction_required' &&
         createdSessionRef &&
-        isCurrentSession(createdSessionRef)
+        isCurrentSession(createdSessionRef) &&
+        matchesConfirmedSession(res.state)
       ) {
         appState.page = 0;
         const createdPath = res.sheet?.path || trimmed;
@@ -1926,6 +2042,8 @@
           const destFocus = $('btn-classes');
           if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
         }
+      } else if ($('banner').textContent === creatingMsg) {
+        showBanner('');
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {
@@ -2110,8 +2228,9 @@
   }
 
   async function openSheet(path, force = false, discard = null) {
+    const loadingMsg = `Loading ${path}…`;
     try {
-      showBanner(`Loading ${path}…`, 'warn', 0);
+      showBanner(loadingMsg, 'warn', 0);
       const body = { path, force };
       if (discard) body.discard = discard;
       const res = await api('/api/session/open', { method: 'POST', json: body });
@@ -2120,6 +2239,8 @@
         appState.page = 0;
         showBanner(`Loaded ${path}`, 'ok', 2500);
         switchTab('play');
+      } else if ($('banner').textContent === loadingMsg) {
+        showBanner('');
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {

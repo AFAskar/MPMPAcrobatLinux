@@ -418,6 +418,9 @@ textarea { min-height: 110px; resize: vertical; }
   z-index: 100;
   padding: 12px 10px calc(12px + var(--safe-bottom));
 }
+#acrobat-modal {
+  z-index: 120;
+}
 @media (min-width: 640px) {
   .modal-backdrop { align-items: center; }
 }
