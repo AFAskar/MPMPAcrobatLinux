@@ -18,7 +18,7 @@ PWA_HARNESS = textwrap.dedent(
 
     const source = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8').replace(
       '  // Boot\n  updateConnDot();\n  connectWs();\n  refreshAll();',
-      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets, loadPdfPage };'
+      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets, loadPdfPage, showBanner };'
     );
 
     const elements = new Map();
@@ -109,6 +109,8 @@ PWA_HARNESS = textwrap.dedent(
 
     let fetchHandler = null;
     let confirmHandler = () => true;
+    let nextTimerId = 1;
+    const scheduledTimers = new Map();
     const context = {
       navigator: { onLine: true },
       localStorage: { getItem() { return ''; }, setItem() {} },
@@ -132,8 +134,14 @@ PWA_HARNESS = textwrap.dedent(
       location: { search: '', protocol: 'http:', host: '127.0.0.1:8080', pathname: '/' },
       history: { replaceState() {} },
       confirm(msg) { return confirmHandler(msg); },
-      setTimeout() {},
-      clearTimeout() {},
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        scheduledTimers.set(id, { id, fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        scheduledTimers.delete(id);
+      },
       fetch(path, options) {
         return fetchHandler(path, options);
       },
@@ -162,6 +170,7 @@ PWA_HARNESS = textwrap.dedent(
       handleActionResponse,
       renderSheets,
       loadPdfPage,
+      showBanner,
     } = context.harness;
 
     function jsonResp(payload, status = 200) {
@@ -2070,6 +2079,482 @@ PWA_HARNESS = textwrap.dedent(
         'obsolete Loading busy banner must be cleared when recovery does not confirm the target',
       );
       closeAcrobatModal('srv-15-auth-int', 'srv-15-create');
+
+      // 29: Bounded delayed recovery retry when a single post-close GET fails on a quiet
+      // socket (no WS events), plus auth-failure non-retry, retry exhaustion, and WS cancellation.
+      // 29a: First post-clear GET fails (HTTP 500) -> delayed retry timer fires -> succeeds.
+      wsAuth15.close();
+      wsAuth15.onclose();
+      let retry29aCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          retry29aCalls += 1;
+          if (retry29aCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-17-retry',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-17-int-1',
+                serverInstanceId: 'srv-17-retry',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Retry Prompt', cMsg: 'Single close failure' },
+              },
+            });
+          }
+          if (retry29aCalls === 2) {
+            return jsonResp({ error: 'transient 500' }, 500);
+          }
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-17-retry',
+            sessionId: 'srv-17-s1',
+            stateSeq: 2,
+            path: 'RecoveredByTimer.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      assert.equal(appState.lastServerInstanceId, 'srv-17-retry');
+      assert.equal(appState.pendingSessionRefreshInstanceId, 'srv-17-retry');
+      // Single prompt close with NO subsequent WS events: GET #2 fails and arms timer.
+      closeAcrobatModal('srv-17-int-1', 'srv-17-retry');
+      await flushMicrotasks();
+      assert.equal(retry29aCalls, 2);
+      assert.equal(appState.pendingSessionRefreshInstanceId, 'srv-17-retry');
+      const retryTimer29a = appState.pendingSessionRefreshTimer;
+      assert.ok(retryTimer29a !== null && scheduledTimers.has(retryTimer29a), 'failed post-close GET must schedule a bounded retry timer');
+      const timerEntry29a = scheduledTimers.get(retryTimer29a);
+      scheduledTimers.delete(retryTimer29a);
+      timerEntry29a.fn();
+      await flushMicrotasks();
+      assert.equal(retry29aCalls, 3);
+      assert.equal(appState.sheet && appState.sheet.path, 'RecoveredByTimer.pdf');
+      assert.equal(appState.pendingSessionRefreshInstanceId, null);
+      assert.equal(appState.pendingSessionRefreshTimer, null);
+
+      // 29b: Auth failure (401) must NOT schedule a retry loop.
+      let authCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          authCalls += 1;
+          if (authCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-17b-auth',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-17b-int-1',
+                serverInstanceId: 'srv-17b-auth',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Auth Prompt', cMsg: 'Will 401 after clear' },
+              },
+            });
+          }
+          return jsonResp({ error: 'unauthorized' }, 401);
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      assert.equal(appState.lastServerInstanceId, 'srv-17b-auth');
+      closeAcrobatModal('srv-17b-int-1', 'srv-17b-auth');
+      await flushMicrotasks();
+      assert.equal(authCalls, 2);
+      assert.equal(
+        appState.pendingSessionRefreshTimer,
+        null,
+        '401 auth failure must NOT schedule a background retry timer',
+      );
+
+      // 29c: Repeated 500s exhaust bounded retries (3 retries max) and stop scheduling timers.
+      let exhaustCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          exhaustCalls += 1;
+          if (exhaustCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-17c-exhaust',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-17c-int-1',
+                serverInstanceId: 'srv-17c-exhaust',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Exhaust Prompt', cMsg: 'Always 500' },
+              },
+            });
+          }
+          return jsonResp({ error: 'persistent failure' }, 500);
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      closeAcrobatModal('srv-17c-int-1', 'srv-17c-exhaust');
+      await flushMicrotasks();
+      assert.equal(exhaustCalls, 2);
+      for (let retry = 1; retry <= 3; retry += 1) {
+        const tid = appState.pendingSessionRefreshTimer;
+        assert.ok(tid !== null && scheduledTimers.has(tid), `retry #${retry} timer must be scheduled`);
+        const entry = scheduledTimers.get(tid);
+        scheduledTimers.delete(tid);
+        entry.fn();
+        await flushMicrotasks();
+      }
+      assert.equal(exhaustCalls, 5, 'initial GET + 3 bounded retries = 4 failure GETs after busy snapshot');
+      assert.equal(
+        appState.pendingSessionRefreshTimer,
+        null,
+        'bounded retries must stop scheduling timers after exhaustion',
+      );
+
+      // 29d: Arrival of full state via WS cancels any pending retry timer immediately.
+      let cancelCalls = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          cancelCalls += 1;
+          if (cancelCalls === 1) {
+            return jsonResp({
+              open: true,
+              busy: true,
+              serverInstanceId: 'srv-17d-cancel',
+              stateSeq: 1,
+              activeInteraction: {
+                id: 'srv-17d-int-1',
+                serverInstanceId: 'srv-17d-cancel',
+                stateSeq: 1,
+                kind: 'alert',
+                request: { cTitle: 'Cancel Prompt', cMsg: 'WS arrives before timer' },
+              },
+            });
+          }
+          return jsonResp({ error: 'transient failure' }, 500);
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      closeAcrobatModal('srv-17d-int-1', 'srv-17d-cancel');
+      await flushMicrotasks();
+      const pendingTid = appState.pendingSessionRefreshTimer;
+      assert.ok(pendingTid !== null && scheduledTimers.has(pendingTid));
+      connectWs();
+      const ws17d = sockets[sockets.length - 1];
+      ws17d.readyState = MockWebSocket.OPEN;
+      ws17d.onmessage({
+        data: JSON.stringify({
+          type: 'state_updated',
+          state: {
+            open: true,
+            serverInstanceId: 'srv-17d-cancel',
+            sessionId: 'srv-17d-s1',
+            stateSeq: 2,
+            path: 'CancelledRetry.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      });
+      assert.equal(appState.pendingSessionRefreshTimer, null);
+      assert.equal(
+        scheduledTimers.has(pendingTid),
+        false,
+        'full state arrival must cancel the pending retry timer via clearTimeout',
+      );
+      assert.equal(appState.pendingSessionRefreshInstanceId, null);
+
+      // 30: If a same-session WS Acrobat prompt arrives while refreshLibrary() is pending
+      // during createCharacterFromTemplate, keep the session/library updates but do NOT
+      // switch tabs or move focus to btn-classes behind the live prompt.
+      element('tab-library').classList.add('active');
+      element('tab-play').classList.remove('active');
+      const prevFocusEl = element('btn-new-char');
+      prevFocusEl.focus();
+      let resolveLibDuringPrompt;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'PromptDuringLib.pdf', name: 'PromptDuringLib.pdf', is_template: false, size_bytes: 100 },
+            state: {
+              open: true,
+              serverInstanceId: 'srv-17d-cancel',
+              sessionId: 'srv-17d-s2',
+              stateSeq: 3,
+              path: 'PromptDuringLib.pdf',
+              revision: 1,
+              fields: [],
+            },
+          });
+        }
+        if (path === '/api/sheets') {
+          return new Promise((resolve) => { resolveLibDuringPrompt = resolve; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const createDuringPromptPromise = createCharacterFromTemplate(
+        'templates/MPMB-2024-Blank.pdf',
+        'PromptDuringLib',
+      );
+      await flushMicrotasks();
+      assert.equal(appState.sheet && appState.sheet.path, 'PromptDuringLib.pdf');
+      // Same-session WS Acrobat prompt arrives before refreshLibrary() completes.
+      ws17d.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_requested',
+          interaction: {
+            id: 'srv-17d-live-prompt',
+            serverInstanceId: 'srv-17d-cancel',
+            stateSeq: 4,
+            kind: 'alert',
+            request: { cTitle: 'Live Sheet Prompt', cMsg: 'Do not steal focus behind me' },
+          },
+        }),
+      });
+      resolveLibDuringPrompt(
+        jsonResp({
+          sheets: [
+            { path: 'PromptDuringLib.pdf', name: 'PromptDuringLib.pdf', is_template: false, size_bytes: 100 },
+            { path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 },
+          ],
+          templates: [{ path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 }],
+          characters: [{ path: 'PromptDuringLib.pdf', name: 'PromptDuringLib.pdf', is_template: false, size_bytes: 100 }],
+        }),
+      );
+      await createDuringPromptPromise;
+      assert.equal(appState.sheet && appState.sheet.path, 'PromptDuringLib.pdf');
+      assert.equal(
+        element('tab-play').classList.contains('active'),
+        false,
+        'must not switch to Play tab behind an active Acrobat prompt',
+      );
+      assert.notEqual(
+        context.document.activeElement,
+        element('btn-classes'),
+        'must not focus btn-classes behind an active Acrobat prompt',
+      );
+      closeAcrobatModal('srv-17d-live-prompt', 'srv-17d-cancel');
+
+      // 31: Same-instance 409 interaction_required on create leaves the rejected New Character
+      // draft suspended (hidden while prompt is open) and restores draft + focus once cleared,
+      // while an accepted create still closes the originating form.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'SameInstDraft';
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp(
+            {
+              error: 'active interaction',
+              status: 'interaction_required',
+              interaction: {
+                id: 'srv-17d-block-create',
+                serverInstanceId: 'srv-17d-cancel',
+                stateSeq: 5,
+                kind: 'alert',
+                request: { cTitle: 'Blocking Dialog', cMsg: 'Answer before creating' },
+              },
+            },
+            409,
+          );
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'SameInstDraft');
+      assert.equal(element('acrobat-modal').classList.contains('hidden'), false);
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'rejected form must be temporarily suspended behind the blocking prompt',
+      );
+      assert.equal(element('nc-name').value, 'SameInstDraft');
+      // Clearing the blocking prompt restores the rejected draft and focus.
+      closeAcrobatModal('srv-17d-block-create', 'srv-17d-cancel');
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'clearing same-instance blocking prompt must restore the rejected draft modal',
+      );
+      assert.equal(element('nc-name').value, 'SameInstDraft');
+      assert.equal(context.document.activeElement, element('nc-name'));
+      // Now server accepts the create request -> originating form MUST close.
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'SameInstDraft.pdf', name: 'SameInstDraft.pdf', is_template: false, size_bytes: 100 },
+            state: {
+              open: true,
+              serverInstanceId: 'srv-17d-cancel',
+              sessionId: 'srv-17d-s3',
+              stateSeq: 6,
+              path: 'SameInstDraft.pdf',
+              revision: 1,
+              fields: [],
+            },
+          });
+        }
+        if (path === '/api/sheets') {
+          return jsonResp({
+            sheets: [
+              { path: 'SameInstDraft.pdf', name: 'SameInstDraft.pdf', is_template: false, size_bytes: 100 },
+              { path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 },
+            ],
+            templates: [{ path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 }],
+            characters: [{ path: 'SameInstDraft.pdf', name: 'SameInstDraft.pdf', is_template: false, size_bytes: 100 }],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'SameInstDraft');
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'accepted create must close its originating form',
+      );
+
+      // 32: Per-banner generation ownership for overlapping open/create requests with
+      // identical text AND showBanner auto-clear timer ownership.
+      // 32a: Two overlapping openSheet('OverlapHero.pdf') calls -> stale first response must
+      // NOT clear the second request's identical 'Loading OverlapHero.pdf…' banner.
+      let resolveOpen1;
+      let resolveOpen2;
+      let openReqCount = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') {
+          openReqCount += 1;
+          if (openReqCount === 1) return new Promise((r) => { resolveOpen1 = r; });
+          return new Promise((r) => { resolveOpen2 = r; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const open1Promise = openSheet('OverlapHero.pdf');
+      const open2Promise = openSheet('OverlapHero.pdf');
+      assert.equal(element('banner').textContent, 'Loading OverlapHero.pdf…');
+      // First open returns a stale stateSeq (< 6) -> applied = false, must NOT clear open2's banner!
+      resolveOpen1(
+        jsonResp({
+          status: 'ok',
+          state: {
+            open: true,
+            serverInstanceId: 'srv-17d-cancel',
+            sessionId: 'srv-17d-stale',
+            stateSeq: 1,
+            path: 'OverlapHero.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      );
+      await open1Promise;
+      assert.equal(
+        element('banner').textContent,
+        'Loading OverlapHero.pdf…',
+        'stale first open must NOT clear the second overlapping open banner with identical text',
+      );
+      // Second open also resolves stale while still owning the banner -> MUST clear its own banner.
+      resolveOpen2(
+        jsonResp({
+          status: 'ok',
+          state: {
+            open: true,
+            serverInstanceId: 'srv-17d-cancel',
+            sessionId: 'srv-17d-stale2',
+            stateSeq: 2,
+            path: 'OverlapHero.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      );
+      await open2Promise;
+      assert.equal(
+        element('banner').textContent,
+        '',
+        'obsolete request that still owns the banner must clear it on completion',
+      );
+
+      // 32b: Two overlapping createCharacterFromTemplate calls with identical character name.
+      let resolveCreate1;
+      let resolveCreate2;
+      let createReqCount = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          createReqCount += 1;
+          if (createReqCount === 1) return new Promise((r) => { resolveCreate1 = r; });
+          return new Promise((r) => { resolveCreate2 = r; });
+        }
+        if (path === '/api/sheets') {
+          return jsonResp({
+            sheets: [{ path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 }],
+            templates: [{ path: 'templates/MPMB-2024-Blank.pdf', name: 'MPMB-2024-Blank.pdf', is_template: true, size_bytes: 100 }],
+            characters: [],
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const create1Promise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'SameName');
+      const create2Promise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'SameName');
+      assert.equal(element('banner').textContent, 'Creating SameName…');
+      resolveCreate1(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'SameName.pdf', name: 'SameName.pdf', is_template: false, size_bytes: 100 },
+          state: {
+            open: true,
+            serverInstanceId: 'srv-17d-cancel',
+            sessionId: 'srv-17d-stale-c1',
+            stateSeq: 1,
+            path: 'SameName.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      );
+      await create1Promise;
+      assert.equal(
+        element('banner').textContent,
+        'Creating SameName…',
+        'stale first create must NOT clear the second overlapping create banner with identical text',
+      );
+      resolveCreate2(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'SameName.pdf', name: 'SameName.pdf', is_template: false, size_bytes: 100 },
+          state: {
+            open: true,
+            serverInstanceId: 'srv-17d-cancel',
+            sessionId: 'srv-17d-stale-c2',
+            stateSeq: 2,
+            path: 'SameName.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      );
+      await create2Promise;
+      assert.equal(element('banner').textContent, '');
+
+      // 32c: showBanner auto-clear timer checks banner generation token rather than text equality.
+      showBanner('Duplicate Toast', 'ok', 2500);
+      const firstBannerTid = showBanner._t;
+      const firstBannerCb = scheduledTimers.get(firstBannerTid).fn;
+      showBanner('Duplicate Toast', 'ok', 2500);
+      assert.equal(
+        scheduledTimers.has(firstBannerTid),
+        false,
+        'newer banner must cancel the earlier auto-clear timer',
+      );
+      // Even if the superseded callback runs directly, token mismatch prevents hiding newer banner.
+      firstBannerCb();
+      assert.equal(element('banner').textContent, 'Duplicate Toast');
+      assert.equal(element('banner').className, 'banner ok');
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {

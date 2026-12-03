@@ -21,6 +21,8 @@
     pendingSessionRefreshInFlight: null,
     pendingSessionRefreshInFlightInst: null,
     pendingSessionRefreshRetryQueued: false,
+    pendingSessionRefreshAttempts: 0,
+    pendingSessionRefreshTimer: null,
     lastStateSeq: 0,
     sessionFetchSeq: 0,
     appliedSessionFetchSeq: 0,
@@ -74,21 +76,34 @@
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
+  let bannerSeq = 0;
   function showBanner(msg, kind = 'ok', autoClearMs = 4500) {
     const el = $('banner');
+    clearTimeout(showBanner._t);
+    showBanner._t = null;
+    const token = ++bannerSeq;
     if (!msg) {
       el.className = 'banner hidden';
       el.textContent = '';
-      return;
+      return token;
     }
     el.className = `banner ${kind}`;
     el.textContent = msg;
     if (autoClearMs > 0) {
-      clearTimeout(showBanner._t);
       showBanner._t = setTimeout(() => {
-        if (el.textContent === msg) el.className = 'banner hidden';
+        if (bannerSeq === token) {
+          el.className = 'banner hidden';
+          el.textContent = '';
+        }
       }, autoClearMs);
     }
+    return token;
+  }
+
+  function clearBannerIfOwner(token, expectedMsg = null) {
+    if (!token || bannerSeq !== token) return;
+    if (expectedMsg !== null && $('banner').textContent !== expectedMsg) return;
+    showBanner('');
   }
 
   function updateConnDot() {
@@ -277,12 +292,23 @@
     }
   }
 
+  const MAX_PENDING_SESSION_REFRESH_RETRIES = 3;
+
+  function clearPendingSessionRefreshRetryTimer() {
+    if (appState.pendingSessionRefreshTimer !== null) {
+      clearTimeout(appState.pendingSessionRefreshTimer);
+      appState.pendingSessionRefreshTimer = null;
+    }
+  }
+
   async function refreshSession() {
     const fetchSeq = ++appState.sessionFetchSeq;
     const startAuthEpoch = appState.authoritativeEpoch;
     try {
       const state = await api('/api/session/state');
-      if (!state || fetchSeq < appState.appliedSessionFetchSeq) return;
+      if (!state || fetchSeq < appState.appliedSessionFetchSeq) {
+        return { ok: true, retryable: false };
+      }
       // Never allow an HTTP session read that raced with an authoritative WebSocket
       // event (or while WebSocket holds authority on another instance) to retire
       // the authoritative WebSocket server instance.
@@ -291,12 +317,15 @@
       if (applySessionState(state, { allowAdoptNewInstance: canAdoptNewInstance })) {
         appState.appliedSessionFetchSeq = fetchSeq;
       }
+      return { ok: true, retryable: false };
     } catch (err) {
-      if (err.message !== 'Authentication required') showBanner(err.message, 'err');
+      const isAuthError = err.message === 'Authentication required' || err.status === 401;
+      if (!isAuthError) showBanner(err.message, 'err');
+      return { ok: false, retryable: !isAuthError };
     }
   }
 
-  function triggerPendingSessionRefresh({ queueRetryIfInFlight = false } = {}) {
+  function triggerPendingSessionRefresh({ queueRetryIfInFlight = false, fromRetryTimer = false } = {}) {
     const inst = appState.pendingSessionRefreshInstanceId;
     if (!inst || inst !== appState.lastServerInstanceId || appState.activeInteraction) {
       return null;
@@ -310,20 +339,49 @@
       }
       return appState.pendingSessionRefreshInFlight;
     }
+    if (!fromRetryTimer) {
+      clearPendingSessionRefreshRetryTimer();
+      appState.pendingSessionRefreshAttempts = 0;
+    }
     appState.pendingSessionRefreshRetryQueued = false;
-    const p = refreshSession().finally(() => {
-      if (appState.pendingSessionRefreshInFlight === p) {
-        appState.pendingSessionRefreshInFlight = null;
-        appState.pendingSessionRefreshInFlightInst = null;
-        if (
-          appState.pendingSessionRefreshRetryQueued &&
-          appState.pendingSessionRefreshInstanceId === inst &&
-          appState.lastServerInstanceId === inst &&
-          !appState.activeInteraction
-        ) {
-          appState.pendingSessionRefreshRetryQueued = false;
-          triggerPendingSessionRefresh();
-        }
+    const p = refreshSession().then((res) => {
+      if (appState.pendingSessionRefreshInFlight !== p) return;
+      appState.pendingSessionRefreshInFlight = null;
+      appState.pendingSessionRefreshInFlightInst = null;
+      if (
+        appState.pendingSessionRefreshInstanceId !== inst ||
+        appState.lastServerInstanceId !== inst ||
+        appState.activeInteraction
+      ) {
+        appState.pendingSessionRefreshRetryQueued = false;
+        clearPendingSessionRefreshRetryTimer();
+        return;
+      }
+      if (appState.pendingSessionRefreshRetryQueued) {
+        appState.pendingSessionRefreshRetryQueued = false;
+        triggerPendingSessionRefresh();
+        return;
+      }
+      if (
+        res &&
+        !res.ok &&
+        res.retryable &&
+        appState.pendingSessionRefreshAttempts < MAX_PENDING_SESSION_REFRESH_RETRIES
+      ) {
+        const attempt = appState.pendingSessionRefreshAttempts;
+        appState.pendingSessionRefreshAttempts += 1;
+        const delayMs = 1000 * (2 ** attempt);
+        clearPendingSessionRefreshRetryTimer();
+        appState.pendingSessionRefreshTimer = setTimeout(() => {
+          appState.pendingSessionRefreshTimer = null;
+          if (
+            appState.pendingSessionRefreshInstanceId === inst &&
+            appState.lastServerInstanceId === inst &&
+            !appState.activeInteraction
+          ) {
+            triggerPendingSessionRefresh({ fromRetryTimer: true });
+          }
+        }, delayMs);
       }
     });
     appState.pendingSessionRefreshInFlight = p;
@@ -373,6 +431,8 @@
       appState.pendingSessionRefreshInFlight = null;
       appState.pendingSessionRefreshInFlightInst = null;
       appState.pendingSessionRefreshRetryQueued = false;
+      appState.pendingSessionRefreshAttempts = 0;
+      clearPendingSessionRefreshRetryTimer();
       // Invalidate any displayed sheet and PDF view belonging to the retired
       // server so neither stays on screen if the new server is initially busy
       // or reports no open sheet.
@@ -475,6 +535,8 @@
       }
       appState.pendingSessionRefreshInstanceId = null;
       appState.pendingSessionRefreshRetryQueued = false;
+      appState.pendingSessionRefreshAttempts = 0;
+      clearPendingSessionRefreshRetryTimer();
       closeFieldModal();
       appState.sheet = null;
       clearPdfView();
@@ -525,6 +587,8 @@
     }
     appState.pendingSessionRefreshInstanceId = null;
     appState.pendingSessionRefreshRetryQueued = false;
+    appState.pendingSessionRefreshAttempts = 0;
+    clearPendingSessionRefreshRetryTimer();
     const sessionChanged = prevPath !== state.path || prevSessionId !== nextSessionId;
     if (sessionChanged) {
       closeFieldModal();
@@ -1342,6 +1406,7 @@
     if (!appState.sheet && (appState.lastServerInstanceId || nextInst)) {
       appState.pendingSessionRefreshInstanceId = appState.lastServerInstanceId || nextInst;
     }
+    clearPendingSessionRefreshRetryTimer();
     if (appState.activeInteraction) {
       retireInteraction(appState.activeInteraction.id, appState.activeInteraction.serverInstanceId);
     }
@@ -1787,7 +1852,7 @@
           if (applyHttpSessionState(res.state) && switchedToNewSession) {
             appState.page = 0;
             showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
-            if (activeNewCharModalInstance === null) {
+            if (activeNewCharModalInstance === null && !appState.activeInteraction) {
               switchTab('play');
               const destFocus = $('btn-classes');
               if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
@@ -2009,8 +2074,9 @@
       return;
     }
     const creatingMsg = `Creating ${trimmed}…`;
+    let bannerToken = 0;
     try {
-      showBanner(creatingMsg, 'warn', 0);
+      bannerToken = showBanner(creatingMsg, 'warn', 0);
       const body = { template, name: trimmed, open: true, force };
       if (discard) body.discard = discard;
       const res = await api('/api/sheets/new', { method: 'POST', json: body });
@@ -2033,24 +2099,25 @@
         appState.page = 0;
         const createdPath = res.sheet?.path || trimmed;
         showBanner(`Created and opened ${createdPath}`, 'ok', 3000);
-        // Do not switch tabs or steal focus behind a newer New Character form.
+        // Do not switch tabs or steal focus behind a newer New Character form or an active Acrobat prompt.
         const newerModalOpen =
           activeNewCharModalInstance !== null &&
           activeNewCharModalInstance !== modalInstance;
-        if (!newerModalOpen) {
+        if (!newerModalOpen && !appState.activeInteraction) {
           switchTab('play');
           const destFocus = $('btn-classes');
           if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
         }
-      } else if ($('banner').textContent === creatingMsg) {
-        showBanner('');
+      } else {
+        clearBannerIfOwner(bannerToken, creatingMsg);
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {
         const unverifiedInstance = isUnverifiedServerInstanceInteraction(err.data.interaction);
         const opened = openAcrobatInteraction(err.data.interaction, { allowAdoptNewInstance: false });
         if (opened) {
-          closeNewCharModal(false, modalInstance);
+          // Leave the rejected New Character draft suspended (hidden by openAcrobatInteraction)
+          // so closeAcrobatModal() restores the draft and focus once the blocking prompt clears.
           showBanner('Finish or cancel the active dialog before creating a new character', 'warn', 5000);
         } else if (unverifiedInstance) {
           showBanner('Checking server session for an active dialog…', 'warn', 5000);
@@ -2229,8 +2296,9 @@
 
   async function openSheet(path, force = false, discard = null) {
     const loadingMsg = `Loading ${path}…`;
+    let bannerToken = 0;
     try {
-      showBanner(loadingMsg, 'warn', 0);
+      bannerToken = showBanner(loadingMsg, 'warn', 0);
       const body = { path, force };
       if (discard) body.discard = discard;
       const res = await api('/api/session/open', { method: 'POST', json: body });
@@ -2238,9 +2306,11 @@
       if (applied && res.status !== 'interaction_required') {
         appState.page = 0;
         showBanner(`Loaded ${path}`, 'ok', 2500);
-        switchTab('play');
-      } else if ($('banner').textContent === loadingMsg) {
-        showBanner('');
+        if (!appState.activeInteraction) {
+          switchTab('play');
+        }
+      } else {
+        clearBannerIfOwner(bannerToken, loadingMsg);
       }
     } catch (err) {
       if (err.status === 409 && err.data && err.data.status === 'interaction_required' && err.data.interaction) {
