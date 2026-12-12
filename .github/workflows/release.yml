@@ -399,46 +399,65 @@ jobs:
           gpg --verify release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Verify release tag target and guard against signed-to-unsigned downgrade
+      - name: Ensure release tag targets build SHA and guard against signed-to-unsigned downgrade
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           GPG_SIGNED: ${{ steps.gpg_sign.outputs.signed }}
+          IS_DRAFT: ${{ inputs.draft || false }}
         run: |
           set -euo pipefail
           TAG_ERR="$(mktemp)"
-          REL_ERR="$(mktemp)"
-          trap 'rm -f "$TAG_ERR" "$REL_ERR"' EXIT
+          trap 'rm -f "$TAG_ERR"' EXIT
 
-          # 1. If the tag already exists on GitHub, verify it resolves to this exact build commit.
-          if TAG_JSON="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$TAG_ERR")"; then
-            OBJ_TYPE="$(printf '%s' "$TAG_JSON" | jq -r '.object.type')"
-            OBJ_SHA="$(printf '%s' "$TAG_JSON" | jq -r '.object.sha')"
-            while [[ "$OBJ_TYPE" == "tag" ]]; do
-              TAG_OBJ="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ_SHA")"
-              OBJ_TYPE="$(printf '%s' "$TAG_OBJ" | jq -r '.object.type')"
-              OBJ_SHA="$(printf '%s' "$TAG_OBJ" | jq -r '.object.sha')"
+          verify_tag_sha() {
+            local tag_json obj_type obj_sha tag_obj
+            tag_json="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")"
+            obj_type="$(printf '%s' "$tag_json" | jq -er '.object.type')"
+            obj_sha="$(printf '%s' "$tag_json" | jq -er '.object.sha')"
+            while [[ "$obj_type" == "tag" ]]; do
+              tag_obj="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha")"
+              obj_type="$(printf '%s' "$tag_obj" | jq -er '.object.type')"
+              obj_sha="$(printf '%s' "$tag_obj" | jq -er '.object.sha')"
             done
-            if [[ "$OBJ_SHA" != "$GITHUB_SHA" ]]; then
-              echo "Refusing to publish: tag $TAG resolves to $OBJ_SHA, which does not match build commit $GITHUB_SHA." >&2
+            if [[ "$obj_sha" != "$GITHUB_SHA" ]]; then
+              echo "Refusing to publish: tag $TAG resolves to $obj_sha, which does not match build commit $GITHUB_SHA." >&2
               exit 1
             fi
-          elif ! grep -q "HTTP 404" "$TAG_ERR"; then
+          }
+
+          # 1. Verify existing tag points to this build SHA; for non-draft releases, create missing tags explicitly against $GITHUB_SHA.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>"$TAG_ERR"; then
+            verify_tag_sha
+          elif grep -q "HTTP 404" "$TAG_ERR"; then
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              if ! gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f "ref=refs/tags/$TAG" \
+                -f "sha=$GITHUB_SHA" >/dev/null 2>"$TAG_ERR"; then
+                if grep -q "HTTP 422" "$TAG_ERR"; then
+                  verify_tag_sha
+                else
+                  cat "$TAG_ERR" >&2
+                  echo "Failed to create tag $TAG at $GITHUB_SHA." >&2
+                  exit 1
+                fi
+              fi
+            fi
+          else
             cat "$TAG_ERR" >&2
             echo "Failed to query existing tag $TAG from GitHub API." >&2
             exit 1
           fi
 
-          # 2. If a release for this tag already exists and this run is unsigned, refuse to downgrade a signed release.
+          # 2. Enumerate all releases (including drafts) and refuse signed-to-unsigned downgrade.
           if [[ "$GPG_SIGNED" != "true" ]]; then
-            if REL_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>"$REL_ERR")"; then
-              if printf '%s' "$REL_JSON" | jq -e '.assets[]?.name | select(. == "SHA256SUMS.txt.asc" or . == "RPM-GPG-KEY-mpmb-reader.asc")' >/dev/null; then
-                echo "Refusing to overwrite signed release $TAG with an unsigned build (configure GPG_PRIVATE_KEY or publish a new version tag)." >&2
-                exit 1
-              fi
-            elif ! grep -q "HTTP 404" "$REL_ERR"; then
-              cat "$REL_ERR" >&2
-              echo "Failed to query existing release $TAG from GitHub API." >&2
+            RELEASES_JSON="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
+            printf '%s' "$RELEASES_JSON" | jq -e 'type == "array" and all(.[]; type == "array" and all(.[]; type == "object" and has("assets") and (.assets | type == "array")))' >/dev/null
+            if printf '%s' "$RELEASES_JSON" | jq -e --arg tag "$TAG" '
+              [.[][] | select(.tag_name == $tag) | .assets[].name
+               | select(. == "SHA256SUMS.txt.asc" or . == "RPM-GPG-KEY-mpmb-reader.asc")] | length > 0
+            ' >/dev/null; then
+              echo "Refusing to overwrite signed release (or draft) $TAG with an unsigned build (configure GPG_PRIVATE_KEY or publish a new version tag)." >&2
               exit 1
             fi
           fi
@@ -461,6 +480,35 @@ jobs:
           subject-path: |
             release-assets/SHA256SUMS.txt.asc
             release-assets/RPM-GPG-KEY-mpmb-reader.asc
+
+      - name: Re-verify release tag target immediately before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_DRAFT: ${{ inputs.draft || false }}
+        run: |
+          set -euo pipefail
+          TAG_ERR="$(mktemp)"
+          trap 'rm -f "$TAG_ERR"' EXIT
+          if TAG_JSON="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$TAG_ERR")"; then
+            OBJ_TYPE="$(printf '%s' "$TAG_JSON" | jq -er '.object.type')"
+            OBJ_SHA="$(printf '%s' "$TAG_JSON" | jq -er '.object.sha')"
+            while [[ "$OBJ_TYPE" == "tag" ]]; do
+              TAG_OBJ="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ_SHA")"
+              OBJ_TYPE="$(printf '%s' "$TAG_OBJ" | jq -er '.object.type')"
+              OBJ_SHA="$(printf '%s' "$TAG_OBJ" | jq -er '.object.sha')"
+            done
+            if [[ "$OBJ_SHA" != "$GITHUB_SHA" ]]; then
+              echo "Refusing to publish: tag $TAG moved to $OBJ_SHA (expected $GITHUB_SHA)." >&2
+              exit 1
+            fi
+          elif [[ "$IS_DRAFT" == "true" ]] && grep -q "HTTP 404" "$TAG_ERR"; then
+            exit 0
+          else
+            cat "$TAG_ERR" >&2
+            echo "Failed to re-verify release tag $TAG before publication." >&2
+            exit 1
+          fi
 
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
