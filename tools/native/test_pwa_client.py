@@ -2924,6 +2924,31 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'edited draft must stay open when prior create finishes');
       assert.equal(element('nc-name').value, 'BrynUpdated');
       assert.equal(element('tab-play').classList.contains('active'), false, 'must not switch to Play behind edited draft');
+
+      // A stale unsaved-edits 409 after editing the same form must not prompt or retry.
+      let edited409Calls = 0;
+      let edited409Confirms = 0;
+      let resolveEdited409;
+      confirmHandler = () => { edited409Confirms += 1; return true; };
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          edited409Calls += 1;
+          return new Promise((r) => { resolveEdited409 = r; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const edited409Promise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'BrynUpdated');
+      element('nc-name').value = 'CalebDraft';
+      element('nc-name').listeners.input();
+      resolveEdited409(jsonResp({
+        error: 'unsaved edits on current sheet',
+        discardTarget: { sheet: 'AelarEdited.pdf', sessionId: 'srv-17d-aelar', revision: 1 },
+      }, 409));
+      await edited409Promise;
+      assert.equal(edited409Confirms, 0, 'stale 409 after editing draft must not open discard confirm');
+      assert.equal(edited409Calls, 1, 'stale 409 after editing draft must not retry creation');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'CalebDraft');
       closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');

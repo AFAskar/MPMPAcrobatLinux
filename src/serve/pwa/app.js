@@ -2198,22 +2198,18 @@
       }
       const target = err.data && err.data.discardTarget;
       if (err.status === 409 && !force && target) {
-        const originatingFormActive =
+        const originatingDraftCurrent = () =>
           modalInstance === null
             ? activeNewCharModalInstance === null
-            : activeNewCharModalInstance === modalInstance;
-        if (!originatingFormActive) {
+            : isSubmittedDraftUnchanged();
+        if (!originatingDraftCurrent()) {
           showBanner(`Creation request for ${trimmed} is out of date`, 'warn', 5000);
           return;
         }
         if (
           confirm(`${err.message}\n\nDiscard unsaved edits on ${target.sheet} (rev ${target.revision}) and create ${trimmed}?`)
         ) {
-          const stillActiveAfterConfirm =
-            modalInstance === null
-              ? activeNewCharModalInstance === null
-              : activeNewCharModalInstance === modalInstance;
-          if (!stillActiveAfterConfirm) {
+          if (!originatingDraftCurrent()) {
             showBanner(`Creation request for ${trimmed} is out of date`, 'warn', 5000);
             return;
           }
