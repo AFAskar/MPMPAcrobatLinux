@@ -1477,7 +1477,9 @@ impl SheetWorker {
         self.last_save_conflict = None;
         self.active = Some(active_sheet);
         if startup_dirty && self.autosave {
-            if let Err(err) = self.persist_active(false) {
+            if let Err(err) = self
+                .persist_active_with_extracted(false, Some(Value::Object(extracted_obj.clone())))
+            {
                 eprintln!("WARN: autosave after startup edits failed: {err:#}");
             }
         }
@@ -1488,8 +1490,8 @@ impl SheetWorker {
         Ok(json!({"status": "ok", "state": state}))
     }
 
-    fn build_state_payload(&self) -> Result<Value> {
-        let Some(sh) = &self.active else {
+    fn build_state_payload(&mut self) -> Result<Value> {
+        let Some(sh) = self.active.as_mut() else {
             let git = self.store.git_status_best_effort();
             let active_interaction = self.bridge.active_public();
             let state_seq = self.bridge.next_state_seq();
@@ -1507,7 +1509,24 @@ impl SheetWorker {
         let Value::Object(extracted_obj) = sh.rt.eval(EXTRACT_STATE_JS)? else {
             bail!("state extraction did not return an object");
         };
-        Ok(self.assemble_active_state_payload(sh, extracted_obj))
+        let mut mutated = false;
+        if let Some(rev) = extracted_obj.get("revision").and_then(|v| v.as_u64()) {
+            if rev != sh.revision {
+                sh.revision = rev;
+                sh.projected = None;
+                sh.page_pngs.clear();
+                sh.page_sizes.clear();
+                sh.dirty_since_save = true;
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.sync_tracker.mark_dirty();
+        }
+        Ok(self.assemble_active_state_payload(
+            self.active.as_ref().expect("active sheet is present"),
+            extracted_obj,
+        ))
     }
 
     fn assemble_active_state_payload(
@@ -1797,14 +1816,33 @@ impl SheetWorker {
     }
 
     fn persist_active(&mut self, force: bool) -> Result<SaveResult> {
+        self.persist_active_with_extracted(force, None)
+    }
+
+    fn persist_active_with_extracted(
+        &mut self,
+        force: bool,
+        pre_extracted: Option<Value>,
+    ) -> Result<SaveResult> {
         let sh = self.active.as_mut().context("no sheet is open")?;
         sh.rt.ready()?;
-        let rev = sh
-            .rt
-            .eval("__host.revision")
-            .ok()
+        // Evaluate (or reuse) `EXTRACT_STATE_JS` BEFORE taking `rt.snapshot()` so any
+        // side effects in embedded menu `cEnable`/`cMarked` scripts are reflected in
+        // both the projected PDF bytes and the sidecar at the exact same revision.
+        let extracted = match pre_extracted {
+            Some(val) => val,
+            None => sh.rt.eval(EXTRACT_STATE_JS).unwrap_or(Value::Null),
+        };
+        let rev = extracted
+            .get("revision")
             .and_then(|v| v.as_u64())
-            .unwrap_or(sh.revision);
+            .unwrap_or_else(|| {
+                sh.rt
+                    .eval("__host.revision")
+                    .ok()
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(sh.revision)
+            });
         if rev != sh.revision {
             sh.revision = rev;
             sh.projected = None;
@@ -1817,7 +1855,6 @@ impl SheetWorker {
         // publication failed, retry ONLY the sidecar write without overwriting
         // the PDF (unless the sheet has new edits or `force` was requested).
         if !force && !sh.dirty_since_save && sh.sidecar_dirty {
-            let extracted = sh.rt.eval(EXTRACT_STATE_JS).unwrap_or(Value::Null);
             let sidecar = build_state_sidecar(&sh.rel_path, &extracted, &sh.disk_sha256);
             self.store
                 .write_sidecar_atomic(&sh.rel_path, &sh.disk_sha256, &sidecar)?;
@@ -1851,7 +1888,6 @@ impl SheetWorker {
         }
         sh.projected = Some((sh.revision, pdf_bytes.clone()));
 
-        let extracted = sh.rt.eval(EXTRACT_STATE_JS).unwrap_or(Value::Null);
         let sidecar = build_state_sidecar(
             &sh.rel_path,
             &extracted,
@@ -8008,6 +8044,21 @@ mod tests {
             menu_enable_js,
             None,
         );
+        let two_phase_menu_js = r#"
+            var __phase = 0;
+            app.addMenuItem({
+                cName: "TwoPhaseMenuCheck",
+                cUser: "Two Phase Menu Check",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; __phase += 1; if (__phase === 1) { getField('PC Name').value = 'Draft'; } else if (__phase === 2) { getField('PC Name').value = 'Confirmed'; }"
+            });
+        "#;
+        make_scripted_hp_pdf(
+            &base.join("ExistingTwoPhaseMenuAuto.pdf"),
+            "10",
+            two_phase_menu_js,
+            None,
+        );
         make_scripted_hp_pdf(
             &base.join("ExistingAlertOnly.pdf"),
             "10",
@@ -8418,6 +8469,61 @@ mod tests {
             disk_pc_name(&base.join("ExistingMenuEnableAuto.pdf")),
             "MenuEnableHero"
         );
+        // 6c. Two successive menu-predicate evaluations with distinct persistent effects:
+        //     startup open evaluates phase 1 ("Draft") ONCE and autosaves "Draft" to both
+        //     PDF and sidecar cleanly (never re-running phase 2 mid-save and claiming clean);
+        //     a subsequent state read evaluates phase 2 ("Confirmed"), marks dirtySinceSave=true,
+        //     blocks silent discard with 409 unsaved_edits, and explicit save persists "Confirmed".
+        let (st, opened_2p) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingTwoPhaseMenuAuto.pdf" }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "two-phase menu open failed: {opened_2p}"
+        );
+        assert_eq!(opened_2p["state"]["character"]["name"], "Draft");
+        assert_eq!(opened_2p["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingTwoPhaseMenuAuto.pdf")),
+            "Draft"
+        );
+        let sc_draft: Value = serde_json::from_slice(
+            &std::fs::read(base.join("ExistingTwoPhaseMenuAuto.pdf.state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sc_draft["character"]["name"], "Draft");
+        // Second extraction triggers phase 2 ("Confirmed") -> must mark dirtySinceSave=true
+        // and refuse silent discard on switch until saved.
+        let (st_st2, st2) = get_json(&app_auto, "/api/session/state").await;
+        assert_eq!(st_st2, StatusCode::OK);
+        assert_eq!(st2["character"]["name"], "Confirmed");
+        assert_eq!(st2["dirtySinceSave"], true);
+        let (st_sw2, sw2_body) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({"path": "OtherClean.pdf"}),
+        )
+        .await;
+        assert_eq!(st_sw2, StatusCode::CONFLICT);
+        assert_eq!(sw2_body["code"], "unsaved_edits");
+        let (st_sv2, sv2_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_eq!(st_sv2, StatusCode::OK, "save phase 2 failed: {sv2_body}");
+        assert_eq!(sv2_body["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingTwoPhaseMenuAuto.pdf")),
+            "Confirmed"
+        );
+        let (st, _) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({"path": "OtherClean.pdf"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
         let (st, _) = post_json(
             &app_auto,
             "/api/session/open",

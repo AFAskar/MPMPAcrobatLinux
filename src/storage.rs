@@ -3205,6 +3205,11 @@ fn validate_safe_rel_pdf_path(rel: &str) -> Result<Vec<String>> {
     if parts.is_empty() {
         bail!("sheet path is empty");
     }
+    for dir_seg in &parts[..parts.len() - 1] {
+        if dir_seg.to_ascii_lowercase().ends_with(".state.json") {
+            bail!("sheet path directory cannot use reserved .state.json suffix");
+        }
+    }
     let normalized = parts.join("/");
     if !normalized.to_ascii_lowercase().ends_with(".pdf") {
         bail!("sheet path must end with .pdf");
@@ -5969,6 +5974,28 @@ mod tests {
                 "publish_new_sheet_bytes with nonregular primary sidecar path must fail: {nonreg_pub_err:#}"
             );
             assert!(!dir.join("NonRegSc.pdf").exists());
+
+            // Creating or uploading under a directory named `*.state.json` must be rejected
+            // so a character cannot create a directory at another character's future sidecar path.
+            let reserved_dir_err = store
+                .create_sheet_from_template(
+                    "templates/MPMB-2024-Blank.pdf",
+                    "RootHero.pdf.state.json/Other",
+                )
+                .unwrap_err();
+            assert!(
+                format!("{reserved_dir_err:#}").contains(".state.json"),
+                "create under reserved .state.json directory must fail: {reserved_dir_err:#}"
+            );
+            assert!(!dir.join("RootHero.pdf.state.json").exists());
+            let reserved_up_err = store
+                .upload_sheet("RootHero.pdf.state.json/Other.pdf", &tpl_bytes, false)
+                .unwrap_err();
+            assert!(
+                format!("{reserved_up_err:#}").contains(".state.json"),
+                "upload under reserved .state.json directory must fail: {reserved_up_err:#}"
+            );
+            assert!(!dir.join("RootHero.pdf.state.json").exists());
 
             // On Linux casefold filesystems where `templateſ` (U+017F) resolves to `templates`,
             // verify both direct-open classification and create-to-missing-file are blocked,
