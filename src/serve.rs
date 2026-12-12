@@ -1490,8 +1490,30 @@ impl SheetWorker {
         Ok(json!({"status": "ok", "state": state}))
     }
 
+    fn reconcile_active_revision(&mut self, extracted_rev: Option<u64>) -> bool {
+        let mut mutated = false;
+        if let Some(sh) = self.active.as_mut() {
+            let live_rev = extracted_rev
+                .or_else(|| sh.rt.eval("__host.revision").ok().and_then(|v| v.as_u64()));
+            if let Some(rev) = live_rev {
+                if rev != sh.revision {
+                    sh.revision = rev;
+                    sh.projected = None;
+                    sh.page_pngs.clear();
+                    sh.page_sizes.clear();
+                    sh.dirty_since_save = true;
+                    mutated = true;
+                }
+            }
+        }
+        if mutated {
+            self.sync_tracker.mark_dirty();
+        }
+        mutated
+    }
+
     fn build_state_payload(&mut self) -> Result<Value> {
-        let Some(sh) = self.active.as_mut() else {
+        if self.active.is_none() {
             let git = self.store.git_status_best_effort();
             let active_interaction = self.bridge.active_public();
             let state_seq = self.bridge.next_state_seq();
@@ -1505,24 +1527,23 @@ impl SheetWorker {
                 "pdfium": self.renderer.is_some(),
                 "activeInteraction": active_interaction,
             }));
+        }
+        let eval_res = self
+            .active
+            .as_ref()
+            .expect("active sheet is present")
+            .rt
+            .eval(EXTRACT_STATE_JS);
+        let extracted_rev = match &eval_res {
+            Ok(Value::Object(obj)) => obj.get("revision").and_then(|v| v.as_u64()),
+            _ => None,
         };
-        let Value::Object(extracted_obj) = sh.rt.eval(EXTRACT_STATE_JS)? else {
+        // Reconcile any revision bump before propagating extraction errors so a
+        // throwing menu predicate that mutated fields cannot leave the sheet clean.
+        self.reconcile_active_revision(extracted_rev);
+        let Value::Object(extracted_obj) = eval_res? else {
             bail!("state extraction did not return an object");
         };
-        let mut mutated = false;
-        if let Some(rev) = extracted_obj.get("revision").and_then(|v| v.as_u64()) {
-            if rev != sh.revision {
-                sh.revision = rev;
-                sh.projected = None;
-                sh.page_pngs.clear();
-                sh.page_sizes.clear();
-                sh.dirty_since_save = true;
-                mutated = true;
-            }
-        }
-        if mutated {
-            self.sync_tracker.mark_dirty();
-        }
         Ok(self.assemble_active_state_payload(
             self.active.as_ref().expect("active sheet is present"),
             extracted_obj,
@@ -1824,32 +1845,44 @@ impl SheetWorker {
         force: bool,
         pre_extracted: Option<Value>,
     ) -> Result<SaveResult> {
-        let sh = self.active.as_mut().context("no sheet is open")?;
-        sh.rt.ready()?;
-        // Evaluate (or reuse) `EXTRACT_STATE_JS` BEFORE taking `rt.snapshot()` so any
-        // side effects in embedded menu `cEnable`/`cMarked` scripts are reflected in
-        // both the projected PDF bytes and the sidecar at the exact same revision.
+        if self.active.is_none() {
+            bail!("no sheet is open");
+        }
+        // Only drain pending timers via `rt.ready()` when we are extracting fresh
+        // state here; when reusing `pre_extracted` from startup open, avoid any
+        // state-mutating call between the reused extraction and `rt.snapshot()` so
+        // PDF bytes, sidecar, open response, and live runtime stay at one revision.
         let extracted = match pre_extracted {
             Some(val) => val,
-            None => sh.rt.eval(EXTRACT_STATE_JS).unwrap_or(Value::Null),
+            None => {
+                let ready_res = self
+                    .active
+                    .as_ref()
+                    .expect("active sheet is present")
+                    .rt
+                    .ready();
+                if let Err(err) = ready_res {
+                    self.reconcile_active_revision(None);
+                    return Err(err);
+                }
+                let eval_res = self
+                    .active
+                    .as_ref()
+                    .expect("active sheet is present")
+                    .rt
+                    .eval(EXTRACT_STATE_JS);
+                match eval_res {
+                    Ok(val) => val,
+                    Err(_) => {
+                        self.reconcile_active_revision(None);
+                        Value::Null
+                    }
+                }
+            }
         };
-        let rev = extracted
-            .get("revision")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| {
-                sh.rt
-                    .eval("__host.revision")
-                    .ok()
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(sh.revision)
-            });
-        if rev != sh.revision {
-            sh.revision = rev;
-            sh.projected = None;
-            sh.page_pngs.clear();
-            sh.page_sizes.clear();
-            sh.dirty_since_save = true;
-        }
+        let extracted_rev = extracted.get("revision").and_then(|v| v.as_u64());
+        self.reconcile_active_revision(extracted_rev);
+        let sh = self.active.as_mut().expect("active sheet is present");
 
         // If a prior save already replaced the PDF on disk and only sidecar
         // publication failed, retry ONLY the sidecar write without overwriting
@@ -8059,6 +8092,36 @@ mod tests {
             two_phase_menu_js,
             None,
         );
+        let menu_timer_js = r#"
+            var __timerPhase = 0;
+            app.addMenuItem({
+                cName: "MenuTimerCheck",
+                cUser: "Menu Timer Check",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; if (!__timerPhase) { __timerPhase = 1; getField('PC Name').value = 'Draft'; this.delay = true; app.setTimeOut(\"getField('PC Name').value = 'Confirmed'; this.delay = false;\", 10); }"
+            });
+        "#;
+        make_scripted_hp_pdf(
+            &base.join("ExistingMenuTimerAuto.pdf"),
+            "10",
+            menu_timer_js,
+            None,
+        );
+        let menu_throw_js = r#"
+            var __throwCount = 0;
+            app.addMenuItem({
+                cName: "MenuThrowCheck",
+                cUser: "Menu Throw Check",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; __throwCount += 1; if (__throwCount === 2) { getField('PC Name').value = 'ThrownEdit'; throw new Error('menu predicate failed after mutation'); }"
+            });
+        "#;
+        make_scripted_hp_pdf(
+            &base.join("ExistingMenuThrow.pdf"),
+            "10",
+            menu_throw_js,
+            None,
+        );
         make_scripted_hp_pdf(
             &base.join("ExistingAlertOnly.pdf"),
             "10",
@@ -8516,6 +8579,87 @@ mod tests {
         assert_eq!(
             disk_pc_name(&base.join("ExistingTwoPhaseMenuAuto.pdf")),
             "Confirmed"
+        );
+        // 6d. Startup menu predicate that mutates to "Draft" and schedules a timer for
+        //     "Confirmed": startup autosave must NOT drain the timer between the reused
+        //     extraction and snapshot (keeping PDF, sidecar, and open response aligned on
+        //     "Draft"); a subsequent save drains the timer and writes "Confirmed" to both.
+        let (st, opened_timer) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuTimerAuto.pdf" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "menu-timer open failed: {opened_timer}");
+        assert_eq!(opened_timer["state"]["character"]["name"], "Draft");
+        assert_eq!(opened_timer["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuTimerAuto.pdf")),
+            "Draft",
+            "startup autosave PDF must match reused extraction instead of draining timer mid-save"
+        );
+        let sc_timer_draft: Value = serde_json::from_slice(
+            &std::fs::read(base.join("ExistingMenuTimerAuto.pdf.state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sc_timer_draft["character"]["name"], "Draft");
+        let (st_sv_t, sv_t_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_eq!(
+            st_sv_t,
+            StatusCode::OK,
+            "follow-up save draining timer failed: {sv_t_body}"
+        );
+        assert_eq!(sv_t_body["state"]["character"]["name"], "Confirmed");
+        assert_eq!(sv_t_body["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuTimerAuto.pdf")),
+            "Confirmed"
+        );
+        let sc_timer_confirmed: Value = serde_json::from_slice(
+            &std::fs::read(base.join("ExistingMenuTimerAuto.pdf.state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sc_timer_confirmed["character"]["name"], "Confirmed");
+
+        // 6e. Clean startup followed by a throwing extraction predicate that mutates
+        //     `PC Name` before throwing must still reconcile live revision & dirtySinceSave,
+        //     blocking silent switch with 409 unsaved_edits and saving "ThrownEdit" cleanly.
+        let (st, opened_throw) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuThrow.pdf" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "throw-test open failed: {opened_throw}");
+        assert_eq!(opened_throw["state"]["dirtySinceSave"], false);
+        let (st_err, err_state) = get_json(&app_auto, "/api/session/state").await;
+        assert_ne!(
+            st_err,
+            StatusCode::OK,
+            "throwing extraction must return an error: {err_state}"
+        );
+        let (st_sw_t, sw_t_body) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({"path": "OtherClean.pdf"}),
+        )
+        .await;
+        assert_eq!(
+            st_sw_t,
+            StatusCode::CONFLICT,
+            "switch after throwing mutating extraction must return 409 unsaved_edits: {sw_t_body}"
+        );
+        assert_eq!(sw_t_body["code"], "unsaved_edits");
+        let (st_sv_e, sv_e_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_eq!(
+            st_sv_e,
+            StatusCode::OK,
+            "save after throw failed: {sv_e_body}"
+        );
+        assert_eq!(sv_e_body["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuThrow.pdf")),
+            "ThrownEdit"
         );
         let (st, _) = post_json(
             &app_auto,

@@ -3173,6 +3173,18 @@ pub fn normalize_new_character_path(name: &str) -> Result<String> {
     Ok(normalized)
 }
 
+fn ends_with_reserved_sidecar_suffix(seg: &str) -> bool {
+    let mut folded = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        match ch {
+            '\u{017f}' => folded.push('s'),
+            '\u{fb05}' | '\u{fb06}' => folded.push_str("st"),
+            c => folded.push(c.to_ascii_lowercase()),
+        }
+    }
+    folded.ends_with(".state.json")
+}
+
 fn validate_safe_rel_pdf_path(rel: &str) -> Result<Vec<String>> {
     if rel.is_empty() || rel.len() > 240 {
         bail!("invalid sheet path");
@@ -3206,7 +3218,7 @@ fn validate_safe_rel_pdf_path(rel: &str) -> Result<Vec<String>> {
         bail!("sheet path is empty");
     }
     for dir_seg in &parts[..parts.len() - 1] {
-        if dir_seg.to_ascii_lowercase().ends_with(".state.json") {
+        if ends_with_reserved_sidecar_suffix(dir_seg) {
             bail!("sheet path directory cannot use reserved .state.json suffix");
         }
     }
@@ -5975,27 +5987,34 @@ mod tests {
             );
             assert!(!dir.join("NonRegSc.pdf").exists());
 
-            // Creating or uploading under a directory named `*.state.json` must be rejected
-            // so a character cannot create a directory at another character's future sidecar path.
-            let reserved_dir_err = store
-                .create_sheet_from_template(
-                    "templates/MPMB-2024-Blank.pdf",
-                    "RootHero.pdf.state.json/Other",
-                )
-                .unwrap_err();
-            assert!(
-                format!("{reserved_dir_err:#}").contains(".state.json"),
-                "create under reserved .state.json directory must fail: {reserved_dir_err:#}"
-            );
-            assert!(!dir.join("RootHero.pdf.state.json").exists());
-            let reserved_up_err = store
-                .upload_sheet("RootHero.pdf.state.json/Other.pdf", &tpl_bytes, false)
-                .unwrap_err();
-            assert!(
-                format!("{reserved_up_err:#}").contains(".state.json"),
-                "upload under reserved .state.json directory must fail: {reserved_up_err:#}"
-            );
-            assert!(!dir.join("RootHero.pdf.state.json").exists());
+            // Creating or uploading under a directory named `*.state.json` (including Unicode
+            // casefold equivalents like `.\u{017f}tate.json` or `.\u{fb06}ate.json`) must be
+            // rejected so a character cannot create a directory at another character's sidecar path.
+            for reserved_dir in [
+                "RootHero.pdf.state.json",
+                "RootHero.pdf.\u{017f}tate.json",
+                "RootHero.pdf.\u{fb06}ate.json",
+            ] {
+                let reserved_dir_err = store
+                    .create_sheet_from_template(
+                        "templates/MPMB-2024-Blank.pdf",
+                        &format!("{reserved_dir}/Other"),
+                    )
+                    .unwrap_err();
+                assert!(
+                    format!("{reserved_dir_err:#}").contains(".state.json"),
+                    "create under reserved directory {reserved_dir} must fail: {reserved_dir_err:#}"
+                );
+                assert!(!dir.join(reserved_dir).exists());
+                let reserved_up_err = store
+                    .upload_sheet(&format!("{reserved_dir}/Other.pdf"), &tpl_bytes, false)
+                    .unwrap_err();
+                assert!(
+                    format!("{reserved_up_err:#}").contains(".state.json"),
+                    "upload under reserved directory {reserved_dir} must fail: {reserved_up_err:#}"
+                );
+                assert!(!dir.join(reserved_dir).exists());
+            }
 
             // On Linux casefold filesystems where `templateſ` (U+017F) resolves to `templates`,
             // verify both direct-open classification and create-to-missing-file are blocked,
