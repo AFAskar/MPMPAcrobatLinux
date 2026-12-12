@@ -100,14 +100,14 @@ def parse_cmd_call(cmd_str):
     def as_json(part):
         token = part[0]
         if token[0] in ("'", '"'):
-            return '"' + _JS_ESCAPE.sub(_json_escape, token[1:-1]) + '"'
+            return '"' + _JS_ESCAPE.sub(_json_escape, token[1:-1]).replace("\t", r"\t") + '"'
         return json.dumps(token)
 
     def reject_constant(value):
         raise ValueError(f"Unsupported Reader argument {value}")
 
     args = json.loads("[" + _JS_TOKEN.sub(as_json, match[2]) + "]", parse_constant=reject_constant)
-    json.dumps(args, ensure_ascii=False).encode("utf-8")  # Reject unpaired surrogates.
+    json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8")  # Reject unpaired surrogates.
     return match[1], args
 
 

@@ -1322,7 +1322,13 @@ impl SheetWorker {
         expected_rev: Option<u64>,
     ) -> Result<u64> {
         self.verify_expected_target(expected_sheet, expected_session)?;
-        let rev = Self::sync_sheet_revision(self.active.as_mut().context("no sheet is open")?);
+        let sh = self.active.as_mut().context("no sheet is open")?;
+        let previous = sh.revision;
+        let rev = Self::sync_sheet_revision(sh);
+        if rev != previous {
+            sh.dirty_since_save = true;
+            self.sync_tracker.mark_dirty();
+        }
         self.verify_page_target(expected_sheet, expected_session, expected_rev, rev)?;
         Ok(rev)
     }
@@ -5346,8 +5352,14 @@ mod tests {
             .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev0))
             .unwrap_err();
         assert!(err.to_string().contains("conflict"), "{err:#}");
+        let conflict = worker
+            .check_discard_guard("open", false, None, None)
+            .unwrap();
+        assert_eq!(conflict["code"], "unsaved_edits");
+        assert!(worker.sync_tracker.is_dirty());
         let rev1 = {
             let sh = worker.active.as_ref().unwrap();
+            assert!(sh.dirty_since_save);
             assert!(sh.revision > rev0);
             assert!(sh.projected.is_none());
             assert!(sh.page_pngs.is_empty());

@@ -62,6 +62,7 @@ def _make_readiness_report(scope, fingerprint="a" * 64):
 class ParseCmdCallTests(unittest.TestCase):
     def test_quoted_true_false_null_are_not_mutated(self):
         cases = [
+            ("Run('tab\there')", ("Run", ["tab\there"])),
             (
                 "ApplyClasses('true strike', false)",
                 ("ApplyClasses", ["true strike", False]),
@@ -159,6 +160,7 @@ class ParseCmdCallTests(unittest.TestCase):
             "ApplyClasses(-01)",
             "ApplyClasses(1.2.3)",
             "ApplyClasses(1e)",
+            "ApplyClasses(1e999)",
             "ApplyClasses(12abc)",
         ]
         for bad in bad_inputs:
