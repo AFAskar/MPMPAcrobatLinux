@@ -426,7 +426,29 @@ jobs:
             fi
           }
 
-          # 1. Verify existing tag points to this build SHA; for non-draft releases, create missing tags explicitly against $GITHUB_SHA.
+          # 1. Enumerate all releases (including drafts) and refuse signed-to-unsigned downgrade BEFORE creating any tag.
+          if [[ "$GPG_SIGNED" != "true" ]]; then
+            RELEASES_JSON="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
+            SIGNED_MATCHES="$(printf '%s' "$RELEASES_JSON" | jq -er --arg tag "$TAG" '
+              if (type == "array" and all(.[]; type == "array" and all(.[];
+                type == "object"
+                and has("tag_name") and ((.tag_name | type) == "string" or .tag_name == null)
+                and has("assets") and (.assets | type == "array")
+                and all(.assets[]; type == "object" and has("name") and (.name | type) == "string")
+              ))) then
+                [.[][] | select(.tag_name == $tag) | .assets[].name
+                 | select(. == "SHA256SUMS.txt.asc" or . == "RPM-GPG-KEY-mpmb-reader.asc")] | length
+              else
+                error("malformed GitHub releases API response")
+              end
+            ')"
+            if [[ "$SIGNED_MATCHES" -gt 0 ]]; then
+              echo "Refusing to overwrite signed release (or draft) $TAG with an unsigned build (configure GPG_PRIVATE_KEY or publish a new version tag)." >&2
+              exit 1
+            fi
+          fi
+
+          # 2. Verify existing tag points to this build SHA; for non-draft releases, create missing tags explicitly against $GITHUB_SHA.
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>"$TAG_ERR"; then
             verify_tag_sha
           elif grep -q "HTTP 404" "$TAG_ERR"; then
@@ -447,19 +469,6 @@ jobs:
             cat "$TAG_ERR" >&2
             echo "Failed to query existing tag $TAG from GitHub API." >&2
             exit 1
-          fi
-
-          # 2. Enumerate all releases (including drafts) and refuse signed-to-unsigned downgrade.
-          if [[ "$GPG_SIGNED" != "true" ]]; then
-            RELEASES_JSON="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
-            printf '%s' "$RELEASES_JSON" | jq -e 'type == "array" and all(.[]; type == "array" and all(.[]; type == "object" and has("assets") and (.assets | type == "array")))' >/dev/null
-            if printf '%s' "$RELEASES_JSON" | jq -e --arg tag "$TAG" '
-              [.[][] | select(.tag_name == $tag) | .assets[].name
-               | select(. == "SHA256SUMS.txt.asc" or . == "RPM-GPG-KEY-mpmb-reader.asc")] | length > 0
-            ' >/dev/null; then
-              echo "Refusing to overwrite signed release (or draft) $TAG with an unsigned build (configure GPG_PRIVATE_KEY or publish a new version tag)." >&2
-              exit 1
-            fi
           fi
 
       - name: Attest release artifacts (GitHub Build Provenance)
