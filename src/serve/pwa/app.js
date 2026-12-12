@@ -209,8 +209,14 @@
           : $('nc-name');
       if (target && typeof target.focus === 'function') target.focus();
     } else if (acModal && !acModal.classList.contains('hidden')) {
+      const insideAcrobat =
+        returnFocus &&
+        returnFocus.isConnected !== false &&
+        !returnFocus.disabled &&
+        typeof acModal.contains === 'function' &&
+        acModal.contains(returnFocus);
       const target =
-        returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === 'function'
+        insideAcrobat && typeof returnFocus.focus === 'function'
           ? returnFocus
           : $('am-close');
       if (target && typeof target.focus === 'function') target.focus();
@@ -516,6 +522,7 @@
       appState.pendingSessionRefreshAttempts = 0;
       clearPendingSessionRefreshRetryTimer();
       startupCreateModalInstance = null;
+      startupCreateDraftSeq = null;
       // Invalidate any displayed sheet and PDF view belonging to the retired
       // server so neither stays on screen if the new server is initially busy
       // or reports no open sheet.
@@ -1901,6 +1908,7 @@
     appState.suppressNextBlurSubmit = false;
     if (!(hadMatchingInFlight && startupCreateModalInstance !== null)) {
       startupCreateModalInstance = null;
+      startupCreateDraftSeq = null;
       restoreSuspendedNewCharModal();
     }
     if (!suppressSessionRefresh) {
@@ -1936,6 +1944,8 @@
       startupCreateModalInstance !== null && startupCreateModalInstance === activeNewCharModalInstance
         ? startupCreateModalInstance
         : null;
+    const originatingCreateDraftSeq =
+      originatingCreateModal !== null ? startupCreateDraftSeq : null;
     try {
       const res = await api(`/api/session/interaction/${encodeURIComponent(interId)}`, {
         method: 'POST',
@@ -1954,8 +1964,14 @@
           res.state.open &&
           (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
         );
-        if (originatingCreateModal !== null && startupCreateModalInstance === originatingCreateModal) {
+        if (
+          originatingCreateModal !== null &&
+          startupCreateModalInstance === originatingCreateModal &&
+          startupCreateDraftSeq === originatingCreateDraftSeq &&
+          newCharDraftSeq === originatingCreateDraftSeq
+        ) {
           startupCreateModalInstance = null;
+          startupCreateDraftSeq = null;
           if (isCreateResult) {
             closeNewCharModal(false, originatingCreateModal);
           }
@@ -1986,8 +2002,14 @@
       const isAmbiguousTransport =
         !err || !err.status || [401, 408, 502, 503, 504].includes(err.status);
       if (isAmbiguousTransport) {
-        if (!appState.activeInteraction && originatingCreateModal !== null) {
+        if (
+          !appState.activeInteraction &&
+          originatingCreateModal !== null &&
+          startupCreateModalInstance === originatingCreateModal &&
+          startupCreateDraftSeq === originatingCreateDraftSeq
+        ) {
           startupCreateModalInstance = null;
+          startupCreateDraftSeq = null;
           restoreSuspendedNewCharModal();
         }
         if (err && err.message && err.message !== 'Authentication required' && err.status !== 401) {
@@ -1996,8 +2018,13 @@
         return;
       }
       const hadPendingCreate =
-        originatingCreateModal !== null && startupCreateModalInstance === originatingCreateModal;
-      if (hadPendingCreate) startupCreateModalInstance = null;
+        originatingCreateModal !== null &&
+        startupCreateModalInstance === originatingCreateModal &&
+        startupCreateDraftSeq === originatingCreateDraftSeq;
+      if (hadPendingCreate) {
+        startupCreateModalInstance = null;
+        startupCreateDraftSeq = null;
+      }
       if (
         err.status === 409 ||
         (appState.activeInteraction && interactionKey(appState.activeInteraction) === interKey)
@@ -2091,6 +2118,7 @@
   let activeNewCharModalInstance = null;
   let suspendedNewCharModalInstance = null;
   let startupCreateModalInstance = null;
+  let startupCreateDraftSeq = null;
   let newCharDraftSeq = 0;
 
   function suspendNewCharModalForAcrobat() {
@@ -2143,6 +2171,7 @@
     activeNewCharModalInstance = newCharModalInstanceSeq;
     suspendedNewCharModalInstance = null;
     startupCreateModalInstance = null;
+    startupCreateDraftSeq = null;
     newCharDraftSeq += 1;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
@@ -2174,6 +2203,7 @@
     activeNewCharModalInstance = null;
     suspendedNewCharModalInstance = null;
     startupCreateModalInstance = null;
+    startupCreateDraftSeq = null;
     $('new-char-modal').classList.add('hidden');
     const opener = newCharModalOpener;
     const openerTemplatePath = newCharModalOpenerTemplatePath;
@@ -2250,6 +2280,7 @@
         interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
       ) {
         startupCreateModalInstance = modalInstance;
+        startupCreateDraftSeq = submittedDraftSeq;
       }
       const createdSessionRef = res && res.state && res.state.open
         ? {

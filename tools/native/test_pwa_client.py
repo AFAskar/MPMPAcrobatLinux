@@ -78,6 +78,10 @@ PWA_HARNESS = textwrap.dedent(
               el.children.push(child);
             }
           },
+          contains(target) {
+            if (target === el) return true;
+            return el.children.some((c) => c === target || (c && typeof c.contains === 'function' && c.contains(target)));
+          },
           querySelectorAll(sel) {
             if (sel === 'button') {
               const out = [];
@@ -2801,13 +2805,15 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(appState.sheet && appState.sheet.revision, 2);
 
       // 38: Create reply uses `res.sheet` as proof of creation: refreshes Library even when
-      // state snapshot is rejected as stale (without navigating), while an ordinary Open reply
-      // without `sheet` does NOT close an owned draft.
+      // state snapshot (seq 26) is superseded by a newer server state (seq 27) before the
+      // reply arrives (without navigating), while an ordinary Open reply without `sheet` does
+      // NOT close an owned draft.
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
       element('nc-name').value = 'StaleSnapHero';
       element('tab-play').classList.remove('active');
       element('tab-library').classList.add('active');
       let libRefreshesOnStaleCreate = 0;
+      let resolveStaleSnapSubmit;
       fetchHandler = async (path) => {
         if (path === '/api/sheets/new') {
           return jsonResp({
@@ -2816,11 +2822,7 @@ PWA_HARNESS = textwrap.dedent(
           }, 202);
         }
         if (path === '/api/session/interaction/srv-17d-stale-snap-p') {
-          return jsonResp({
-            status: 'ok',
-            sheet: { path: 'StaleSnapHero.pdf', is_template: false, has_state_sidecar: false, character_name: null, level: null },
-            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-old', stateSeq: 1, path: 'StaleSnapHero.pdf', revision: 1, fields: [] },
-          });
+          return new Promise((r) => { resolveStaleSnapSubmit = r; });
         }
         if (path === '/api/sheets') {
           libRefreshesOnStaleCreate += 1;
@@ -2830,7 +2832,28 @@ PWA_HARNESS = textwrap.dedent(
       };
       await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'StaleSnapHero');
       const beforeLibCount = libRefreshesOnStaleCreate;
-      await submitInteraction({ button: 1, checked: false });
+      const staleSubmitPromise = submitInteraction({ button: 1, checked: false });
+      // A newer server state (seq 27) arrives via WS before the seq 26 create reply resolves.
+      applySessionState(
+        {
+          open: true,
+          serverInstanceId: 'srv-17d-cancel',
+          sessionId: 'srv-17d-newer27',
+          stateSeq: 27,
+          path: 'LateOpen.pdf',
+          revision: 2,
+          fields: [],
+        },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      resolveStaleSnapSubmit(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'StaleSnapHero.pdf', is_template: false, has_state_sidecar: false, character_name: null, level: null },
+          state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-created26', stateSeq: 26, path: 'StaleSnapHero.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await staleSubmitPromise;
       await flushMicrotasks();
       assert.equal(element('new-char-modal').classList.contains('hidden'), true, 'create reply with sheet must close owned draft');
       assert.equal(libRefreshesOnStaleCreate, beforeLibCount + 1, 'successful create reply must refresh Library even when state snapshot is stale');
@@ -2844,13 +2867,13 @@ PWA_HARNESS = textwrap.dedent(
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-17d-nosheet-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 26, kind: 'alert', request: { cTitle: 'Open', cMsg: 'no sheet' } },
+            interaction: { id: 'srv-17d-nosheet-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 28, kind: 'alert', request: { cTitle: 'Open', cMsg: 'no sheet' } },
           }, 202);
         }
         if (path === '/api/session/interaction/srv-17d-nosheet-p') {
           return jsonResp({
             status: 'ok',
-            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-open2', stateSeq: 27, path: 'OpenedElsewhere.pdf', revision: 1, fields: [] },
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-open2', stateSeq: 29, path: 'OpenedElsewhere.pdf', revision: 1, fields: [] },
           });
         }
         if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
@@ -2870,7 +2893,7 @@ PWA_HARNESS = textwrap.dedent(
       openAcrobatInteraction({
         id: 'srv-17d-chain-a',
         serverInstanceId: 'srv-17d-cancel',
-        stateSeq: 28,
+        stateSeq: 30,
         kind: 'alert',
         request: { cTitle: 'Prompt A', cMsg: 'Retry hits 409' },
       });
@@ -2885,11 +2908,11 @@ PWA_HARNESS = textwrap.dedent(
             open: true,
             busy: true,
             serverInstanceId: 'srv-17d-cancel',
-            stateSeq: 29,
+            stateSeq: 31,
             activeInteraction: {
               id: 'srv-17d-chain-b',
               serverInstanceId: 'srv-17d-cancel',
-              stateSeq: 29,
+              stateSeq: 31,
               kind: 'alert',
               request: { cTitle: 'Prompt B', cMsg: 'Recovered chained prompt' },
             },
@@ -2922,7 +2945,7 @@ PWA_HARNESS = textwrap.dedent(
       resolveEditedCreate(jsonResp({
         status: 'ok',
         sheet: { path: 'AelarEdited.pdf', name: 'AelarEdited.pdf', is_template: false, size_bytes: 100 },
-        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-aelar', stateSeq: 30, path: 'AelarEdited.pdf', revision: 1, fields: [] },
+        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-aelar', stateSeq: 32, path: 'AelarEdited.pdf', revision: 1, fields: [] },
       }));
       await editedCreatePromise;
       assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'edited draft must stay open when prior create finishes');
@@ -3229,6 +3252,124 @@ PWA_HARNESS = textwrap.dedent(
       );
       element('auth-modal').classList.add('hidden');
       element('field-modal').classList.add('hidden');
+
+      // 45: If Sign In opens from New Character and an Acrobat prompt suspends New Character
+      // before Unlock, Unlocking focuses #am-close inside the visible Acrobat modal rather than
+      // a hidden control in the suspended New Character form.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'AuthAcrobatDraft';
+      element('nc-create').focus();
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') return jsonResp({ error: 'unauthorized' }, 401);
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'AuthAcrobatDraft');
+      assert.equal(element('auth-modal').classList.contains('hidden'), false);
+      // Acrobat prompt arrives while Sign In is open, suspending #new-char-modal.
+      openAcrobatInteraction({
+        id: 'srv-43-b-p-auth',
+        serverInstanceId: 'srv-43-b',
+        stateSeq: 5,
+        kind: 'alert',
+        request: { cTitle: 'Prompt Under Auth', cMsg: 'Focus am-close on unlock' },
+      });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      assert.equal(element('acrobat-modal').classList.contains('hidden'), false);
+      element('auth-token-input').value = 'ok-token';
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            busy: true,
+            serverInstanceId: 'srv-43-b',
+            stateSeq: 5,
+            activeInteraction: {
+              id: 'srv-43-b-p-auth',
+              serverInstanceId: 'srv-43-b',
+              stateSeq: 5,
+              kind: 'alert',
+              request: { cTitle: 'Prompt Under Auth', cMsg: 'Focus am-close on unlock' },
+            },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        if (path === '/api/git/status') return jsonResp({ enabled: false });
+        return jsonResp({ status: 'ok' });
+      };
+      element('auth-token-save').listeners.click();
+      await flushMicrotasks();
+      assert.equal(
+        context.document.activeElement,
+        element('am-close'),
+        'unlocking Sign In while Acrobat modal is visible must focus #am-close instead of hidden #nc-create',
+      );
+      closeAcrobatModal('srv-43-b-p-auth', 'srv-43-b', { suppressSessionRefresh: true });
+      closeNewCharModal(false);
+
+      // 46: A delayed create reply from draft A must NOT close the form after the user edited
+      // the same form to draft C and submitted C's own startup prompt.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'DraftA';
+      let resolveDraftAReply;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-draft-a', serverInstanceId: 'srv-43-b', stateSeq: 10, kind: 'alert', request: { cTitle: 'Draft A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-draft-a') {
+          return new Promise((r) => { resolveDraftAReply = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftA');
+      const draftASubmitPromise = submitInteraction({ button: 1, checked: false });
+      // WS clears Draft A prompt before HTTP reply arrives, then an unrelated prompt clears and
+      // restores the form; user edits the form to Draft C and starts Draft C's startup prompt.
+      closeAcrobatModal('srv-43-b-draft-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction({
+        id: 'srv-43-b-unrel',
+        serverInstanceId: 'srv-43-b',
+        stateSeq: 11,
+        kind: 'alert',
+        request: { cTitle: 'Unrelated', cMsg: 'X' },
+      });
+      closeAcrobatModal('srv-43-b-unrel', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      element('nc-name').value = 'DraftC';
+      element('nc-name').listeners.input();
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-draft-c', serverInstanceId: 'srv-43-b', stateSeq: 12, kind: 'alert', request: { cTitle: 'Draft C', cMsg: 'C' } },
+          }, 202);
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftC');
+      // Now Draft A's delayed HTTP create reply arrives while Draft C owns the startup prompt.
+      resolveDraftAReply(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'DraftA.pdf', name: 'DraftA.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-a', stateSeq: 13, path: 'DraftA.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await draftASubmitPromise;
+      await flushMicrotasks();
+      // Clearing Draft C's prompt must still restore Draft C (proving Draft A's reply did NOT close it!).
+      closeAcrobatModal('srv-43-b-draft-c', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'delayed create reply from draft A must not close a newer draft C form',
+      );
+      assert.equal(element('nc-name').value, 'DraftC');
+      closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {

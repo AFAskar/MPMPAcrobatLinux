@@ -533,6 +533,7 @@ impl SheetStore {
     pub fn start_staged_upload(&self, rel: &str) -> Result<(String, StagedUpload)> {
         let _guard = self.lock.lock().unwrap();
         let (normalized, abs) = self.resolve_safe_pdf_path(rel)?;
+        reject_reserved_sidecar_parent_path(&normalized)?;
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -564,6 +565,7 @@ impl SheetStore {
         let (staged_size, staged_sha) = staged.staged_size_and_sha256();
         let _guard = self.lock.lock().unwrap();
         let (normalized, abs) = self.resolve_safe_pdf_path(rel)?;
+        reject_reserved_sidecar_parent_path(&normalized)?;
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -3167,10 +3169,23 @@ pub fn normalize_new_character_path(name: &str) -> Result<String> {
     };
     let parts = validate_safe_rel_pdf_path(&with_ext)?;
     let normalized = parts.join("/");
+    reject_reserved_sidecar_parent_path(&normalized)?;
     if is_template_path(&normalized) {
         bail!("character path cannot be inside templates/");
     }
     Ok(normalized)
+}
+
+fn reject_reserved_sidecar_parent_path(normalized: &str) -> Result<()> {
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() > 1 {
+        for dir_seg in &parts[..parts.len() - 1] {
+            if ends_with_reserved_sidecar_suffix(dir_seg) {
+                bail!("sheet path directory cannot use reserved .state.json suffix");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_unicode_default_ignorable(c: char) -> bool {
@@ -3242,11 +3257,6 @@ fn validate_safe_rel_pdf_path(rel: &str) -> Result<Vec<String>> {
     }
     if parts.is_empty() {
         bail!("sheet path is empty");
-    }
-    for dir_seg in &parts[..parts.len() - 1] {
-        if ends_with_reserved_sidecar_suffix(dir_seg) {
-            bail!("sheet path directory cannot use reserved .state.json suffix");
-        }
     }
     let normalized = parts.join("/");
     if !normalized.to_ascii_lowercase().ends_with(".pdf") {
@@ -6043,6 +6053,36 @@ mod tests {
                 );
                 assert!(!dir.join(reserved_dir).exists());
             }
+
+            // Pre-existing characters under a legacy `*.state.json/` directory must remain
+            // discoverable, readable, and saveable even though new creates/uploads under
+            // reserved `.state.json` directories are blocked.
+            fs::create_dir_all(dir.join("Notes.state.json")).unwrap();
+            fs::write(dir.join("Notes.state.json/LegacyHero.pdf"), &tpl_bytes).unwrap();
+            let listed_legacy_dir = store.list_sheets().unwrap();
+            assert!(
+                listed_legacy_dir
+                    .iter()
+                    .any(|s| s.path == "Notes.state.json/LegacyHero.pdf" && !s.is_template),
+                "existing character under Notes.state.json/ must remain listed: {listed_legacy_dir:?}"
+            );
+            let (_, _, read_legacy_bytes, read_legacy_sha) = store
+                .read_sheet_bytes("Notes.state.json/LegacyHero.pdf")
+                .unwrap();
+            assert_eq!(read_legacy_bytes, tpl_bytes);
+            assert!(matches!(
+                store
+                    .save_sheet_atomic(
+                        "Notes.state.json/LegacyHero.pdf",
+                        &tpl_bytes,
+                        Some(&read_legacy_sha),
+                        Some(&json!({ "character": { "name": "Legacy Dir Hero", "level": "3" } })),
+                        false,
+                    )
+                    .unwrap(),
+                SaveResult::Saved { .. }
+            ));
+            let _ = fs::remove_dir_all(dir.join("Notes.state.json"));
 
             // On Linux casefold filesystems where `templateſ` (U+017F) resolves to `templates`,
             // verify both direct-open classification and create-to-missing-file are blocked,

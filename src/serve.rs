@@ -39,14 +39,18 @@ const PWA_MANIFEST: &str = include_str!("serve/pwa/manifest.webmanifest");
 const PWA_SW_JS: &str = include_str!("serve/pwa/sw.js");
 const PWA_ICON_SVG: &str = include_str!("serve/pwa/icon.svg");
 
-const EXTRACT_STATE_JS: &str = r#"(function(){
-  // Evaluate menu enable/mark predicates first because embedded `cEnable`/`cMarked`
-  // scripts can mutate fields before we extract the consistent state and revision.
+const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
+  // Evaluate menu enable/mark predicates first when requested because embedded
+  // `cEnable`/`cMarked` scripts can mutate fields before we extract state and revision.
+  // Save paths pass `includeMenus = false` so PDF/sidecar persistence never depends on
+  // or re-triggers menu presentation predicates.
   var menus=[];
-  var rawMenus=__host.menuItems();
-  for(var mi=0;mi<rawMenus.length;mi++){
-    var rm=rawMenus[mi];
-    menus.push({name:rm.name,label:rm.label,tooltip:rm.tooltip,enabled:!!rm.enabled,marked:!!rm.marked});
+  if(includeMenus){
+    var rawMenus=__host.menuItems();
+    for(var mi=0;mi<rawMenus.length;mi++){
+      var rm=rawMenus[mi];
+      menus.push({name:rm.name,label:rm.label,tooltip:rm.tooltip,enabled:!!rm.enabled,marked:!!rm.marked});
+    }
   }
   function gv(n){var f=getField(n);return f?String(f.valueAsString||''):'';}
   function gd(n){var f=getField(n);if(!f)return '';return f._formatted!==undefined&&f._formatted!==''?String(f._formatted):String(f.valueAsString||'');}
@@ -219,7 +223,14 @@ const EXTRACT_STATE_JS: &str = r#"(function(){
     pageCount:numPages||1,
     revision:__host.revision
   };
-})()"#;
+})"#;
+
+fn extract_state_js(include_menus: bool) -> String {
+    format!(
+        "{EXTRACT_STATE_FN_JS}({})",
+        if include_menus { "true" } else { "false" }
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -624,6 +635,7 @@ struct ActiveSheet {
     sidecar_dirty: bool,
     last_tick: Instant,
     projected: Option<(u64, Vec<u8>)>,
+    last_menus: Value,
     page_pngs: BTreeMap<(i32, u64, usize), Vec<u8>>,
     page_sizes: BTreeMap<(i32, u64), (f32, f32)>,
 }
@@ -1314,10 +1326,10 @@ impl SheetWorker {
             self.capabilities,
         )?;
         rt.ready()?;
-        // Extract state BEFORE reading `__host.revision` because `EXTRACT_STATE_JS`
+        // Extract state BEFORE reading `__host.revision` because `extract_state_js(true)`
         // invokes `__host.menuItems()`, whose `cEnable`/`cMarked` scripts may run
         // one-time startup mutations or dialogs.
-        let Value::Object(extracted_obj) = rt.eval(EXTRACT_STATE_JS)? else {
+        let Value::Object(extracted_obj) = rt.eval(&extract_state_js(true))? else {
             bail!("state extraction did not return an object");
         };
         let revision = extracted_obj
@@ -1393,6 +1405,10 @@ impl SheetWorker {
         }
         self.session_seq += 1;
         let session_id = format!("{}-s{}", self.server_instance_id, self.session_seq);
+        let last_menus = extracted_obj
+            .get("menus")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         let active_sheet = ActiveSheet {
             rel_path: entry.path.clone(),
             session_id,
@@ -1404,6 +1420,7 @@ impl SheetWorker {
             sidecar_dirty,
             last_tick: Instant::now(),
             projected,
+            last_menus,
             page_pngs: BTreeMap::new(),
             page_sizes: BTreeMap::new(),
         };
@@ -1447,10 +1464,10 @@ impl SheetWorker {
         // Reject sheets that fail their startup readiness check BEFORE replacing
         // the currently active session.
         rt.ready()?;
-        // Extract state BEFORE reading `__host.revision` because `EXTRACT_STATE_JS`
+        // Extract state BEFORE reading `__host.revision` because `extract_state_js(true)`
         // invokes `__host.menuItems()`, whose `cEnable`/`cMarked` scripts may run
         // one-time startup mutations or dialogs.
-        let Value::Object(extracted_obj) = rt.eval(EXTRACT_STATE_JS)? else {
+        let Value::Object(extracted_obj) = rt.eval(&extract_state_js(true))? else {
             bail!("state extraction did not return an object");
         };
         let revision = extracted_obj
@@ -1460,6 +1477,10 @@ impl SheetWorker {
         let startup_dirty = revision > 0;
         self.session_seq += 1;
         let session_id = format!("{}-s{}", self.server_instance_id, self.session_seq);
+        let last_menus = extracted_obj
+            .get("menus")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         let active_sheet = ActiveSheet {
             rel_path: norm,
             session_id,
@@ -1471,14 +1492,14 @@ impl SheetWorker {
             sidecar_dirty: false,
             last_tick: Instant::now(),
             projected: None,
+            last_menus,
             page_pngs: BTreeMap::new(),
             page_sizes: BTreeMap::new(),
         };
         self.last_save_conflict = None;
         self.active = Some(active_sheet);
         if startup_dirty && self.autosave {
-            if let Err(err) = self
-                .persist_active_with_extracted(false, Some(Value::Object(extracted_obj.clone())))
+            if let Err(err) = self.persist_active_with_extracted(false, Some(extracted_obj.clone()))
             {
                 eprintln!("WARN: autosave after startup edits failed: {err:#}");
             }
@@ -1533,7 +1554,7 @@ impl SheetWorker {
             .as_ref()
             .expect("active sheet is present")
             .rt
-            .eval(EXTRACT_STATE_JS);
+            .eval(&extract_state_js(true));
         let extracted_rev = match &eval_res {
             Ok(Value::Object(obj)) => obj.get("revision").and_then(|v| v.as_u64()),
             _ => None,
@@ -1544,6 +1565,11 @@ impl SheetWorker {
         let Value::Object(extracted_obj) = eval_res? else {
             bail!("state extraction did not return an object");
         };
+        if let Some(menus) = extracted_obj.get("menus").cloned() {
+            if let Some(sh) = self.active.as_mut() {
+                sh.last_menus = menus;
+            }
+        }
         Ok(self.assemble_active_state_payload(
             self.active.as_ref().expect("active sheet is present"),
             extracted_obj,
@@ -1838,13 +1864,14 @@ impl SheetWorker {
 
     fn persist_active(&mut self, force: bool) -> Result<SaveResult> {
         self.persist_active_with_extracted(force, None)
+            .map(|(res, _)| res)
     }
 
     fn persist_active_with_extracted(
         &mut self,
         force: bool,
-        pre_extracted: Option<Value>,
-    ) -> Result<SaveResult> {
+        pre_extracted: Option<serde_json::Map<String, Value>>,
+    ) -> Result<(SaveResult, serde_json::Map<String, Value>)> {
         if self.active.is_none() {
             bail!("no sheet is open");
         }
@@ -1852,8 +1879,10 @@ impl SheetWorker {
         // state here; when reusing `pre_extracted` from startup open, avoid any
         // state-mutating call between the reused extraction and `rt.snapshot()` so
         // PDF bytes, sidecar, open response, and live runtime stay at one revision.
-        let extracted = match pre_extracted {
-            Some(val) => val,
+        // Fresh save extractions use `include_menus = false` so PDF/sidecar saves
+        // never depend on or re-trigger embedded menu `cEnable`/`cMarked` scripts.
+        let mut extracted_obj = match pre_extracted {
+            Some(obj) => obj,
             None => {
                 let ready_res = self
                     .active
@@ -1870,9 +1899,23 @@ impl SheetWorker {
                     .as_ref()
                     .expect("active sheet is present")
                     .rt
-                    .eval(EXTRACT_STATE_JS);
+                    .eval(&extract_state_js(false));
                 match eval_res {
-                    Ok(val) => val,
+                    Ok(Value::Object(mut obj)) => {
+                        obj.insert(
+                            "menus".into(),
+                            self.active
+                                .as_ref()
+                                .expect("active sheet is present")
+                                .last_menus
+                                .clone(),
+                        );
+                        obj
+                    }
+                    Ok(_) => {
+                        self.reconcile_active_revision(None);
+                        bail!("state extraction did not return an object");
+                    }
                     Err(err) => {
                         self.reconcile_active_revision(None);
                         return Err(err);
@@ -1880,9 +1923,10 @@ impl SheetWorker {
                 }
             }
         };
-        let extracted_rev = extracted.get("revision").and_then(|v| v.as_u64());
+        let extracted_rev = extracted_obj.get("revision").and_then(|v| v.as_u64());
         self.reconcile_active_revision(extracted_rev);
         let sh = self.active.as_mut().expect("active sheet is present");
+        let extracted = Value::Object(extracted_obj.clone());
 
         // If a prior save already replaced the PDF on disk and only sidecar
         // publication failed, retry ONLY the sidecar write without overwriting
@@ -1899,11 +1943,14 @@ impl SheetWorker {
                 .as_ref()
                 .map(|(_, b)| b.len() as u64)
                 .unwrap_or(0);
-            return Ok(SaveResult::Saved {
-                sha256: sh.disk_sha256.clone(),
-                size_bytes,
-                sidecar_written: true,
-            });
+            return Ok((
+                SaveResult::Saved {
+                    sha256: sh.disk_sha256.clone(),
+                    size_bytes,
+                    sidecar_written: true,
+                },
+                extracted_obj,
+            ));
         }
 
         let snap = sh.rt.snapshot()?;
@@ -1918,12 +1965,13 @@ impl SheetWorker {
             sh.revision = post_rev;
             sh.page_pngs.clear();
             sh.page_sizes.clear();
+            extracted_obj.insert("revision".into(), json!(post_rev));
         }
         sh.projected = Some((sh.revision, pdf_bytes.clone()));
 
         let sidecar = build_state_sidecar(
             &sh.rel_path,
-            &extracted,
+            &Value::Object(extracted_obj.clone()),
             &crate::storage::sha256_hex(&pdf_bytes),
         );
         let save_res = self.store.save_sheet_atomic(
@@ -1959,12 +2007,15 @@ impl SheetWorker {
                 self.last_save_conflict = Some(save_res.clone());
             }
         }
-        Ok(save_res)
+        Ok((save_res, extracted_obj))
     }
 
     fn save_active(&mut self, force: bool) -> Result<Value> {
-        let res = self.persist_active(force)?;
-        let state = self.build_state_payload()?;
+        let (res, extracted_obj) = self.persist_active_with_extracted(force, None)?;
+        let state = self.assemble_active_state_payload(
+            self.active.as_ref().context("no sheet is open")?,
+            extracted_obj,
+        );
         let (status, message) = match &res {
             SaveResult::Saved { .. } => ("ok", "Saved PDF & state sidecar to disk"),
             SaveResult::PartialSidecarFailed { .. } => (
@@ -1986,11 +2037,13 @@ impl SheetWorker {
     }
 
     fn do_git_sync(&mut self, message: &str) -> Result<Value> {
+        let mut saved_extracted = None;
         if self.active.is_some() {
-            let save = self.persist_active(false)?;
+            let (save, extracted_obj) = self.persist_active_with_extracted(false, None)?;
             if let SaveResult::Conflict { .. } = save {
                 bail!("PDF changed externally on disk; resolve conflict before syncing");
             }
+            saved_extracted = Some(extracted_obj);
         }
         let commit_msg = if message.trim().is_empty() {
             if let Some(sh) = &self.active {
@@ -2017,7 +2070,13 @@ impl SheetWorker {
         } else if pending && !self.sync_tracker.is_dirty() {
             self.sync_tracker.mark_dirty();
         }
-        let state = self.build_state_payload()?;
+        let state = match saved_extracted {
+            Some(extracted_obj) => self.assemble_active_state_payload(
+                self.active.as_ref().expect("active sheet is present"),
+                extracted_obj,
+            ),
+            None => self.build_state_payload()?,
+        };
         Ok(json!({
             "status": "ok",
             "sync": sync,
@@ -8125,7 +8184,28 @@ mod tests {
         make_scripted_hp_pdf(
             &base.join("ExistingMenuThrowDirectSave.pdf"),
             "10",
-            menu_throw_js,
+            r#"
+            var __alwaysThrowCount = 0;
+            app.addMenuItem({
+                cName: "AlwaysThrowAfterOpen",
+                cUser: "Always Throw After Open",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; __alwaysThrowCount += 1; if (__alwaysThrowCount >= 2) { throw new Error('persistent menu failure'); }"
+            });
+            "#,
+            None,
+        );
+        make_scripted_hp_pdf(
+            &base.join("ExistingMenuIncrementHp.pdf"),
+            "10",
+            r#"
+            app.addMenuItem({
+                cName: "IncrementHpOnEval",
+                cUser: "Increment HP",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; var hp = getField('HP Current'); hp.value = String((parseInt(hp.valueAsString, 10) || 0) + 1);"
+            });
+            "#,
             None,
         );
         make_scripted_hp_pdf(
@@ -8667,9 +8747,9 @@ mod tests {
             disk_pc_name(&base.join("ExistingMenuThrow.pdf")),
             "ThrownEdit"
         );
-        // 6f. Direct save immediately after clean startup when extraction mutates and
-        //     throws must propagate the error without publishing a partial/null sidecar
-        //     or modifying disk PDF; a retry then succeeds with complete PDF & sidecar.
+        // 6f. A menu predicate that throws on every evaluation after open must NOT block
+        //     saving live edits to the projected PDF and complete sidecar (neither on
+        //     autosave nor on explicit Save).
         let (st, opened_throw_ds) = post_json(
             &app_auto,
             "/api/session/open",
@@ -8679,44 +8759,70 @@ mod tests {
         assert_eq!(
             st,
             StatusCode::OK,
-            "direct-save throw open failed: {opened_throw_ds}"
+            "persistent-throw open failed: {opened_throw_ds}"
         );
         assert_eq!(opened_throw_ds["state"]["dirtySinceSave"], false);
-        let orig_throw_bytes = std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf")).unwrap();
-        let (st_sv_fail, sv_fail_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
-        assert_ne!(
-            st_sv_fail,
-            StatusCode::OK,
-            "direct save with throwing extraction must propagate error: {sv_fail_body}"
-        );
-        assert_eq!(
-            std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf")).unwrap(),
-            orig_throw_bytes,
-            "failed direct save must leave disk PDF intact"
-        );
-        assert!(
-            !base
-                .join("ExistingMenuThrowDirectSave.pdf.state.json")
-                .exists(),
-            "failed direct save must NOT publish a null/incomplete sidecar"
-        );
-        let (st_sv_retry, sv_retry_body) =
-            post_json(&app_auto, "/api/session/save", json!({})).await;
-        assert_eq!(
-            st_sv_retry,
-            StatusCode::OK,
-            "retry save after throwing extraction must succeed: {sv_retry_body}"
-        );
-        assert_eq!(sv_retry_body["state"]["dirtySinceSave"], false);
+        // Edit PC Name: even though the post-edit menu evaluation throws, autosave must
+        // have persisted the live edit to BOTH disk PDF and complete sidecar.
+        let _ = post_json(
+            &app_auto,
+            "/api/session/edit",
+            json!({ "field": "PC Name", "value": "SavedDespiteMenuError" }),
+        )
+        .await;
         assert_eq!(
             disk_pc_name(&base.join("ExistingMenuThrowDirectSave.pdf")),
-            "ThrownEdit"
+            "SavedDespiteMenuError",
+            "autosave must persist live edits to PDF even when menu predicates keep throwing"
         );
-        let sc_retry: Value = serde_json::from_slice(
+        let sc_despite: Value = serde_json::from_slice(
             &std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf.state.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(sc_retry["character"]["name"], "ThrownEdit");
+        assert_eq!(sc_despite["character"]["name"], "SavedDespiteMenuError");
+        // Explicit Save must also succeed cleanly with complete PDF & sidecar even while
+        // the menu predicate keeps throwing on every evaluation.
+        let (st_sv_ok, sv_ok_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_eq!(
+            st_sv_ok,
+            StatusCode::OK,
+            "explicit save must not fail when menu predicates throw: {sv_ok_body}"
+        );
+        assert_eq!(
+            sv_ok_body["state"]["character"]["name"],
+            "SavedDespiteMenuError"
+        );
+        assert_eq!(sv_ok_body["state"]["dirtySinceSave"], false);
+
+        // 6g. Save response must reuse the commit extraction instead of re-evaluating a
+        //     mutating menu predicate (writing HP 11 and returning HP 11 + clean).
+        let (st_hp_open, hp_open_body) = post_json(
+            &app_no_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuIncrementHp.pdf" }),
+        )
+        .await;
+        assert_eq!(
+            st_hp_open,
+            StatusCode::OK,
+            "hp-inc open failed: {hp_open_body}"
+        );
+        assert_eq!(hp_open_body["state"]["vitals"]["hpCurrent"], "11");
+        assert_eq!(hp_open_body["state"]["dirtySinceSave"], true);
+        let (st_hp_save, hp_save_body) =
+            post_json(&app_no_auto, "/api/session/save", json!({})).await;
+        assert_eq!(
+            st_hp_save,
+            StatusCode::OK,
+            "hp-inc save failed: {hp_save_body}"
+        );
+        assert_eq!(
+            hp_save_body["state"]["vitals"]["hpCurrent"], "11",
+            "Save response must NOT re-evaluate mutating menu predicates: {hp_save_body}"
+        );
+        assert_eq!(hp_save_body["state"]["dirtySinceSave"], false);
+        let hp_disk_pdf = Pdf::open(&base.join("ExistingMenuIncrementHp.pdf")).unwrap();
+        assert_eq!(hp_disk_pdf.fields["HP Current"].value.as_str(), Some("11"));
         let (st, _) = post_json(
             &app_auto,
             "/api/session/open",

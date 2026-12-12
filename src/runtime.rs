@@ -1834,9 +1834,11 @@ mod tests {
           var r11Noop=__host.revision;
           f.richText=true;
           var r12=__host.revision;
-          var st=f.defaultStyle;st.underline=true;f.defaultStyle=st;
+          var st=f.defaultStyle;st.underline=true;st.fontWeight=600;f.defaultStyle=st;
           var r13=__host.revision;
-          r1>r0&&r1Noop===r1&&r2>r1&&r3>r2&&r3Noop===r3&&r4>r3&&r4Noop===r4&&r5>r4&&r6>r5&&r7>r6&&r8>r7&&r8Noop===r8&&r9>r8&&r10>r9&&r10Noop===r10&&r11>r10&&r11Noop===r11&&r12>r11&&r13>r12"#,
+          f.defaultStyle=st;
+          var r13Noop=__host.revision;
+          r1>r0&&r1Noop===r1&&r2>r1&&r3>r2&&r3Noop===r3&&r4>r3&&r4Noop===r4&&r5>r4&&r6>r5&&r7>r6&&r8>r7&&r8Noop===r8&&r9>r8&&r10>r9&&r10Noop===r10&&r11>r10&&r11Noop===r11&&r12>r11&&r13>r12&&r13Noop===r13"#,
         );
     }
     #[test]
@@ -1857,7 +1859,17 @@ mod tests {
           f.value='Ignored';
           var r3=__host.revision;
           var snap=JSON.parse(__host.snapshot()).A;
-          primed&&f.valueAsString==='Replaced'&&snap.value==='Replaced'&&snap.formatted==='Shown Replaced'&&r1>r0&&r1Noop===r1&&r3>r2"#,
+          f.richText=true;
+          f.setAction('Validate',"");
+          f.value='stored';
+          var rRichBefore=__host.revision;
+          var primedRich=JSON.parse(__host.snapshot()).A.formatted==='Shown stored';
+          f.setAction('Validate',"event.target.value='stored';event.rc=false;");
+          var rRichAfterAction=__host.revision;
+          f.value='attempted';
+          var rRichUnchanged=__host.revision;
+          var snapRich=JSON.parse(__host.snapshot()).A;
+          primed&&f.valueAsString==='stored'&&snap.value==='Replaced'&&snap.formatted==='Shown Replaced'&&r1>r0&&r1Noop===r1&&r3>r2&&primedRich&&rRichBefore>=r3&&rRichUnchanged===rRichAfterAction&&snapRich.formatted==='Shown stored'"#,
         );
     }
     #[test]
