@@ -2653,6 +2653,42 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('nc-name').value, 'PreserveDraft');
       closeNewCharModal(false);
 
+      // WS wins the race and answers/completes the startup prompt before the create POST's 202
+      // arrives: the real successful state is applied, the delayed 202 is ignored, and the draft
+      // conservatively stays editable because ownership was never confirmed by the 202.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'WsWonHero';
+      let resolveDelayed202;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') return new Promise((r) => { resolveDelayed202 = r; });
+        if (path === '/api/session/interaction/srv-17d-ws-won') {
+          return jsonResp({
+            status: 'ok',
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-ws-s1', stateSeq: 18, path: 'WsWonHero.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      const delayed202Promise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'WsWonHero');
+      ws17d.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_requested',
+          interaction: { id: 'srv-17d-ws-won', serverInstanceId: 'srv-17d-cancel', stateSeq: 17, kind: 'alert', request: { cTitle: 'WS First', cMsg: 'Answered before 202' } },
+        }),
+      });
+      await submitInteraction({ button: 1, checked: false });
+      resolveDelayed202(jsonResp({
+        status: 'interaction_required',
+        interaction: { id: 'srv-17d-ws-won', serverInstanceId: 'srv-17d-cancel', stateSeq: 17, kind: 'alert', request: { cTitle: 'WS First', cMsg: 'Answered before 202' } },
+      }, 202));
+      await delayed202Promise;
+      assert.equal(appState.sheet && appState.sheet.path, 'WsWonHero.pdf');
+      assert.equal(appState.activeInteraction, null);
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'WsWonHero');
+      closeNewCharModal(false);
+
       // 34: Preserve Sheet tab page & controls when skipping Play transition behind an Acrobat prompt.
       element('tab-play').classList.remove('active');
       element('tab-sheet').classList.add('active');
