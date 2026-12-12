@@ -3145,6 +3145,91 @@ PWA_HARNESS = textwrap.dedent(
       );
       closeNewCharModal(false);
 
+      // 43: Reauthentication clears retired WebSocket authority so refreshAll() adopts a
+      // restarted server instance B immediately without waiting for a new WS broadcast.
+      connectWs();
+      const ws43Old = sockets[sockets.length - 1];
+      ws43Old.readyState = MockWebSocket.OPEN;
+      ws43Old.onopen();
+      ws43Old.onmessage({
+        data: JSON.stringify({
+          type: 'state_updated',
+          state: {
+            open: true,
+            serverInstanceId: 'srv-43-a',
+            sessionId: 'srv-43-a-s1',
+            stateSeq: 1,
+            path: 'OldAuthSheet.pdf',
+            revision: 1,
+            fields: [],
+          },
+        }),
+      });
+      assert.equal(appState.wsAuthoritativeInstanceId, 'srv-43-a');
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') return jsonResp({ error: 'unauthorized' }, 401);
+        return jsonResp({ status: 'ok' });
+      };
+      await refreshSession();
+      assert.equal(element('auth-modal').classList.contains('hidden'), false);
+      // Now server restarted as srv-43-b; user unlocks with new token.
+      element('auth-token-input').value = 'new-token';
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-43-b',
+            sessionId: 'srv-43-b-s1',
+            stateSeq: 1,
+            path: 'RestartedAfterAuth.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        if (path === '/api/git/status') return jsonResp({ enabled: false });
+        return jsonResp({ status: 'ok' });
+      };
+      element('auth-token-save').listeners.click();
+      await flushMicrotasks();
+      assert.equal(
+        appState.lastServerInstanceId,
+        'srv-43-b',
+        'reauthentication must clear old WS authority so refreshAll adopts restarted server B',
+      );
+      assert.equal(appState.sheet && appState.sheet.path, 'RestartedAfterAuth.pdf');
+
+      // 44: Delayed 50ms field-editor focus callback must NOT steal focus from Sign In modal
+      // when a 401 opens #auth-modal before the timer fires.
+      const beforeFieldTimers = new Set(scheduledTimers.keys());
+      fetchHandler = async (path) => {
+        if (path.startsWith('/api/session/field?')) {
+          return jsonResp({ name: 'HP Current', value: '12', type: 'text' });
+        }
+        if (path === '/api/session/state') {
+          return jsonResp({ error: 'unauthorized' }, 401);
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await openFieldEditorByName('HP Current');
+      const fieldFocusTimerIds = [...scheduledTimers.keys()].filter((id) => !beforeFieldTimers.has(id));
+      assert.equal(fieldFocusTimerIds.length, 1, 'openFieldEditorByName schedules one focus timer');
+      const fmInput = element('fm-body').children[0];
+      assert.ok(fmInput && fmInput.id === 'fm-input');
+      // 401 opens #auth-modal and focuses #auth-token-input before the 50ms timer fires.
+      await refreshSession();
+      assert.equal(element('auth-modal').classList.contains('hidden'), false);
+      assert.equal(context.document.activeElement, element('auth-token-input'));
+      // Fire the delayed field-editor focus timer -> must NOT move focus away from #auth-token-input.
+      scheduledTimers.get(fieldFocusTimerIds[0]).fn();
+      assert.equal(
+        context.document.activeElement,
+        element('auth-token-input'),
+        'delayed field-editor focus callback must not steal focus from Sign In modal',
+      );
+      element('auth-modal').classList.add('hidden');
+      element('field-modal').classList.add('hidden');
+
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);

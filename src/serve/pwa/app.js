@@ -225,6 +225,9 @@
       try { appState.ws.close(); } catch (_) {}
       appState.ws = null;
     }
+    appState.wsConnected = false;
+    appState.wsAuthoritativeInstanceId = null;
+    updateConnDot();
     connectWs();
     await refreshAll();
   }
@@ -1204,7 +1207,11 @@
       }
       $('fm-save').disabled = !!info.readonly || info.type === 'button';
       $('field-modal').classList.remove('hidden');
-      setTimeout(() => $('fm-input')?.focus(), 50);
+      setTimeout(() => {
+        if (!isAuthModalOpen() && !$('field-modal').classList.contains('hidden')) {
+          $('fm-input')?.focus();
+        }
+      }, 50);
     } catch (err) {
       showBanner(err.message, 'err');
     }

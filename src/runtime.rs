@@ -1840,6 +1840,23 @@ mod tests {
         );
     }
     #[test]
+    fn nested_validation_assignment_increments_host_revision() {
+        host(
+            r#"var f=getField('A');
+          f.setAction('Validate',"event.target.value=event.value;");
+          var r0=__host.revision;
+          f.value='Hero';
+          var r1=__host.revision;
+          f.value='Hero';
+          var r1Noop=__host.revision;
+          f.setAction('Validate',"event.target.value='Replaced';event.rc=false;");
+          var r2=__host.revision;
+          f.value='Ignored';
+          var r3=__host.revision;
+          f.valueAsString==='Replaced'&&r1>r0&&r1Noop===r1&&r3>r2"#,
+        );
+    }
+    #[test]
     fn calculated_cross_field_string_assignment_runs_target_format() {
         host(
             r#"var seen=[];

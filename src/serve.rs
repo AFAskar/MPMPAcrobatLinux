@@ -1419,6 +1419,14 @@ impl SheetWorker {
         if self.store.git_enabled() {
             let _ = self.store.git_pull();
         }
+        // Re-check resolved template protection AFTER the opportunistic pull so an
+        // upstream commit introducing `templates/` on a casefold filesystem cannot be
+        // bypassed by opening an alias like `templateſ/Blank.pdf`.
+        if self.store.is_template_resolved_path(rel_path)? {
+            bail!(
+                "template sheets cannot be opened directly; create a new character from this template instead"
+            );
+        }
         let (norm, abs, bytes, sha) = self.store.read_sheet_bytes(rel_path)?;
         // Parse the exact bytes hashed above so disk_sha256 always matches the loaded PDF.
         let pdf = Arc::new(Pdf::open_bytes(abs, &bytes)?);
@@ -5145,10 +5153,20 @@ mod tests {
         init_js: &str,
         button_js: Option<&str>,
     ) {
+        make_scripted_hp_pdf_with_validate(path, hp, init_js, button_js, None);
+    }
+
+    fn make_scripted_hp_pdf_with_validate(
+        path: &std::path::Path,
+        hp: &str,
+        init_js: &str,
+        button_js: Option<&str>,
+        pc_name_validate_js: Option<&str>,
+    ) {
         let mut doc = lopdf::Document::with_version("1.7");
         let pages_id = doc.new_object_id();
         let page_id = doc.new_object_id();
-        let f_name = doc.add_object(dictionary! {
+        let mut f_name_dict = dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
             "FT" => "Tx",
@@ -5156,7 +5174,15 @@ mod tests {
             "V" => Object::String(b"Baseline Hero".to_vec(), StringFormat::Literal),
             "Rect" => vec![40.into(), 740.into(), 240.into(), 764.into()],
             "P" => page_id,
-        });
+        };
+        if let Some(vjs) = pc_name_validate_js {
+            let val_action = doc.add_object(dictionary! {
+                "S" => "JavaScript",
+                "JS" => Object::String(vjs.as_bytes().to_vec(), StringFormat::Literal),
+            });
+            f_name_dict.set("AA", dictionary! { "V" => val_action });
+        }
+        let f_name = doc.add_object(f_name_dict);
         let f_hp = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
@@ -7723,6 +7749,91 @@ mod tests {
                         "create under reverse casefold templateſ/ must fail: {rev_create_body}"
                     );
                     let _ = std::fs::remove_dir_all(&rev_base);
+
+                    // Opportunistic Git pull during open must NOT bypass template protection when
+                    // upstream introduces `templates/` on a casefold filesystem after the initial
+                    // absent-directory check.
+                    let git_pull_base = std::env::temp_dir().join(format!(
+                        "mpmb-serve-git-casefold-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    let bare_dir = git_pull_base.join("remote.git");
+                    let local_dir = git_pull_base.join("local");
+                    let peer_dir = git_pull_base.join("peer");
+                    std::fs::create_dir_all(&bare_dir).unwrap();
+                    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+                        let out = std::process::Command::new("git")
+                            .args(args)
+                            .current_dir(cwd)
+                            .output()
+                            .unwrap();
+                        assert!(
+                            out.status.success(),
+                            "git {args:?} failed in {}: {}",
+                            cwd.display(),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    };
+                    run_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+                    let git_cfg = ServeConfig {
+                        bind: "127.0.0.1:0".parse().unwrap(),
+                        store: StoreConfig {
+                            root: local_dir.clone(),
+                            git: Some(GitConfig::new(bare_dir.to_string_lossy().into_owned())),
+                        },
+                        auth_token: None,
+                        allow_unauthenticated: false,
+                        git_auto_sync_secs: 0,
+                        autosave: true,
+                        default_sheet: None,
+                    };
+                    let git_state = AppState::start(&git_cfg).unwrap();
+                    git_state
+                        .store
+                        .upload_sheet("InitialHero.pdf", &tpl_bytes, false)
+                        .unwrap();
+                    git_state.store.git_sync("initial hero").unwrap();
+                    assert!(
+                        !local_dir.join("templates").exists(),
+                        "local checkout must start without templates/"
+                    );
+                    // Peer clones remote and pushes templates/RemoteBlank.pdf.
+                    run_git(
+                        &git_pull_base,
+                        &[
+                            "clone",
+                            bare_dir.to_str().unwrap(),
+                            peer_dir.to_str().unwrap(),
+                        ],
+                    );
+                    run_git(&peer_dir, &["config", "user.email", "test@example.com"]);
+                    run_git(&peer_dir, &["config", "user.name", "Test"]);
+                    std::fs::create_dir_all(peer_dir.join("templates")).unwrap();
+                    std::fs::write(peer_dir.join("templates/RemoteBlank.pdf"), &tpl_bytes).unwrap();
+                    run_git(&peer_dir, &["add", "templates/RemoteBlank.pdf"]);
+                    run_git(&peer_dir, &["commit", "-m", "add upstream template"]);
+                    run_git(&peer_dir, &["push", "origin", "main"]);
+
+                    let git_app = build_router(git_state);
+                    let (st_pull_alias, pull_alias_body) = post_json(
+                        &git_app,
+                        "/api/session/open",
+                        json!({ "path": "template\u{017f}/RemoteBlank.pdf" }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_pull_alias,
+                        StatusCode::BAD_REQUEST,
+                        "opportunistic pull introducing templates/ must still reject templateſ/ open: {pull_alias_body}"
+                    );
+                    let (st_git_sess, git_sess_body) =
+                        get_json(&git_app, "/api/session/state").await;
+                    assert_eq!(st_git_sess, StatusCode::OK);
+                    assert_eq!(git_sess_body["open"], false);
+                    let _ = std::fs::remove_dir_all(&git_pull_base);
                 }
             }
         }
@@ -7815,6 +7926,12 @@ mod tests {
                 f.multiline = true;
             }
         "#;
+        let nested_validate_js = r#"
+            var r = app.alert({cMsg: "Apply validated startup name?", nIcon: 2, nType: 2});
+            if (r === 4) {
+                getField("PC Name").value = "NestedValidHero";
+            }
+        "#;
 
         make_scripted_hp_pdf(
             &base.join("templates/AlertOnly.pdf"),
@@ -7839,6 +7956,13 @@ mod tests {
             "10",
             metadata_only_js,
             None,
+        );
+        make_scripted_hp_pdf_with_validate(
+            &base.join("templates/StartupNestedValid.pdf"),
+            "10",
+            nested_validate_js,
+            None,
+            Some("event.target.value = event.value;"),
         );
         make_scripted_hp_pdf(
             &base.join("ExistingAlertOnly.pdf"),
@@ -8003,11 +8127,12 @@ mod tests {
             "StartupHero"
         );
 
-        // 4b. Bookmark-only and field-metadata-only startup edits must also mark
-        //     dirtySinceSave=true in --no-autosave mode and persist on save.
+        // 4b. Bookmark-only, field-metadata-only, and nested-validation-setter startup edits
+        //     must also mark dirtySinceSave=true in --no-autosave mode and persist on save.
         for (tpl, name) in [
             ("templates/StartupBookmark.pdf", "BookmarkNoAuto"),
             ("templates/StartupMetadata.pdf", "MetaNoAuto"),
+            ("templates/StartupNestedValid.pdf", "NestedValidNoAuto"),
         ] {
             let (st, paused) = post_json(
                 &app_no_auto,
@@ -8057,6 +8182,10 @@ mod tests {
             "Startup Tooltip"
         );
         assert_ne!(meta_no_auto_pdf.fields["PC Name"].flags & 4096, 0);
+        assert_eq!(
+            disk_pc_name(&base.join("NestedValidNoAuto.pdf")),
+            "NestedValidHero"
+        );
 
         // --- B. autosave=true mode ---
         let cfg_auto = ServeConfig {
@@ -8132,11 +8261,12 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // 6b. Bookmark-only and field-metadata-only startup edits with autosave=true must
-        //     autosave directly into the published PDF and report clean.
+        // 6b. Bookmark-only, field-metadata-only, and nested-validation-setter startup edits
+        //     with autosave=true must autosave directly into the published PDF and report clean.
         for (tpl, name) in [
             ("templates/StartupBookmark.pdf", "BookmarkAuto"),
             ("templates/StartupMetadata.pdf", "MetaAuto"),
+            ("templates/StartupNestedValid.pdf", "NestedValidAuto"),
         ] {
             let (st, paused) = post_json(
                 &app_auto,
@@ -8172,6 +8302,10 @@ mod tests {
         let meta_auto_pdf = Pdf::open(&base.join("MetaAuto.pdf")).unwrap();
         assert_eq!(meta_auto_pdf.fields["PC Name"].user_name, "Startup Tooltip");
         assert_ne!(meta_auto_pdf.fields["PC Name"].flags & 4096, 0);
+        assert_eq!(
+            disk_pc_name(&base.join("NestedValidAuto.pdf")),
+            "NestedValidHero"
+        );
         let (st, _) = post_json(
             &app_auto,
             "/api/session/open",
