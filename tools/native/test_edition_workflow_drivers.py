@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import stat
 import sys
 import tempfile
@@ -18,7 +19,7 @@ for _p in (str(ROOT / "tools/acrobat"), str(ROOT / "tools/native")):
 import class_workflow_runner as class_runner
 import profiles_2014
 import profiles_2024
-import reference_2024_qualification as ref_qual
+import readiness
 import toolbar_workflow_runner as toolbar_runner
 import workflow_driver_common as common
 
@@ -34,18 +35,19 @@ def _make_fake_probe_binary(directory: Path, response: dict, exit_code: int = 0)
     script = directory / "fake-mpmb-reader"
     payload = json.dumps(response)
     script.write_text(
-        f"#!{sys.executable}\n"
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} - \"$@\" <<'PYTHON'\n"
         "import json, sys\n"
         "probe_out = sys.argv[sys.argv.index('--probe') + 2]\n"
         f"open(probe_out, 'w').write({payload!r})\n"
-        f"sys.exit({exit_code})\n"
+        f"sys.exit({exit_code})\nPYTHON\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
 
 
 def _make_readiness_report(scope, fingerprint="a" * 64):
-    cases = ref_qual.expected_cases(scope)
+    cases = readiness.case_plan(scope)
     report = {
         "passed": True,
         "status": "complete",
@@ -53,15 +55,15 @@ def _make_readiness_report(scope, fingerprint="a" * 64):
         "planned_cases": len(cases),
         "cases": [{"name": name, "passed": True} for name in cases],
     }
-    if scope != ["2014", "2024", "ashnar"]:
-        report["fixture_scope"] = list(scope)
-        report["expected_cases"] = cases
+    report["fixture_scope"] = list(scope)
+    report["expected_cases"] = cases
     return report
 
 
 class ParseCmdCallTests(unittest.TestCase):
     def test_quoted_true_false_null_are_not_mutated(self):
         cases = [
+            ("Run(0x10, -0Xff, '0x10')", ("Run", [16, -255, "0x10"])),
             ("Run('tab\there')", ("Run", ["tab\there"])),
             (
                 "ApplyClasses('true strike', false)",
@@ -278,6 +280,13 @@ class EditionDriverParityTests(unittest.TestCase):
             scoped_2024_path = Path(td) / "scoped-2024.json"
             full_path.write_text(json.dumps(_make_readiness_report(["2014", "2024", "ashnar"], fp)))
             scoped_2024_path.write_text(json.dumps(_make_readiness_report(["2024"], fp)))
+
+            legacy = json.loads(full_path.read_text())
+            del legacy["fixture_scope"], legacy["expected_cases"]
+            legacy_path = Path(td) / "legacy.json"
+            legacy_path.write_text(json.dumps(legacy))
+            self.reader_2014_classes.EDITION.require_reference(legacy_path, fp)
+            self.reader_2024_toolbar.EDITION.require_reference(legacy_path, fp)
 
             # 2014 accepts full 3-fixture readiness and rejects 2024-only readiness.
             ref14, sha14 = self.reader_2014_classes.EDITION.require_reference(full_path, fp)

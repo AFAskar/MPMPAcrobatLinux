@@ -71,7 +71,7 @@ def prepare_workflow_observer(orig_pdf, observer_path):
 # Profiles use JSON-like literals with JS single quotes, escapes and bare object keys.
 # Tokenize strings whole so words such as "true" in a spell name stay untouched.
 _JS_TOKEN = re.compile(
-    r"""'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*"|[a-zA-Z_$][\w$]*(?=\s*:)"""
+    r"""'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*"|\b0[xX][0-9a-fA-F]+\b|[a-zA-Z_$][\w$]*(?=\s*:)"""
 )
 _JS_ESCAPE = re.compile(r'\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|0(?!\d)|.)|"')
 
@@ -101,6 +101,8 @@ def parse_cmd_call(cmd_str):
         token = part[0]
         if token[0] in ("'", '"'):
             return '"' + _JS_ESCAPE.sub(_json_escape, token[1:-1]).replace("\t", r"\t") + '"'
+        if token.startswith(("0x", "0X")):
+            return str(int(token, 16))
         return json.dumps(token)
 
     def reject_constant(value):
