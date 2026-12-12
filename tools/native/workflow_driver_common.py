@@ -20,28 +20,6 @@ MPMB_MODAL_DIALOGS = {
     "CLASS SELECTION DIALOG",
 }
 
-_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_OBJ_KEY_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
-_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
-_IDENT_CONT_RE = re.compile(r"[A-Za-z0-9_$]")
-_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
-
-_SIMPLE_ESCAPES = {
-    "'": "'",
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "v": "\v",
-}
-
-_MAX_PARSE_DEPTH = 64
-
-
 def _require(condition, message=None):
     if not condition:
         raise AssertionError(message)
@@ -90,235 +68,47 @@ def prepare_workflow_observer(orig_pdf, observer_path):
     return source, manifest_path, manifest
 
 
-class _JsArgParser:
-    def __init__(self, text):
-        self.text = text
-        self.n = len(text)
-        self.pos = 0
+# Profiles use JSON-like literals with JS single quotes, escapes and bare object keys.
+# Tokenize strings whole so words such as "true" in a spell name stay untouched.
+_JS_TOKEN = re.compile(
+    r"""'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*"|[a-zA-Z_$][\w$]*(?=\s*:)"""
+)
+_JS_ESCAPE = re.compile(r'\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|0(?!\d)|.)|"')
 
-    def _error(self, detail):
-        raise ValueError(f"Unsupported or malformed JS command ({detail}): {self.text!r}")
 
-    def _skip_ws(self):
-        while self.pos < self.n and self.text[self.pos].isspace():
-            self.pos += 1
-
-    def parse_call(self):
-        self._skip_ws()
-        m = _IDENT_RE.match(self.text, self.pos)
-        if not m:
-            self._error("expected function identifier")
-        fn = m.group(0)
-        self.pos = m.end()
-        self._skip_ws()
-        if self.pos >= self.n or self.text[self.pos] != "(":
-            self._error("expected '('")
-        self.pos += 1
-        self._skip_ws()
-        args = []
-        if self.pos < self.n and self.text[self.pos] == ")":
-            self.pos += 1
-        else:
-            while True:
-                args.append(self._parse_value(0))
-                self._skip_ws()
-                if self.pos >= self.n:
-                    self._error("unterminated argument list")
-                ch = self.text[self.pos]
-                if ch == ",":
-                    self.pos += 1
-                    self._skip_ws()
-                    if self.pos >= self.n or self.text[self.pos] == ")":
-                        self._error("trailing comma in argument list")
-                    continue
-                if ch == ")":
-                    self.pos += 1
-                    break
-                self._error(f"expected ',' or ')' at index {self.pos}")
-        self._skip_ws()
-        if self.pos != self.n:
-            self._error(f"unexpected trailing characters at index {self.pos}")
-        return fn, args
-
-    def _parse_value(self, depth):
-        if depth > _MAX_PARSE_DEPTH:
-            self._error("maximum nesting depth exceeded")
-        self._skip_ws()
-        if self.pos >= self.n:
-            self._error("unexpected end of input")
-        ch = self.text[self.pos]
-        if ch in ("'", '"'):
-            return self._parse_string()
-        if ch == "[":
-            return self._parse_array(depth + 1)
-        if ch == "{":
-            return self._parse_object(depth + 1)
-        if ch == "-" or ch.isdigit():
-            return self._parse_number()
-        for kw, val in (("true", True), ("false", False), ("null", None)):
-            if self.text.startswith(kw, self.pos):
-                end = self.pos + len(kw)
-                if end == self.n or not _IDENT_CONT_RE.match(self.text[end]):
-                    self.pos = end
-                    return val
-        self._error(f"unexpected token at index {self.pos}")
-
-    def _read_hex4(self):
-        chunk = self.text[self.pos : self.pos + 4]
-        if len(chunk) != 4 or not _HEX_RE.fullmatch(chunk):
-            self._error(f"invalid \\u escape at index {self.pos}")
-        self.pos += 4
-        return int(chunk, 16)
-
-    def _parse_string(self):
-        quote = self.text[self.pos]
-        self.pos += 1
-        out = []
-        while self.pos < self.n:
-            ch = self.text[self.pos]
-            if ch == quote:
-                self.pos += 1
-                return "".join(out)
-            if ch in ("\n", "\r"):
-                self._error("unescaped newline in string literal")
-            if ch != "\\":
-                out.append(ch)
-                self.pos += 1
-                continue
-            self.pos += 1
-            if self.pos >= self.n:
-                self._error("unterminated escape sequence")
-            esc = self.text[self.pos]
-            if esc in _SIMPLE_ESCAPES:
-                out.append(_SIMPLE_ESCAPES[esc])
-                self.pos += 1
-            elif esc == "0":
-                self.pos += 1
-                if self.pos < self.n and self.text[self.pos].isdigit():
-                    self._error("octal escapes are not supported")
-                out.append("\x00")
-            elif esc == "x":
-                self.pos += 1
-                chunk = self.text[self.pos : self.pos + 2]
-                if len(chunk) != 2 or not _HEX_RE.fullmatch(chunk):
-                    self._error(f"invalid \\x escape at index {self.pos}")
-                self.pos += 2
-                out.append(chr(int(chunk, 16)))
-            elif esc == "u":
-                self.pos += 1
-                if self.pos < self.n and self.text[self.pos] == "{":
-                    close = self.text.find("}", self.pos + 1)
-                    if close == -1:
-                        self._error("unterminated \\u{...} escape")
-                    hex_digits = self.text[self.pos + 1 : close]
-                    if not hex_digits or not _HEX_RE.fullmatch(hex_digits):
-                        self._error("invalid \\u{...} escape")
-                    cp = int(hex_digits, 16)
-                    if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
-                        self._error("invalid Unicode code point in \\u{...} escape")
-                    self.pos = close + 1
-                    out.append(chr(cp))
-                else:
-                    code_unit = self._read_hex4()
-                    if 0xD800 <= code_unit <= 0xDBFF:
-                        if self.text[self.pos : self.pos + 2] != "\\u":
-                            self._error("unpaired high surrogate in \\u escape")
-                        self.pos += 2
-                        low = self._read_hex4()
-                        if not (0xDC00 <= low <= 0xDFFF):
-                            self._error("invalid low surrogate in \\u escape")
-                        cp = 0x10000 + ((code_unit - 0xD800) << 10) + (low - 0xDC00)
-                        out.append(chr(cp))
-                    elif 0xDC00 <= code_unit <= 0xDFFF:
-                        self._error("unpaired low surrogate in \\u escape")
-                    else:
-                        out.append(chr(code_unit))
-            else:
-                self._error(f"unsupported escape '\\{esc}'")
-        self._error("unterminated string literal")
-
-    def _parse_number(self):
-        m = _NUMBER_RE.match(self.text, self.pos)
-        if not m:
-            self._error(f"malformed number at index {self.pos}")
-        end = m.end()
-        if end < self.n and (self.text[end] == "." or _IDENT_CONT_RE.match(self.text[end])):
-            self._error(f"malformed number suffix at index {end}")
-        raw = m.group(0)
-        self.pos = end
-        if "." in raw or "e" in raw or "E" in raw:
-            return float(raw)
-        return int(raw)
-
-    def _parse_array(self, depth):
-        self.pos += 1
-        self._skip_ws()
-        items = []
-        if self.pos < self.n and self.text[self.pos] == "]":
-            self.pos += 1
-            return items
-        while True:
-            items.append(self._parse_value(depth))
-            self._skip_ws()
-            if self.pos >= self.n:
-                self._error("unterminated array literal")
-            ch = self.text[self.pos]
-            if ch == ",":
-                self.pos += 1
-                self._skip_ws()
-                if self.pos >= self.n or self.text[self.pos] == "]":
-                    self._error("trailing comma in array literal")
-                continue
-            if ch == "]":
-                self.pos += 1
-                return items
-            self._error(f"expected ',' or ']' at index {self.pos}")
-
-    def _parse_object(self, depth):
-        self.pos += 1
-        self._skip_ws()
-        obj = {}
-        if self.pos < self.n and self.text[self.pos] == "}":
-            self.pos += 1
-            return obj
-        while True:
-            self._skip_ws()
-            if self.pos >= self.n:
-                self._error("unterminated object literal")
-            ch = self.text[self.pos]
-            if ch in ("'", '"'):
-                key = self._parse_string()
-            else:
-                m = _OBJ_KEY_IDENT_RE.match(self.text, self.pos)
-                if not m:
-                    self._error(f"expected object key at index {self.pos}")
-                key = m.group(0)
-                self.pos = m.end()
-            self._skip_ws()
-            if self.pos >= self.n or self.text[self.pos] != ":":
-                self._error(f"expected ':' after object key at index {self.pos}")
-            self.pos += 1
-            obj[key] = self._parse_value(depth)
-            self._skip_ws()
-            if self.pos >= self.n:
-                self._error("unterminated object literal")
-            ch = self.text[self.pos]
-            if ch == ",":
-                self.pos += 1
-                self._skip_ws()
-                if self.pos >= self.n or self.text[self.pos] == "}":
-                    self._error("trailing comma in object literal")
-                continue
-            if ch == "}":
-                self.pos += 1
-                return obj
-            self._error(f"expected ',' or '}}' at index {self.pos}")
+def _json_escape(match):
+    token = match.group()
+    if token == '"':
+        return r'\"'
+    if token == r"\'":
+        return "'"
+    if token == r"\0" and match.string[match.end():match.end()+1].isdigit():
+        raise ValueError("Octal escape in Reader command")
+    if token in (r"\0", r"\v"):
+        return r"\u0000" if token == r"\0" else r"\u000b"
+    if token.startswith(r"\x") and len(token) == 4:
+        return r"\u00" + token[2:]
+    if token.startswith(r"\u{"):
+        return json.dumps(chr(int(token[3:-1], 16)))[1:-1]
+    return token
 
 
 def parse_cmd_call(cmd_str):
-    if not isinstance(cmd_str, str):
-        raise ValueError(f"Unsupported command type for Reader adapter: {type(cmd_str).__name__}")
-    return _JsArgParser(cmd_str).parse_call()
+    match = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*\((.*)\)\s*", cmd_str) if isinstance(cmd_str, str) else None
+    if not match:
+        raise ValueError("Expected a single Reader command")
+    def as_json(part):
+        token = part[0]
+        if token[0] in ("'", '"'):
+            return '"' + _JS_ESCAPE.sub(_json_escape, token[1:-1]) + '"'
+        return json.dumps(token)
+
+    def reject_constant(value):
+        raise ValueError(f"Unsupported Reader argument {value}")
+
+    args = json.loads("[" + _JS_TOKEN.sub(as_json, match[2]) + "]", parse_constant=reject_constant)
+    json.dumps(args, ensure_ascii=False).encode("utf-8")  # Reject unpaired surrogates.
+    return match[1], args
 
 
 def parse_spend_eval(code):
