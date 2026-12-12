@@ -24,25 +24,30 @@ Download a prebuilt package from [GitHub Releases](https://github.com/AFAskar/MP
 
 ### Verifying Releases
 
-All release artifacts and GHCR container images include keyless [GitHub Build Provenance Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations), and releases built with the repository's GPG signing key also include a signed `.rpm`, `SHA256SUMS.txt.asc`, and `RPM-GPG-KEY-mpmb-reader.asc`:
+Releases built with the current CI workflows include keyless [GitHub Build Provenance Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) for all packaged artifacts, `SHA256SUMS.txt`, and GHCR container images. When repository GPG signing is enabled, releases also include a signed `.rpm` plus attested `SHA256SUMS.txt.asc` and `RPM-GPG-KEY-mpmb-reader.asc` files:
 
 ```bash
-# Verify GitHub Build Provenance for any downloaded release file
+# 1. Verify GitHub Build Provenance for any downloaded release package or checksum file
 gh attestation verify mpmb-reader-<ver>-1.x86_64.rpm -R AFAskar/MPMPAcrobatLinux
 
-# Verify GitHub Build Provenance for the container image
-gh attestation verify oci://ghcr.io/afaskar/mpmbacrobatlinux@sha256:<digest> -R AFAskar/MPMPAcrobatLinux
+# Verify GitHub Build Provenance for the GHCR container image
+gh attestation verify oci://ghcr.io/afaskar/mpmpacrobatlinux@sha256:<digest> -R AFAskar/MPMPAcrobatLinux
 
-# Verify GPG-signed checksums and RPM signature (when GPG signing is enabled)
+# 2. Verify GPG-signed checksums and RPM signature (when GPG signing is enabled)
+# First verify the release public key's provenance and inspect its fingerprint before importing:
+gh attestation verify RPM-GPG-KEY-mpmb-reader.asc -R AFAskar/MPMPAcrobatLinux
+gpg --show-keys --with-fingerprint RPM-GPG-KEY-mpmb-reader.asc
+
 gpg --import RPM-GPG-KEY-mpmb-reader.asc
 gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+# Confirm your downloaded filename appears with "OK":
 sha256sum --ignore-missing -c SHA256SUMS.txt
 
 sudo rpm --import RPM-GPG-KEY-mpmb-reader.asc
-rpm --checksig --verbose mpmb-reader-<ver>-1.x86_64.rpm
+rpm --define '_pkgverify_level all' --checksig --verbose mpmb-reader-<ver>-1.x86_64.rpm
 ```
 
-> **Maintainer note:** To enable GPG signing in `.github/workflows/release.yml`, add a dedicated armored release signing key as the `GPG_PRIVATE_KEY` GitHub Actions secret (and optional `GPG_PASSPHRASE` secret). Without it, releases still publish `SHA256SUMS.txt` and GitHub Build Provenance Attestations.
+> **Maintainer note:** To enable GPG signing in `.github/workflows/release.yml`, add a dedicated armored release signing key as the `GPG_PRIVATE_KEY` GitHub Actions secret (plus optional `GPG_PASSPHRASE` secret and `GPG_KEY_FPR` repository variable to pin the expected primary key fingerprint). Without `GPG_PRIVATE_KEY`, releases still publish `SHA256SUMS.txt` and GitHub Build Provenance Attestations.
 
 ## Building from Source
 

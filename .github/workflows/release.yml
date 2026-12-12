@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -195,6 +199,7 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_KEY_FPR: ${{ vars.GPG_KEY_FPR }}
         run: |
           if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
             echo "::notice::GPG_PRIVATE_KEY secret not set; skipping RPM GPG signing."
@@ -207,18 +212,43 @@ jobs:
           PASS_FILE="$GNUPGHOME/passphrase"
           (umask 077 && printf '%s' "${GPG_PASSPHRASE:-}" > "$PASS_FILE")
           printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase-file "$PASS_FILE" --import
-          KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
-          if [[ -z "$KEY_FPR" ]]; then
-            echo "Failed to determine imported GPG key fingerprint." >&2
+          mapfile -t PRIMARY_FPRS < <(
+            gpg --list-secret-keys --with-colons | awk -F: '
+              $1 == "sec" { in_sec = 1; next }
+              $1 == "fpr" && in_sec { print $10; in_sec = 0 }
+            '
+          )
+          if [[ -n "${GPG_KEY_FPR:-}" ]]; then
+            EXPECTED_FPR="${GPG_KEY_FPR// /}"
+            EXPECTED_FPR="${EXPECTED_FPR^^}"
+            KEY_FPR=""
+            for fpr in "${PRIMARY_FPRS[@]}"; do
+              if [[ "${fpr^^}" == "$EXPECTED_FPR" ]]; then
+                KEY_FPR="$fpr"
+                break
+              fi
+            done
+            if [[ -z "$KEY_FPR" ]]; then
+              echo "Imported GPG key does not match expected GPG_KEY_FPR ($EXPECTED_FPR)." >&2
+              exit 1
+            fi
+          elif [[ "${#PRIMARY_FPRS[@]}" -ne 1 ]]; then
+            echo "Expected exactly 1 primary secret key in GPG_PRIVATE_KEY (found ${#PRIMARY_FPRS[@]}); set GPG_KEY_FPR to disambiguate." >&2
             exit 1
+          else
+            KEY_FPR="${PRIMARY_FPRS[0]}"
           fi
           rpmsign --addsign \
             --define "_gpg_name $KEY_FPR" \
-            --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $PASS_FILE --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+            --define "_gpg_digest_algo sha256" \
+            --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $PASS_FILE" \
             output/dist/*.rpm
           gpg --armor --export "$KEY_FPR" > "$GNUPGHOME/pub.asc"
-          rpm --import "$GNUPGHOME/pub.asc"
-          rpm --checksig --verbose output/dist/*.rpm
+          RPMDB="$GNUPGHOME/rpmdb"
+          mkdir -p "$RPMDB"
+          rpm --dbpath "$RPMDB" --initdb
+          rpm --dbpath "$RPMDB" --import "$GNUPGHOME/pub.asc"
+          rpm --dbpath "$RPMDB" --define '_pkgverify_level all' --checksig --verbose output/dist/*.rpm
 
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
@@ -315,11 +345,14 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: GPG-sign SHA256SUMS.txt & export public key (when GPG_PRIVATE_KEY is configured)
+        id: gpg_sign
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_KEY_FPR: ${{ vars.GPG_KEY_FPR }}
         run: |
           if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::GPG_PRIVATE_KEY secret not set; skipping SHA256SUMS.txt GPG signing."
             exit 0
           fi
@@ -330,10 +363,31 @@ jobs:
           PASS_FILE="$GNUPGHOME/passphrase"
           (umask 077 && printf '%s' "${GPG_PASSPHRASE:-}" > "$PASS_FILE")
           printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase-file "$PASS_FILE" --import
-          KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
-          if [[ -z "$KEY_FPR" ]]; then
-            echo "Failed to determine imported GPG key fingerprint." >&2
+          mapfile -t PRIMARY_FPRS < <(
+            gpg --list-secret-keys --with-colons | awk -F: '
+              $1 == "sec" { in_sec = 1; next }
+              $1 == "fpr" && in_sec { print $10; in_sec = 0 }
+            '
+          )
+          if [[ -n "${GPG_KEY_FPR:-}" ]]; then
+            EXPECTED_FPR="${GPG_KEY_FPR// /}"
+            EXPECTED_FPR="${EXPECTED_FPR^^}"
+            KEY_FPR=""
+            for fpr in "${PRIMARY_FPRS[@]}"; do
+              if [[ "${fpr^^}" == "$EXPECTED_FPR" ]]; then
+                KEY_FPR="$fpr"
+                break
+              fi
+            done
+            if [[ -z "$KEY_FPR" ]]; then
+              echo "Imported GPG key does not match expected GPG_KEY_FPR ($EXPECTED_FPR)." >&2
+              exit 1
+            fi
+          elif [[ "${#PRIMARY_FPRS[@]}" -ne 1 ]]; then
+            echo "Expected exactly 1 primary secret key in GPG_PRIVATE_KEY (found ${#PRIMARY_FPRS[@]}); set GPG_KEY_FPR to disambiguate." >&2
             exit 1
+          else
+            KEY_FPR="${PRIMARY_FPRS[0]}"
           fi
           gpg --batch --yes --armor --detach-sign \
             --digest-algo SHA256 \
@@ -344,6 +398,7 @@ jobs:
             release-assets/SHA256SUMS.txt
           gpg --armor --export "$KEY_FPR" > release-assets/RPM-GPG-KEY-mpmb-reader.asc
           gpg --verify release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Attest release artifacts (GitHub Build Provenance)
         uses: actions/attest-build-provenance@v4
@@ -355,6 +410,26 @@ jobs:
             release-assets/*.zip
             release-assets/*.exe
             release-assets/SHA256SUMS.txt
+
+      - name: Attest GPG signing assets (when GPG signing ran)
+        if: steps.gpg_sign.outputs.signed == 'true'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-assets/SHA256SUMS.txt.asc
+            release-assets/RPM-GPG-KEY-mpmb-reader.asc
+
+      - name: Remove stale GPG assets on unsigned re-release
+        if: steps.gpg_sign.outputs.signed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            for asset in SHA256SUMS.txt.asc RPM-GPG-KEY-mpmb-reader.asc; do
+              gh release delete-asset "$TAG" "$asset" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+            done
+          fi
 
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
