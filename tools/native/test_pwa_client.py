@@ -2613,6 +2613,7 @@ PWA_HARNESS = textwrap.dedent(
       ws17d.onmessage({ data: JSON.stringify({ type: 'interaction_cleared', id: 'srv-17d-r3', serverInstanceId: 'srv-17d-cancel' }) });
       resolveRaceOk(jsonResp({
         status: 'ok',
+        sheet: { path: 'RaceHero.pdf', is_template: false, has_state_sidecar: false, character_name: null, level: null },
         state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-race-s1', stateSeq: 13, path: 'RaceHero.pdf', revision: 1, fields: [] },
       }));
       await raceOkPromise;
@@ -2795,6 +2796,136 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(appState.activeInteraction, null);
       assert.equal(appState.sheet && appState.sheet.revision, 2);
 
+      // 38: Create reply uses `res.sheet` as proof of creation: refreshes Library even when
+      // state snapshot is rejected as stale (without navigating), while an ordinary Open reply
+      // without `sheet` does NOT close an owned draft.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'StaleSnapHero';
+      element('tab-play').classList.remove('active');
+      element('tab-library').classList.add('active');
+      let libRefreshesOnStaleCreate = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-stale-snap-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 25, kind: 'alert', request: { cTitle: 'Create', cMsg: 'stale snap' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-stale-snap-p') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'StaleSnapHero.pdf', is_template: false, has_state_sidecar: false, character_name: null, level: null },
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-old', stateSeq: 1, path: 'StaleSnapHero.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') {
+          libRefreshesOnStaleCreate += 1;
+          return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'StaleSnapHero');
+      const beforeLibCount = libRefreshesOnStaleCreate;
+      await submitInteraction({ button: 1, checked: false });
+      await flushMicrotasks();
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true, 'create reply with sheet must close owned draft');
+      assert.equal(libRefreshesOnStaleCreate, beforeLibCount + 1, 'successful create reply must refresh Library even when state snapshot is stale');
+      assert.equal(appState.sheet && appState.sheet.path, 'LateOpen.pdf', 'stale create state snapshot must still be rejected');
+      assert.equal(element('tab-play').classList.contains('active'), false, 'stale create state snapshot must not navigate to Play');
+
+      // Reply without `sheet` (ordinary Open shape) must NOT close an owned draft.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'NoSheetDraft';
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-nosheet-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 26, kind: 'alert', request: { cTitle: 'Open', cMsg: 'no sheet' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-nosheet-p') {
+          return jsonResp({
+            status: 'ok',
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-open2', stateSeq: 27, path: 'OpenedElsewhere.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'NoSheetDraft');
+      await submitInteraction({ button: 1, checked: false });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'reply without sheet must preserve owned draft');
+      assert.equal(element('nc-name').value, 'NoSheetDraft');
+      closeNewCharModal(false);
+
+      // 39: With an existing open sheet and no WS, a 409 on retrying prompt A refreshes
+      // session state to recover chained prompt B, while preserving prompt-key guards if B
+      // was already delivered by WS.
+      ws17d.close();
+      ws17d.onclose();
+      openAcrobatInteraction({
+        id: 'srv-17d-chain-a',
+        serverInstanceId: 'srv-17d-cancel',
+        stateSeq: 28,
+        kind: 'alert',
+        request: { cTitle: 'Prompt A', cMsg: 'Retry hits 409' },
+      });
+      let chain409Refreshes = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/interaction/srv-17d-chain-a') {
+          return jsonResp({ error: 'interaction already resolved' }, 409);
+        }
+        if (path === '/api/session/state') {
+          chain409Refreshes += 1;
+          return jsonResp({
+            open: true,
+            busy: true,
+            serverInstanceId: 'srv-17d-cancel',
+            stateSeq: 29,
+            activeInteraction: {
+              id: 'srv-17d-chain-b',
+              serverInstanceId: 'srv-17d-cancel',
+              stateSeq: 29,
+              kind: 'alert',
+              request: { cTitle: 'Prompt B', cMsg: 'Recovered chained prompt' },
+            },
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await submitInteraction({ button: 1, checked: false });
+      await flushMicrotasks();
+      assert.equal(chain409Refreshes, 1, 'bare 409 with no active replacement prompt must call refreshSession');
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-17d-chain-b');
+      closeAcrobatModal('srv-17d-chain-b', 'srv-17d-cancel');
+
+      // 40: Editing the New Character form after submit preserves the edited draft when
+      // the in-flight create succeeds (without closing or stealing focus).
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'AelarEdited';
+      element('tab-play').classList.remove('active');
+      element('tab-library').classList.add('active');
+      let resolveEditedCreate;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') return new Promise((r) => { resolveEditedCreate = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      const editedCreatePromise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'AelarEdited');
+      // User edits the name while POST is in flight.
+      element('nc-name').value = 'BrynUpdated';
+      element('nc-name').listeners.input();
+      resolveEditedCreate(jsonResp({
+        status: 'ok',
+        sheet: { path: 'AelarEdited.pdf', name: 'AelarEdited.pdf', is_template: false, size_bytes: 100 },
+        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-aelar', stateSeq: 30, path: 'AelarEdited.pdf', revision: 1, fields: [] },
+      }));
+      await editedCreatePromise;
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'edited draft must stay open when prior create finishes');
+      assert.equal(element('nc-name').value, 'BrynUpdated');
+      assert.equal(element('tab-play').classList.contains('active'), false, 'must not switch to Play behind edited draft');
+      closeNewCharModal(false);
+
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);
@@ -2835,16 +2966,23 @@ class PwaClientRegressionTests(unittest.TestCase):
         )
         self.assertIn("PWA_CLIENT_REGRESSIONS_OK", run.stdout)
 
-        # Verify modal CSS layering keeps #acrobat-modal above generic .modal-backdrop overlays.
+        # Verify modal CSS layering keeps #auth-modal above #acrobat-modal above generic .modal-backdrop overlays.
         css = STYLE_CSS.read_text(encoding="utf-8")
         backdrop_match = re.search(r"\.modal-backdrop\s*\{[^}]*z-index\s*:\s*(\d+)", css)
         acrobat_match = re.search(r"#acrobat-modal\s*\{[^}]*z-index\s*:\s*(\d+)", css)
+        auth_match = re.search(r"#auth-modal\s*\{[^}]*z-index\s*:\s*(\d+)", css)
         self.assertIsNotNone(backdrop_match, ".modal-backdrop must declare a z-index")
         self.assertIsNotNone(acrobat_match, "#acrobat-modal must declare a z-index")
+        self.assertIsNotNone(auth_match, "#auth-modal must declare a z-index")
         self.assertGreater(
             int(acrobat_match.group(1)),
             int(backdrop_match.group(1)),
             "#acrobat-modal z-index must exceed .modal-backdrop z-index",
+        )
+        self.assertGreater(
+            int(auth_match.group(1)),
+            int(acrobat_match.group(1)),
+            "#auth-modal z-index must exceed #acrobat-modal z-index",
         )
 
 

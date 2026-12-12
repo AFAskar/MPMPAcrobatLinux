@@ -2656,9 +2656,19 @@ fn sidecar_claimed_by_other_pdf(pdf_path: &Path, sidecar_path: &Path) -> Result<
             match file_identity(&cand) {
                 Ok(cand_id) if cand_id == target_sc_id => return Ok(true),
                 Ok(_) => {}
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::NotFound
-                        || is_impossible_sibling_candidate_error(&cand, &err) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => {
+                    match resolve_invalid_filename_sibling_candidate(parent, &cand, err) {
+                        Ok(Some(cand_id)) if cand_id == target_sc_id => return Ok(true),
+                        Ok(_) => {}
+                        Err(err) => {
+                            return Err(anyhow::Error::new(err).context(format!(
+                                "failed to determine file identity of candidate sidecar {}",
+                                cand.display()
+                            )));
+                        }
+                    }
+                }
                 Err(err) => {
                     return Err(anyhow::Error::new(err).context(format!(
                         "failed to determine file identity of candidate sidecar {}",
@@ -2671,35 +2681,82 @@ fn sidecar_claimed_by_other_pdf(pdf_path: &Path, sidecar_path: &Path) -> Result<
     Ok(false)
 }
 
-/// Returns `true` when querying a derived sibling sidecar candidate failed solely
-/// because the derived filename cannot exist on the filesystem (for example,
-/// appending `.state.json` to a valid 250-byte sibling `.pdf` name exceeds the
-/// 255-byte/UTF-16-code-unit filename component limit).
+/// Disambiguates an `ErrorKind::InvalidFilename` failure when querying a derived
+/// sibling sidecar candidate (`<other>.pdf.state.json` or `<other>.state.json`).
+///
+/// Returns:
+/// - `Ok(Some(id))` if the candidate actually exists on disk (for example, on
+///   Linux when the full path exceeded `PATH_MAX` but a parent-relative lookup
+///   succeeded),
+/// - `Ok(None)` if the candidate is definitively absent or its basename exceeds
+///   the filesystem's filename component limit, or
+/// - `Err(err)` (failing closed) when absence cannot be proven.
 ///
 /// Platform distinction:
-/// - On Unix, `lstat` returns `ENAMETOOLONG`, which Rust `std` maps to
-///   `ErrorKind::InvalidFilename`. Because `other_path` already exists in the
-///   same parent directory, a derived sibling candidate returning
-///   `InvalidFilename` cannot correspond to any on-disk directory entry.
-/// - On Windows, `ErrorKind::InvalidFilename` covers both `ERROR_INVALID_NAME`
-///   (123) and `ERROR_FILENAME_EXCED_RANGE` (206). For non-verbatim paths
-///   exceeding `MAX_PATH` (260), `ERROR_FILENAME_EXCED_RANGE` can fire even when
-///   a file exists via a `\\?\` prefix; therefore on Windows we treat
-///   `InvalidFilename` as definitively absent only when `cand` is already
-///   verbatim (`\\?\`) or its basename exceeds NTFS/ReFS's 255 UTF-16 code-unit
-///   component limit.
-fn is_impossible_sibling_candidate_error(cand: &Path, err: &std::io::Error) -> bool {
-    if err.kind() != std::io::ErrorKind::InvalidFilename {
-        return false;
-    }
-    #[cfg(unix)]
+/// - On Linux, `ENAMETOOLONG` (`InvalidFilename`) can arise from either the
+///   filename component exceeding `NAME_MAX` or the full path exceeding
+///   `PATH_MAX` (4096 bytes). We open `parent`, verify `/proc/self/fd/<fd>/.`
+///   matches `parent`'s `FileId`, and query `/proc/self/fd/<fd>/<basename>`:
+///   valid basenames past `PATH_MAX` still resolve to their real `FileId`,
+///   while genuinely impossible basenames still return `InvalidFilename`.
+/// - On non-Linux Unix, without `/proc/self/fd`, we treat `InvalidFilename` as
+///   definitively absent only when the full path is shorter than 1024 bytes
+///   (below POSIX/macOS/BSD `PATH_MAX`) and the basename exceeds 255 bytes.
+/// - On Windows, `InvalidFilename` covers `ERROR_INVALID_NAME` (123) and
+///   `ERROR_FILENAME_EXCED_RANGE` (206); we treat it as absent only when `cand`
+///   is verbatim (`\\?\`) or its basename exceeds 255 UTF-16 code units.
+fn resolve_invalid_filename_sibling_candidate(
+    parent: &Path,
+    cand: &Path,
+    orig_err: std::io::Error,
+) -> std::io::Result<Option<FileId>> {
+    #[cfg(target_os = "linux")]
     {
-        let _ = cand;
-        true
+        use std::os::unix::io::AsRawFd;
+        let Some(cand_name) = cand.file_name() else {
+            return Err(orig_err);
+        };
+        let Ok(parent_id) = file_identity(parent) else {
+            return Err(orig_err);
+        };
+        let Ok(dir_file) = fs::File::open(parent) else {
+            return Err(orig_err);
+        };
+        let fd_dir = PathBuf::from(format!("/proc/self/fd/{}", dir_file.as_raw_fd()));
+        if file_identity_os(&fd_dir.join(".")).ok() != Some(parent_id) {
+            return Err(orig_err);
+        }
+        match file_identity_os(&fd_dir.join(cand_name)) {
+            Ok(id) => Ok(Some(id)),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = parent;
+        let full_below_path_max = cand.as_os_str().as_bytes().len() < 1024;
+        let basename_too_long = cand
+            .file_name()
+            .is_some_and(|name| name.as_bytes().len() > 255);
+        if full_below_path_max && basename_too_long {
+            Ok(None)
+        } else {
+            Err(orig_err)
+        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        let _ = parent;
         let is_verbatim = matches!(
             cand.components().next(),
             Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim()
@@ -2707,12 +2764,16 @@ fn is_impossible_sibling_candidate_error(cand: &Path, err: &std::io::Error) -> b
         let basename_too_long = cand
             .file_name()
             .is_some_and(|name| name.encode_wide().count() > 255);
-        is_verbatim || basename_too_long
+        if is_verbatim || basename_too_long {
+            Ok(None)
+        } else {
+            Err(orig_err)
+        }
     }
     #[cfg(all(not(unix), not(windows)))]
     {
-        let _ = cand;
-        false
+        let _ = (parent, cand);
+        Err(orig_err)
     }
 }
 
@@ -6006,6 +6067,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Probes the actual maximum single-component filename length supported in `dir`
+    /// (between 32 and 512 bytes) by checking where creation transitions from `Ok` to
+    /// `InvalidFilename`. Returns `None` if no component limit is observed in that range.
+    fn probe_max_filename_len(dir: &Path) -> Option<usize> {
+        let can_create = |len: usize| -> Result<bool, std::io::ErrorKind> {
+            let p = dir.join("p".repeat(len));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&p);
+                    Ok(true)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => Ok(false),
+                Err(err) => Err(err.kind()),
+            }
+        };
+        if !matches!(can_create(32), Ok(true)) {
+            return None;
+        }
+        let mut lo = 32usize;
+        let mut hi = 512usize;
+        if matches!(can_create(hi), Ok(true)) {
+            return None;
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            match can_create(mid) {
+                Ok(true) => lo = mid,
+                Ok(false) => hi = mid,
+                Err(_) => return None,
+            }
+        }
+        Some(lo)
+    }
+
     #[test]
     fn long_sibling_pdf_does_not_block_saving_ordinary_sheet_or_skip_legacy_candidate() {
         let dir = temp_dir("long-sibling-sidecar-scan");
@@ -6018,16 +6113,9 @@ mod tests {
         let pdf_v1 = valid_test_pdf("OrdinaryV1");
         let pdf_v2 = valid_test_pdf("OrdinaryV2");
 
-        // 1. Place a valid 250-byte sibling PDF whose derived primary (261-byte) and
-        //    legacy (257-byte) sidecar names exceed the 255-byte/code-unit component limit.
-        let long_250 = format!("{}.pdf", "a".repeat(246));
-        assert_eq!(long_250.len(), 250);
-        fs::write(canon_dir.join(&long_250), &pdf_v1).unwrap();
-
-        // Saving an ordinary sheet twice with a state sidecar exercises
-        // `ensure_primary_sidecar_writable_for` -> `sidecar_claimed_by_other_pdf`
-        // on the second save once `Ordinary.pdf.state.json` exists.
-        let first = store
+        // 0. Always verify independently that non-InvalidFilename identity errors on a
+        //    valid short sibling candidate fail closed, regardless of filesystem name limits.
+        let ordinary_first = store
             .save_sheet_atomic(
                 "Ordinary.pdf",
                 &pdf_v1,
@@ -6036,55 +6124,14 @@ mod tests {
                 false,
             )
             .unwrap();
-        let first_sha = match first {
+        let first_sha = match ordinary_first {
             SaveResult::Saved { sha256, .. } => sha256,
             other => panic!("expected first save to succeed, got {other:?}"),
         };
-        let second = store
-            .save_sheet_atomic(
-                "Ordinary.pdf",
-                &pdf_v2,
-                Some(&first_sha),
-                Some(&json!({ "character": { "name": "Ordinary", "level": "2" } })),
-                false,
-            )
-            .unwrap();
-        assert!(
-            matches!(second, SaveResult::Saved { .. }),
-            "second save with existing sidecar must not fail due to long sibling PDF: {second:?}"
-        );
-        let sc_text = fs::read_to_string(canon_dir.join("Ordinary.pdf.state.json")).unwrap();
-        assert!(sc_text.contains("\"level\": \"2\""));
-
-        // 2. Place a 245-byte sibling PDF whose primary candidate (256 bytes) is
-        //    impossible, while its legacy candidate (252 bytes) CAN exist on disk.
-        //    Ownership scanning must still check the legacy candidate.
-        let long_245 = format!("{}.pdf", "b".repeat(241));
-        assert_eq!(long_245.len(), 245);
-        let long_245_path = canon_dir.join(&long_245);
-        fs::write(&long_245_path, &pdf_v1).unwrap();
-        let long_245_legacy_sc = SheetStore::legacy_sidecar_path_for(&long_245_path);
-        assert_eq!(
-            long_245_legacy_sc
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .len(),
-            252
-        );
-        fs::write(&long_245_legacy_sc, br#"{"character":{"name":"Long245"}}"#).unwrap();
-        let shared_pdf = canon_dir.join("SharedLegacy.pdf");
-        fs::write(&shared_pdf, &pdf_v1).unwrap();
-        let shared_sc = SheetStore::sidecar_path_for(&shared_pdf);
-        fs::hard_link(&long_245_legacy_sc, &shared_sc).unwrap();
-        assert!(
-            sidecar_claimed_by_other_pdf(&shared_pdf, &shared_sc).unwrap(),
-            "legacy 252-byte candidate must still be checked when 256-byte primary candidate is too long"
-        );
-
-        // 3. Actual file-identity query failures on a valid sibling candidate must still fail closed.
-        let fail_guard = fail_file_identity_for_path(long_245_legacy_sc.clone());
+        let short_sibling = canon_dir.join("ShortSibling.pdf");
+        fs::write(&short_sibling, &pdf_v1).unwrap();
+        let short_sibling_sc = SheetStore::sidecar_path_for(&short_sibling);
+        let fail_guard = fail_file_identity_for_path(short_sibling_sc);
         let err = sidecar_claimed_by_other_pdf(
             &canon_dir.join("Ordinary.pdf"),
             &canon_dir.join("Ordinary.pdf.state.json"),
@@ -6095,6 +6142,111 @@ mod tests {
             "non-InvalidFilename identity error must still propagate: {err:#}"
         );
         drop(fail_guard);
+
+        // 1. Capability-driven overlong-basename checks adapted to the temp filesystem's
+        //    actual component limit (e.g. 255 on ext4/tmpfs/NTFS, 143 on eCryptfs).
+        if let Some(max_name) = probe_max_filename_len(&canon_dir) {
+            if max_name >= 32 {
+                // Primary (+11 bytes `.state.json`) and legacy (+7 bytes replacing `.pdf` with `.state.json`)
+                // both exceed `max_name` for a sibling PDF of length `max_name - 5`.
+                let both_over_len = max_name - 5;
+                let long_both = format!("{}.pdf", "a".repeat(both_over_len - 4));
+                assert_eq!(long_both.len(), both_over_len);
+                fs::write(canon_dir.join(&long_both), &pdf_v1).unwrap();
+
+                // Second save exercises `ensure_primary_sidecar_writable_for` ->
+                // `sidecar_claimed_by_other_pdf` now that `Ordinary.pdf.state.json` exists.
+                let second = store
+                    .save_sheet_atomic(
+                        "Ordinary.pdf",
+                        &pdf_v2,
+                        Some(&first_sha),
+                        Some(&json!({ "character": { "name": "Ordinary", "level": "2" } })),
+                        false,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(second, SaveResult::Saved { .. }),
+                    "second save with existing sidecar must not fail due to long sibling PDF: {second:?}"
+                );
+                let sc_text =
+                    fs::read_to_string(canon_dir.join("Ordinary.pdf.state.json")).unwrap();
+                assert!(sc_text.contains("\"level\": \"2\""));
+
+                // Primary candidate (`max_name + 1`) is impossible while legacy candidate
+                // (`max_name - 3`) is valid on disk and MUST still be checked.
+                let split_len = max_name - 10;
+                let long_split = format!("{}.pdf", "b".repeat(split_len - 4));
+                assert_eq!(long_split.len(), split_len);
+                let long_split_path = canon_dir.join(&long_split);
+                fs::write(&long_split_path, &pdf_v1).unwrap();
+                let long_split_legacy_sc = SheetStore::legacy_sidecar_path_for(&long_split_path);
+                assert_eq!(
+                    long_split_legacy_sc
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .len(),
+                    max_name - 3
+                );
+                fs::write(&long_split_legacy_sc, br#"{"character":{"name":"Split"}}"#).unwrap();
+                let shared_pdf = canon_dir.join("SharedLegacy.pdf");
+                fs::write(&shared_pdf, &pdf_v1).unwrap();
+                let shared_sc = SheetStore::sidecar_path_for(&shared_pdf);
+                fs::hard_link(&long_split_legacy_sc, &shared_sc).unwrap();
+                assert!(
+                    sidecar_claimed_by_other_pdf(&shared_pdf, &shared_sc).unwrap(),
+                    "legacy candidate must still be checked when primary candidate exceeds component limit"
+                );
+            }
+        }
+
+        // 2. Linux full-path ENAMETOOLONG (> PATH_MAX = 4096) with a valid short basename
+        //    must NOT be misclassified as absent: parent-relative lookup still detects the claim.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::AsRawFd;
+
+            let mut deep = canon_dir.clone();
+            while deep.as_os_str().as_bytes().len() < 3950 {
+                deep = deep.join("d".repeat(120));
+                fs::create_dir(&deep).unwrap();
+            }
+            let target_len = 4092usize.saturating_sub(deep.as_os_str().as_bytes().len() + 1);
+            if (20..=200).contains(&target_len) {
+                let sib_name = format!("{}.pdf", "s".repeat(target_len - 4));
+                let sib_pdf = deep.join(&sib_name);
+                let sib_sc = SheetStore::sidecar_path_for(&sib_pdf);
+                assert!(
+                    sib_pdf.as_os_str().as_bytes().len() < 4096,
+                    "sibling PDF path should fit under PATH_MAX"
+                );
+                assert!(
+                    sib_sc.as_os_str().as_bytes().len() > 4096,
+                    "derived sibling sidecar full path must exceed PATH_MAX"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&sib_sc).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidFilename,
+                    "full-path lstat past PATH_MAX should report InvalidFilename"
+                );
+                fs::write(&sib_pdf, &pdf_v1).unwrap();
+                let a_pdf = deep.join("A.pdf");
+                let a_sc = SheetStore::sidecar_path_for(&a_pdf);
+                fs::write(&a_pdf, &pdf_v1).unwrap();
+                fs::write(&a_sc, br#"{"character":{"name":"DeepSibling"}}"#).unwrap();
+                let dir_fd = fs::File::open(&deep).unwrap();
+                let fd_dir = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+                let sib_sc_rel = fd_dir.join(sib_sc.file_name().unwrap());
+                fs::hard_link(&a_sc, &sib_sc_rel).unwrap();
+                assert!(
+                    sidecar_claimed_by_other_pdf(&a_pdf, &a_sc).unwrap(),
+                    "valid basename whose full path exceeds PATH_MAX must still be detected via parent-relative lookup"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&canon_dir);
     }

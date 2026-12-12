@@ -1853,6 +1853,7 @@
         retireInteraction(interId, interServerId);
         openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
       } else {
+        const isCreateResult = Boolean(res && res.sheet && typeof res.sheet.path === 'string');
         const switchedToNewSession = Boolean(
           res.state &&
           res.state.open &&
@@ -1860,14 +1861,15 @@
         );
         if (originatingCreateModal !== null && startupCreateModalInstance === originatingCreateModal) {
           startupCreateModalInstance = null;
-          if (switchedToNewSession) {
+          if (isCreateResult) {
             closeNewCharModal(false, originatingCreateModal);
           }
         }
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: Boolean(res && res.state),
         });
-        if (res.state && applyHttpSessionState(res.state) && switchedToNewSession) {
+        const stateApplied = Boolean(res.state && applyHttpSessionState(res.state));
+        if (stateApplied && switchedToNewSession) {
           showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
           if (activeNewCharModalInstance === null && !appState.activeInteraction) {
             appState.page = 0;
@@ -1875,6 +1877,10 @@
             const destFocus = $('btn-classes');
             if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
           }
+          refreshLibrary();
+        } else if (isCreateResult) {
+          // A create reply may have published a new sheet even if its state
+          // snapshot was rejected as stale; refresh the Library without navigating.
           refreshLibrary();
         }
       }
@@ -1901,7 +1907,14 @@
         err.status === 409 ||
         (appState.activeInteraction && interactionKey(appState.activeInteraction) === interKey)
       ) {
-        closeAcrobatModal(interId, interServerId);
+        closeAcrobatModal(interId, interServerId, {
+          suppressSessionRefresh: err.status === 409,
+        });
+        if (err.status === 409 && !appState.activeInteraction) {
+          if (!triggerPendingSessionRefresh()) {
+            refreshSession();
+          }
+        }
         showBanner(err.message, 'err');
       } else if (hadPendingCreate) {
         restoreSuspendedNewCharModal();
@@ -1983,6 +1996,7 @@
   let activeNewCharModalInstance = null;
   let suspendedNewCharModalInstance = null;
   let startupCreateModalInstance = null;
+  let newCharDraftSeq = 0;
 
   function suspendNewCharModalForAcrobat() {
     if (activeNewCharModalInstance === null) return;
@@ -2032,6 +2046,7 @@
     activeNewCharModalInstance = newCharModalInstanceSeq;
     suspendedNewCharModalInstance = null;
     startupCreateModalInstance = null;
+    newCharDraftSeq += 1;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
       preselectedTemplatePath ||
@@ -2109,6 +2124,15 @@
       return;
     }
     const creatingMsg = `Creating ${trimmed}…`;
+    const submittedDraftSeq = newCharDraftSeq;
+    const submittedInputName = $('nc-name').value || '';
+    const submittedInputTemplate = $('nc-template').value || '';
+    const isSubmittedDraftUnchanged = () =>
+      modalInstance !== null &&
+      activeNewCharModalInstance === modalInstance &&
+      newCharDraftSeq === submittedDraftSeq &&
+      ($('nc-name').value || '') === submittedInputName &&
+      ($('nc-template').value || '') === submittedInputTemplate;
     let bannerToken = 0;
     try {
       bannerToken = showBanner(creatingMsg, 'warn', 0);
@@ -2116,15 +2140,14 @@
       if (discard) body.discard = discard;
       const res = await api('/api/sheets/new', { method: 'POST', json: body });
       const awaitingStartupPrompt = res && res.status === 'interaction_required';
-      if (!awaitingStartupPrompt) {
+      if (!awaitingStartupPrompt && isSubmittedDraftUnchanged()) {
         closeNewCharModal(false, modalInstance);
       }
       const applied = await handleActionResponse(res);
       if (
         awaitingStartupPrompt &&
         applied &&
-        modalInstance !== null &&
-        activeNewCharModalInstance === modalInstance &&
+        isSubmittedDraftUnchanged() &&
         res.interaction &&
         appState.activeInteraction &&
         interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
@@ -2147,12 +2170,9 @@
       ) {
         const createdPath = res.sheet?.path || trimmed;
         showBanner(`Created and opened ${createdPath}`, 'ok', 3000);
-        // Do not switch tabs, reset the active PDF page, or steal focus behind a
-        // newer New Character form or an active Acrobat prompt.
-        const newerModalOpen =
-          activeNewCharModalInstance !== null &&
-          activeNewCharModalInstance !== modalInstance;
-        if (!newerModalOpen && !appState.activeInteraction) {
+        // Do not switch tabs, reset the active PDF page, or steal focus behind an
+        // edited or newer New Character form or an active Acrobat prompt.
+        if (activeNewCharModalInstance === null && !appState.activeInteraction) {
           appState.page = 0;
           switchTab('play');
           const destFocus = $('btn-classes');
@@ -2232,8 +2252,14 @@
       }
     }
   });
-  $('nc-name').addEventListener('input', updateNewCharPreview);
-  $('nc-template').addEventListener('change', updateNewCharPreview);
+  $('nc-name').addEventListener('input', () => {
+    newCharDraftSeq += 1;
+    updateNewCharPreview();
+  });
+  $('nc-template').addEventListener('change', () => {
+    newCharDraftSeq += 1;
+    updateNewCharPreview();
+  });
   $('nc-name').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
