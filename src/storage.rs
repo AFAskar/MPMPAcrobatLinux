@@ -3173,9 +3173,35 @@ pub fn normalize_new_character_path(name: &str) -> Result<String> {
     Ok(normalized)
 }
 
+fn is_unicode_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 fn ends_with_reserved_sidecar_suffix(seg: &str) -> bool {
     let mut folded = String::with_capacity(seg.len());
     for ch in seg.chars() {
+        if is_unicode_default_ignorable(ch) {
+            continue;
+        }
         match ch {
             '\u{017f}' => folded.push('s'),
             '\u{fb05}' | '\u{fb06}' => folded.push_str("st"),
@@ -5994,6 +6020,8 @@ mod tests {
                 "RootHero.pdf.state.json",
                 "RootHero.pdf.\u{017f}tate.json",
                 "RootHero.pdf.\u{fb06}ate.json",
+                "RootHero.pdf.sta\u{200b}te.json",
+                "RootHero.pdf.sta\u{00ad}te.json",
             ] {
                 let reserved_dir_err = store
                     .create_sheet_from_template(

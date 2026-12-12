@@ -1873,9 +1873,9 @@ impl SheetWorker {
                     .eval(EXTRACT_STATE_JS);
                 match eval_res {
                     Ok(val) => val,
-                    Err(_) => {
+                    Err(err) => {
                         self.reconcile_active_revision(None);
-                        Value::Null
+                        return Err(err);
                     }
                 }
             }
@@ -8123,6 +8123,12 @@ mod tests {
             None,
         );
         make_scripted_hp_pdf(
+            &base.join("ExistingMenuThrowDirectSave.pdf"),
+            "10",
+            menu_throw_js,
+            None,
+        );
+        make_scripted_hp_pdf(
             &base.join("ExistingAlertOnly.pdf"),
             "10",
             alert_only_js,
@@ -8661,6 +8667,56 @@ mod tests {
             disk_pc_name(&base.join("ExistingMenuThrow.pdf")),
             "ThrownEdit"
         );
+        // 6f. Direct save immediately after clean startup when extraction mutates and
+        //     throws must propagate the error without publishing a partial/null sidecar
+        //     or modifying disk PDF; a retry then succeeds with complete PDF & sidecar.
+        let (st, opened_throw_ds) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuThrowDirectSave.pdf" }),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "direct-save throw open failed: {opened_throw_ds}"
+        );
+        assert_eq!(opened_throw_ds["state"]["dirtySinceSave"], false);
+        let orig_throw_bytes = std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf")).unwrap();
+        let (st_sv_fail, sv_fail_body) = post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_ne!(
+            st_sv_fail,
+            StatusCode::OK,
+            "direct save with throwing extraction must propagate error: {sv_fail_body}"
+        );
+        assert_eq!(
+            std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf")).unwrap(),
+            orig_throw_bytes,
+            "failed direct save must leave disk PDF intact"
+        );
+        assert!(
+            !base
+                .join("ExistingMenuThrowDirectSave.pdf.state.json")
+                .exists(),
+            "failed direct save must NOT publish a null/incomplete sidecar"
+        );
+        let (st_sv_retry, sv_retry_body) =
+            post_json(&app_auto, "/api/session/save", json!({})).await;
+        assert_eq!(
+            st_sv_retry,
+            StatusCode::OK,
+            "retry save after throwing extraction must succeed: {sv_retry_body}"
+        );
+        assert_eq!(sv_retry_body["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuThrowDirectSave.pdf")),
+            "ThrownEdit"
+        );
+        let sc_retry: Value = serde_json::from_slice(
+            &std::fs::read(base.join("ExistingMenuThrowDirectSave.pdf.state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sc_retry["character"]["name"], "ThrownEdit");
         let (st, _) = post_json(
             &app_auto,
             "/api/session/open",
