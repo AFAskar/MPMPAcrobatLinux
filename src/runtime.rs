@@ -1795,6 +1795,51 @@ mod tests {
         }
     }
     #[test]
+    fn persistable_non_value_mutations_increment_host_revision() {
+        host(
+            r#"var f=getField('A'),ch=getField('Choice'),r0=__host.revision;
+          bookmarkRoot.createChild({cName:'Intro',cExpr:''});
+          var r1=__host.revision;
+          bookmarkRoot.children[0].name='Intro';
+          var r1Noop=__host.revision;
+          bookmarkRoot.children[0].name='Chapter 1';
+          var r2=__host.revision;
+          bookmarkRoot.children[0].remove();
+          var r3=__host.revision;
+          ch.clearItems();
+          var r3Noop=__host.revision;
+          ch.setItems(['One','Two']);
+          var r4=__host.revision;
+          ch.setItems(['One','Two']);
+          var r4Noop=__host.revision;
+          ch.insertItemAt('Three','3',2);
+          var r5=__host.revision;
+          ch.deleteItemAt(1);
+          var r6=__host.revision;
+          ch.clearItems();
+          var r7=__host.revision;
+          f.userName='Hero Tooltip';
+          var r8=__host.revision;
+          f.userName='Hero Tooltip';
+          var r8Noop=__host.revision;
+          f.submitName='HeroSubmit';
+          var r9=__host.revision;
+          f.multiline=true;
+          var r10=__host.revision;
+          f.multiline=true;
+          var r10Noop=__host.revision;
+          getField('C').calcOrderIndex=0;
+          var r11=__host.revision;
+          getField('C').calcOrderIndex=0;
+          var r11Noop=__host.revision;
+          f.richText=true;
+          var r12=__host.revision;
+          var st=f.defaultStyle;st.underline=true;f.defaultStyle=st;
+          var r13=__host.revision;
+          r1>r0&&r1Noop===r1&&r2>r1&&r3>r2&&r3Noop===r3&&r4>r3&&r4Noop===r4&&r5>r4&&r6>r5&&r7>r6&&r8>r7&&r8Noop===r8&&r9>r8&&r10>r9&&r10Noop===r10&&r11>r10&&r11Noop===r11&&r12>r11&&r13>r12"#,
+        );
+    }
+    #[test]
     fn calculated_cross_field_string_assignment_runs_target_format() {
         host(
             r#"var seen=[];

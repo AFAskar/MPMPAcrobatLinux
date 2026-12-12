@@ -7653,6 +7653,76 @@ mod tests {
                         std::fs::read(base.join("templates/MPMB-2024-Blank.pdf")).unwrap(),
                         tpl_bytes
                     );
+
+                    // Reverse creation order: when `templateſ/` exists BEFORE `templates/` is
+                    // created/used, HTTP catalog listing must mark it `is_template: true` and
+                    // direct open / create under `templateſ/` must fail with 400 Bad Request.
+                    let rev_base = std::env::temp_dir().join(format!(
+                        "mpmb-serve-rev-casefold-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    std::fs::create_dir_all(rev_base.join("template\u{017f}")).unwrap();
+                    let rev_cfg = ServeConfig {
+                        bind: "127.0.0.1:0".parse().unwrap(),
+                        store: StoreConfig {
+                            root: rev_base.clone(),
+                            git: None,
+                        },
+                        auth_token: None,
+                        allow_unauthenticated: false,
+                        git_auto_sync_secs: 0,
+                        autosave: false,
+                        default_sheet: None,
+                    };
+                    let rev_state = AppState::start(&rev_cfg).unwrap();
+                    rev_state
+                        .store
+                        .upload_sheet("templates/ReverseBlank.pdf", &tpl_bytes, false)
+                        .unwrap();
+                    let rev_app = build_router(rev_state);
+                    let (st_rev_list, rev_list_body) = get_json(&rev_app, "/api/sheets").await;
+                    assert_eq!(st_rev_list, StatusCode::OK);
+                    assert!(
+                        rev_list_body["templates"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|t| t["path"]
+                                .as_str()
+                                .unwrap_or("")
+                                .ends_with("/ReverseBlank.pdf")),
+                        "reverse casefold template must appear under templates: {rev_list_body}"
+                    );
+                    let (st_rev_open, rev_open_body) = post_json(
+                        &rev_app,
+                        "/api/session/open",
+                        json!({ "path": "template\u{017f}/ReverseBlank.pdf" }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_rev_open,
+                        StatusCode::BAD_REQUEST,
+                        "direct open via reverse casefold templateſ/ must fail: {rev_open_body}"
+                    );
+                    let (st_rev_create, rev_create_body) = post_json(
+                        &rev_app,
+                        "/api/sheets/new",
+                        json!({
+                            "template": "templates/ReverseBlank.pdf",
+                            "name": "template\u{017f}/ReverseEscape",
+                            "open": true
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        st_rev_create,
+                        StatusCode::BAD_REQUEST,
+                        "create under reverse casefold templateſ/ must fail: {rev_create_body}"
+                    );
+                    let _ = std::fs::remove_dir_all(&rev_base);
                 }
             }
         }
@@ -7731,6 +7801,20 @@ mod tests {
                 getField("PC Name").value = "StartupHero";
             }
         "#;
+        let bookmark_only_js = r#"
+            var r = app.alert({cMsg: "Create startup bookmark?", nIcon: 2, nType: 2});
+            if (r === 4) {
+                bookmarkRoot.createChild({cName: "Startup Bookmark", cExpr: ""});
+            }
+        "#;
+        let metadata_only_js = r#"
+            var r = app.alert({cMsg: "Apply startup field metadata?", nIcon: 2, nType: 2});
+            if (r === 4) {
+                var f = getField("PC Name");
+                f.userName = "Startup Tooltip";
+                f.multiline = true;
+            }
+        "#;
 
         make_scripted_hp_pdf(
             &base.join("templates/AlertOnly.pdf"),
@@ -7742,6 +7826,18 @@ mod tests {
             &base.join("templates/StartupMutate.pdf"),
             "10",
             mutate_js,
+            None,
+        );
+        make_scripted_hp_pdf(
+            &base.join("templates/StartupBookmark.pdf"),
+            "10",
+            bookmark_only_js,
+            None,
+        );
+        make_scripted_hp_pdf(
+            &base.join("templates/StartupMetadata.pdf"),
+            "10",
+            metadata_only_js,
             None,
         );
         make_scripted_hp_pdf(
@@ -7907,6 +8003,61 @@ mod tests {
             "StartupHero"
         );
 
+        // 4b. Bookmark-only and field-metadata-only startup edits must also mark
+        //     dirtySinceSave=true in --no-autosave mode and persist on save.
+        for (tpl, name) in [
+            ("templates/StartupBookmark.pdf", "BookmarkNoAuto"),
+            ("templates/StartupMetadata.pdf", "MetaNoAuto"),
+        ] {
+            let (st, paused) = post_json(
+                &app_no_auto,
+                "/api/sheets/new",
+                json!({ "template": tpl, "name": name, "open": true }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED);
+            let id = paused["interaction"]["id"].as_str().unwrap().to_owned();
+            let (st, done) = post_json(
+                &app_no_auto,
+                &format!("/api/session/interaction/{id}"),
+                json!({"button": 4}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{name} startup create failed: {done}");
+            assert_eq!(
+                done["state"]["dirtySinceSave"], true,
+                "{name} non-value startup edit must mark dirtySinceSave=true"
+            );
+            let (st_sw, sw_body) = post_json(
+                &app_no_auto,
+                "/api/session/open",
+                json!({"path": "OtherClean.pdf"}),
+            )
+            .await;
+            assert_eq!(st_sw, StatusCode::CONFLICT);
+            assert_eq!(sw_body["code"], "unsaved_edits");
+            let (st_save, save_body) =
+                post_json(&app_no_auto, "/api/session/save", json!({})).await;
+            assert_eq!(st_save, StatusCode::OK, "{name} save failed: {save_body}");
+            assert_eq!(save_body["state"]["dirtySinceSave"], false);
+        }
+        let bm_no_auto_pdf = Pdf::open(&base.join("BookmarkNoAuto.pdf")).unwrap();
+        assert!(
+            bm_no_auto_pdf.bookmarks["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["name"] == "Startup Bookmark"),
+            "saved bookmark-only PDF must contain Startup Bookmark: {}",
+            bm_no_auto_pdf.bookmarks
+        );
+        let meta_no_auto_pdf = Pdf::open(&base.join("MetaNoAuto.pdf")).unwrap();
+        assert_eq!(
+            meta_no_auto_pdf.fields["PC Name"].user_name,
+            "Startup Tooltip"
+        );
+        assert_ne!(meta_no_auto_pdf.fields["PC Name"].flags & 4096, 0);
+
         // --- B. autosave=true mode ---
         let cfg_auto = ServeConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -7973,6 +8124,54 @@ mod tests {
             disk_pc_name(&base.join("ExistingMutateAuto.pdf")),
             "StartupHero"
         );
+        let (st, _) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({"path": "OtherClean.pdf"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 6b. Bookmark-only and field-metadata-only startup edits with autosave=true must
+        //     autosave directly into the published PDF and report clean.
+        for (tpl, name) in [
+            ("templates/StartupBookmark.pdf", "BookmarkAuto"),
+            ("templates/StartupMetadata.pdf", "MetaAuto"),
+        ] {
+            let (st, paused) = post_json(
+                &app_auto,
+                "/api/sheets/new",
+                json!({ "template": tpl, "name": name, "open": true }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED);
+            let id = paused["interaction"]["id"].as_str().unwrap().to_owned();
+            let (st, done) = post_json(
+                &app_auto,
+                &format!("/api/session/interaction/{id}"),
+                json!({"button": 4}),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "{name} autosave startup create failed: {done}"
+            );
+            assert_eq!(done["state"]["dirtySinceSave"], false);
+        }
+        let bm_auto_pdf = Pdf::open(&base.join("BookmarkAuto.pdf")).unwrap();
+        assert!(
+            bm_auto_pdf.bookmarks["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["name"] == "Startup Bookmark"),
+            "autosaved bookmark-only PDF must contain Startup Bookmark: {}",
+            bm_auto_pdf.bookmarks
+        );
+        let meta_auto_pdf = Pdf::open(&base.join("MetaAuto.pdf")).unwrap();
+        assert_eq!(meta_auto_pdf.fields["PC Name"].user_name, "Startup Tooltip");
+        assert_ne!(meta_auto_pdf.fields["PC Name"].flags & 4096, 0);
         let (st, _) = post_json(
             &app_auto,
             "/api/session/open",

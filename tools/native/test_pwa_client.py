@@ -93,6 +93,9 @@ PWA_HARNESS = textwrap.dedent(
     }
 
     const sockets = [];
+    ['field-modal', 'acrobat-modal', 'new-char-modal', 'auth-modal'].forEach((id) => {
+      element(id).classList.add('hidden');
+    });
     class MockWebSocket {
       static CONNECTING = 0;
       static OPEN = 1;
@@ -2172,6 +2175,7 @@ PWA_HARNESS = textwrap.dedent(
         null,
         '401 auth failure must NOT schedule a background retry timer',
       );
+      element('auth-modal').classList.add('hidden');
 
       // 29c: Repeated 500s exhaust bounded retries (3 retries max) and stop scheduling timers.
       let exhaustCalls = 0;
@@ -2949,6 +2953,196 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(edited409Calls, 1, 'stale 409 after editing draft must not retry creation');
       assert.equal(element('new-char-modal').classList.contains('hidden'), false);
       assert.equal(element('nc-name').value, 'CalebDraft');
+      closeNewCharModal(false);
+
+      // 41: Delayed HTTP 409 or busy snapshot cannot resurrect an older Acrobat prompt A
+      // after a newer prompt B on the same server instance was seen and cleared without a
+      // full state_updated broadcast; a subsequent even-newer prompt C still opens.
+      applySessionState({
+        open: true,
+        serverInstanceId: 'srv-41-seq',
+        sessionId: 'srv-41-s1',
+        stateSeq: 1,
+        path: 'SeqBase.pdf',
+        revision: 1,
+        fields: [],
+      });
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'SeqDraft';
+      let resolveDelayed409;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return new Promise((r) => { resolveDelayed409 = r; });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      const delayed409Promise = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'SeqDraft');
+      // WS delivers newer prompt B (stateSeq=3) and then clears it without any full state broadcast.
+      assert.equal(
+        openAcrobatInteraction(
+          {
+            id: 'srv-41-prompt-b',
+            serverInstanceId: 'srv-41-seq',
+            stateSeq: 3,
+            kind: 'alert',
+            request: { cTitle: 'Prompt B', cMsg: 'Newer prompt' },
+          },
+          { allowAdoptNewInstance: true, fromWs: true },
+        ),
+        true,
+      );
+      closeAcrobatModal('srv-41-prompt-b', 'srv-41-seq', { suppressSessionRefresh: true });
+      assert.equal(appState.activeInteraction, null);
+      assert.equal(appState.lastStateSeq, 1);
+      // Now the delayed HTTP 409 arrives carrying obsolete prompt A (stateSeq=2 < lastInteractionSeq 3).
+      resolveDelayed409(
+        jsonResp(
+          {
+            error: 'active interaction',
+            status: 'interaction_required',
+            interaction: {
+              id: 'srv-41-prompt-a',
+              serverInstanceId: 'srv-41-seq',
+              stateSeq: 2,
+              kind: 'alert',
+              request: { cTitle: 'Prompt A', cMsg: 'Stale delayed prompt' },
+            },
+          },
+          409,
+        ),
+      );
+      await delayed409Promise;
+      assert.equal(
+        appState.activeInteraction,
+        null,
+        'delayed 409 with older interaction stateSeq must not resurrect obsolete prompt A',
+      );
+      assert.equal(element('acrobat-modal').classList.contains('hidden'), true);
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'New Character draft must stay open when obsolete delayed 409 is rejected',
+      );
+      assert.equal(element('nc-name').value, 'SeqDraft');
+      // A delayed busy snapshot carrying older prompt A (stateSeq=2) is also rejected.
+      assert.equal(
+        applySessionState({
+          open: true,
+          busy: true,
+          serverInstanceId: 'srv-41-seq',
+          stateSeq: 2,
+          activeInteraction: {
+            id: 'srv-41-prompt-a',
+            serverInstanceId: 'srv-41-seq',
+            stateSeq: 2,
+            kind: 'alert',
+            request: { cTitle: 'Prompt A', cMsg: 'Stale busy snapshot' },
+          },
+        }),
+        false,
+        'stale busy snapshot below lastInteractionSeq must be rejected',
+      );
+      assert.equal(appState.activeInteraction, null);
+      // A genuinely newer prompt C (stateSeq=4) still opens normally.
+      assert.equal(
+        openAcrobatInteraction(
+          {
+            id: 'srv-41-prompt-c',
+            serverInstanceId: 'srv-41-seq',
+            stateSeq: 4,
+            kind: 'alert',
+            request: { cTitle: 'Prompt C', cMsg: 'Fresh prompt' },
+          },
+          { allowAdoptNewInstance: true, fromWs: true },
+        ),
+        true,
+      );
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-41-prompt-c');
+      closeAcrobatModal('srv-41-prompt-c', 'srv-41-seq', { suppressSessionRefresh: true });
+      closeNewCharModal(false);
+
+      // 42: 401 Sign In modal focuses #auth-token-input, traps Tab/Shift+Tab inside #auth-modal,
+      // prevents #new-char-modal from intercepting keys while Sign In is visible, and restores
+      // focus to #new-char-modal upon unlock while preserving the draft.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'AuthDraft';
+      element('nc-create').focus();
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({ error: 'unauthorized' }, 401);
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'AuthDraft');
+      assert.equal(element('auth-modal').classList.contains('hidden'), false);
+      assert.equal(
+        context.document.activeElement,
+        element('auth-token-input'),
+        '401 Sign In modal must move focus to #auth-token-input',
+      );
+      // Underlying #new-char-modal keydown handler must ignore Tab and Escape while Sign In is open.
+      let ncTabPrevented = false;
+      element('new-char-modal').listeners.keydown({
+        key: 'Tab',
+        shiftKey: false,
+        preventDefault() { ncTabPrevented = true; },
+      });
+      assert.equal(ncTabPrevented, false, '#new-char-modal must not trap Tab while #auth-modal is open');
+      assert.equal(context.document.activeElement, element('auth-token-input'));
+      let ncEscPrevented = false;
+      element('new-char-modal').listeners.keydown({
+        key: 'Escape',
+        preventDefault() { ncEscPrevented = true; },
+      });
+      assert.equal(ncEscPrevented, false, '#new-char-modal must not close on Escape while #auth-modal is open');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      // #auth-modal wraps Shift+Tab from input -> Unlock button, and Tab from Unlock -> input.
+      let authShiftPrevented = false;
+      element('auth-modal').listeners.keydown({
+        key: 'Tab',
+        shiftKey: true,
+        preventDefault() { authShiftPrevented = true; },
+      });
+      assert.equal(authShiftPrevented, true);
+      assert.equal(context.document.activeElement, element('auth-token-save'));
+      let authTabPrevented = false;
+      element('auth-modal').listeners.keydown({
+        key: 'Tab',
+        shiftKey: false,
+        preventDefault() { authTabPrevented = true; },
+      });
+      assert.equal(authTabPrevented, true);
+      assert.equal(context.document.activeElement, element('auth-token-input'));
+      // Unlocking hides #auth-modal and restores focus into the still-open #new-char-modal draft.
+      element('auth-token-input').value = 'valid-secret';
+      fetchHandler = async (path) => {
+        if (path === '/api/session/state') {
+          return jsonResp({
+            open: true,
+            serverInstanceId: 'srv-41-seq',
+            sessionId: 'srv-41-s1',
+            stateSeq: 5,
+            path: 'SeqBase.pdf',
+            revision: 1,
+            fields: [],
+          });
+        }
+        if (path === '/api/sheets') {
+          return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        }
+        if (path === '/api/git/status') return jsonResp({ enabled: false });
+        return jsonResp({ status: 'ok' });
+      };
+      element('auth-token-save').listeners.click();
+      await flushMicrotasks();
+      assert.equal(element('auth-modal').classList.contains('hidden'), true);
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'AuthDraft');
+      assert.equal(
+        context.document.activeElement,
+        element('nc-create'),
+        'unlocking Sign In must restore focus to the New Character modal control',
+      );
       closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');

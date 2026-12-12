@@ -24,6 +24,7 @@
     pendingSessionRefreshAttempts: 0,
     pendingSessionRefreshTimer: null,
     lastStateSeq: 0,
+    lastInteractionSeq: 0,
     sessionFetchSeq: 0,
     appliedSessionFetchSeq: 0,
     libraryFetchSeq: 0,
@@ -144,7 +145,7 @@
     }
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
-      $('auth-modal').classList.remove('hidden');
+      openAuthModal();
       throw new Error('Authentication required');
     }
     const ct = res.headers.get('content-type') || '';
@@ -159,23 +160,100 @@
     return data;
   }
 
+  let authModalReturnFocus = null;
+
+  function isAuthModalOpen() {
+    const modal = $('auth-modal');
+    return Boolean(modal && !modal.classList.contains('hidden'));
+  }
+
+  function openAuthModal() {
+    const modal = $('auth-modal');
+    if (!modal) return;
+    const wasHidden = modal.classList.contains('hidden');
+    if (wasHidden) {
+      authModalReturnFocus = document.activeElement || null;
+      modal.classList.remove('hidden');
+    }
+    const input = $('auth-token-input');
+    const saveBtn = $('auth-token-save');
+    if (
+      input &&
+      typeof input.focus === 'function' &&
+      (wasHidden || (document.activeElement !== input && document.activeElement !== saveBtn))
+    ) {
+      input.focus();
+    }
+  }
+
   function clearSwApiCache() {
     if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
       navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_API_CACHE' });
     }
   }
 
-  $('auth-token-save').addEventListener('click', async () => {
+  async function submitAuthToken() {
     appState.token = $('auth-token-input').value.trim();
     localStorage.setItem('mpmb_auth_token', appState.token);
     clearSwApiCache();
+    const returnFocus = authModalReturnFocus;
+    authModalReturnFocus = null;
     $('auth-modal').classList.add('hidden');
+    const ncModal = $('new-char-modal');
+    const acModal = $('acrobat-modal');
+    if (ncModal && !ncModal.classList.contains('hidden')) {
+      const ncIds = ['nc-close', 'nc-name', 'nc-template', 'nc-cancel', 'nc-create'];
+      const target =
+        returnFocus && ncIds.some((id) => $(id) === returnFocus) && !returnFocus.disabled
+          ? returnFocus
+          : $('nc-name');
+      if (target && typeof target.focus === 'function') target.focus();
+    } else if (acModal && !acModal.classList.contains('hidden')) {
+      const target =
+        returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === 'function'
+          ? returnFocus
+          : $('am-close');
+      if (target && typeof target.focus === 'function') target.focus();
+    } else if (
+      returnFocus &&
+      returnFocus.isConnected !== false &&
+      typeof returnFocus.focus === 'function'
+    ) {
+      returnFocus.focus();
+    }
     if (appState.ws) {
       try { appState.ws.close(); } catch (_) {}
       appState.ws = null;
     }
     connectWs();
     await refreshAll();
+  }
+
+  $('auth-token-save').addEventListener('click', () => {
+    submitAuthToken();
+  });
+  $('auth-token-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      submitAuthToken();
+    }
+  });
+  $('auth-modal').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Tab') return;
+    const focusables = ['auth-token-input', 'auth-token-save']
+      .map((id) => $(id))
+      .filter((el) => el && !el.disabled && typeof el.focus === 'function');
+    if (!focusables.length) return;
+    const idx = focusables.indexOf(document.activeElement);
+    if (ev.shiftKey) {
+      if (idx <= 0) {
+        ev.preventDefault();
+        focusables[focusables.length - 1].focus();
+      }
+    } else if (idx === -1 || idx === focusables.length - 1) {
+      ev.preventDefault();
+      focusables[0].focus();
+    }
   });
 
   // WebSocket live updates
@@ -427,6 +505,7 @@
     if (switchingInstance) {
       appState.retiredServerInstanceIds.add(appState.lastServerInstanceId);
       appState.lastStateSeq = 0;
+      appState.lastInteractionSeq = 0;
       appState.pendingSessionRefreshInstanceId = null;
       appState.pendingSessionRefreshInFlight = null;
       appState.pendingSessionRefreshInFlightInst = null;
@@ -504,7 +583,7 @@
             return false;
           }
         }
-        if (busySeq < appState.lastStateSeq) {
+        if (busySeq < appState.lastStateSeq || busySeq < appState.lastInteractionSeq) {
           return false;
         }
       }
@@ -1370,9 +1449,15 @@
     const nextSeq = interactionSeq(interaction);
     const sameAsWatermarkInst =
       !nextInst || !appState.lastServerInstanceId || nextInst === appState.lastServerInstanceId;
-    // Reject stale direct/HTTP interaction replies below the same-instance stateSeq
-    // watermark (equal sequence is still allowed so duplicate delivery works).
-    if (!fromStateSnapshot && sameAsWatermarkInst && nextSeq !== null && nextSeq < appState.lastStateSeq) {
+    // Reject stale interaction replies below the same-instance stateSeq or
+    // interaction-sequence watermark (a duplicate of the active prompt already
+    // returned above, and closed prompts with the same id are retired above).
+    if (
+      sameAsWatermarkInst &&
+      nextSeq !== null &&
+      ((!fromStateSnapshot && nextSeq < appState.lastStateSeq) ||
+        nextSeq < appState.lastInteractionSeq)
+    ) {
       return false;
     }
     // Do not let a delayed HTTP interaction_required response from an unobserved
@@ -1412,6 +1497,9 @@
       retireInteraction(appState.activeInteraction.id, appState.activeInteraction.serverInstanceId);
     }
     appState.activeInteraction = interaction;
+    if (nextSeq !== null && nextSeq > appState.lastInteractionSeq) {
+      appState.lastInteractionSeq = nextSeq;
+    }
     const body = $('am-body');
     const footer = $('am-footer');
     body.innerHTML = '';
@@ -1875,7 +1963,7 @@
             appState.page = 0;
             switchTab('play');
             const destFocus = $('btn-classes');
-            if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
+            if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') destFocus.focus();
           }
           refreshLibrary();
         } else if (isCreateResult) {
@@ -2016,8 +2104,10 @@
     suspendedNewCharModalInstance = null;
     const modal = $('new-char-modal');
     if (modal) modal.classList.remove('hidden');
-    const nameInput = $('nc-name');
-    if (nameInput && typeof nameInput.focus === 'function') nameInput.focus();
+    if (!isAuthModalOpen()) {
+      const nameInput = $('nc-name');
+      if (nameInput && typeof nameInput.focus === 'function') nameInput.focus();
+    }
   }
 
   function updateNewCharPreview() {
@@ -2082,7 +2172,7 @@
     const openerTemplatePath = newCharModalOpenerTemplatePath;
     newCharModalOpener = null;
     newCharModalOpenerTemplatePath = null;
-    if (restoreFocus) {
+    if (restoreFocus && !isAuthModalOpen()) {
       const openerConnected = opener && opener.isConnected !== false;
       if (openerConnected && typeof opener.focus === 'function') {
         opener.focus();
@@ -2176,7 +2266,7 @@
           appState.page = 0;
           switchTab('play');
           const destFocus = $('btn-classes');
-          if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
+          if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') destFocus.focus();
         }
       } else {
         clearBannerIfOwner(bannerToken, creatingMsg);
@@ -2226,6 +2316,7 @@
   $('nc-close').addEventListener('click', () => closeNewCharModal(true));
   $('nc-cancel').addEventListener('click', () => closeNewCharModal(true));
   $('new-char-modal').addEventListener('keydown', (ev) => {
+    if (isAuthModalOpen()) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
       closeNewCharModal(true);

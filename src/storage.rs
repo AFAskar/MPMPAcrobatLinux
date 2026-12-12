@@ -3004,7 +3004,11 @@ fn collect_template_dir_ids_best_effort(root: &Path) -> Result<TemplateDirIdScan
             continue;
         }
         match file_identity(&entry.path()) {
-            Ok(tpl_id) => ids.push(tpl_id),
+            Ok(tpl_id) => {
+                if !ids.contains(&tpl_id) {
+                    ids.push(tpl_id);
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 eprintln!(
@@ -3013,6 +3017,36 @@ fn collect_template_dir_ids_best_effort(root: &Path) -> Result<TemplateDirIdScan
                 );
                 indeterminate = true;
             }
+        }
+    }
+    // Also probe `root/templates` directly so non-ASCII casefold/normalized aliases
+    // created before `templates/` (e.g., `templateſ/` on Linux casefold filesystems)
+    // still resolve to the templates directory identity.
+    let direct_tpl = root.join("templates");
+    match fs::symlink_metadata(&direct_tpl) {
+        Ok(meta) if meta.file_type().is_dir() => match file_identity(&direct_tpl) {
+            Ok(tpl_id) => {
+                if !ids.contains(&tpl_id) {
+                    ids.push(tpl_id);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "WARN: could not determine file identity of template directory {}: {err:#}",
+                    direct_tpl.display()
+                );
+                indeterminate = true;
+            }
+        },
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!(
+                "WARN: could not inspect template directory {}: {err:#}",
+                direct_tpl.display()
+            );
+            indeterminate = true;
         }
     }
     Ok(TemplateDirIdScan { ids, indeterminate })
@@ -3053,7 +3087,11 @@ fn collect_template_dir_ids(root: &Path) -> Result<Vec<FileId>> {
             continue;
         }
         match file_identity(&entry.path()) {
-            Ok(tpl_id) => ids.push(tpl_id),
+            Ok(tpl_id) => {
+                if !ids.contains(&tpl_id) {
+                    ids.push(tpl_id);
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(anyhow::Error::new(err).context(format!(
@@ -3061,6 +3099,31 @@ fn collect_template_dir_ids(root: &Path) -> Result<Vec<FileId>> {
                     entry.path().display()
                 )));
             }
+        }
+    }
+    let direct_tpl = root.join("templates");
+    match fs::symlink_metadata(&direct_tpl) {
+        Ok(meta) if meta.file_type().is_dir() => match file_identity(&direct_tpl) {
+            Ok(tpl_id) => {
+                if !ids.contains(&tpl_id) {
+                    ids.push(tpl_id);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to determine directory identity for {}",
+                    direct_tpl.display()
+                )));
+            }
+        },
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "failed inspecting template directory {} for template directory aliases",
+                direct_tpl.display()
+            )));
         }
     }
     Ok(ids)
@@ -5932,6 +5995,50 @@ mod tests {
                         fs::read(dir.join("templates/MPMB-2024-Blank.pdf")).unwrap(),
                         tpl_bytes
                     );
+
+                    // Reverse creation order: when `templateſ/` (U+017F) is created FIRST on a
+                    // casefold mount (so `read_dir(root)` yields `"templateſ"` rather than
+                    // `"templates"`), uploading `templates/ReverseBlank.pdf` and probing
+                    // `templateſ/ReverseBlank.pdf` must still classify it as a template and
+                    // reject creates into `templateſ/`.
+                    let rev_dir = std::env::temp_dir().join(format!(
+                        "mpmb-storage-rev-casefold-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    fs::create_dir_all(rev_dir.join("template\u{017f}")).unwrap();
+                    let rev_store = SheetStore::open(StoreConfig {
+                        root: rev_dir.clone(),
+                        git: None,
+                    })
+                    .unwrap();
+                    let rev_tpl = rev_store
+                        .upload_sheet("templates/ReverseBlank.pdf", &tpl_bytes, false)
+                        .unwrap();
+                    assert!(rev_tpl.is_template);
+                    let rev_listed = rev_store.list_sheets().unwrap();
+                    let rev_entry = rev_listed
+                        .iter()
+                        .find(|s| s.path.ends_with("/ReverseBlank.pdf"))
+                        .expect("reverse casefold template must appear in catalog");
+                    assert!(
+                        rev_entry.is_template,
+                        "template under pre-existing templateſ/ must be classified as template: {rev_entry:?}"
+                    );
+                    assert!(rev_store
+                        .is_template_resolved_path("template\u{017f}/ReverseBlank.pdf")
+                        .unwrap());
+                    let rev_create_err = rev_store
+                        .create_sheet_from_template(
+                            "templates/ReverseBlank.pdf",
+                            "template\u{017f}/ReverseEscape",
+                        )
+                        .unwrap_err();
+                    assert!(format!("{rev_create_err:#}").contains("inside templates/"));
+                    assert!(!rev_dir.join("template\u{017f}/ReverseEscape.pdf").exists());
+                    let _ = fs::remove_dir_all(&rev_dir);
 
                     // Casefold NFC/NFD + hard-linked sibling (`Élodie.pdf` + `Backup.pdf`):
                     // saving via decomposed NFD stamps the actual on-disk NFC entry name,
