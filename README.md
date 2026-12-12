@@ -28,23 +28,34 @@ Releases built with the current CI workflows include keyless [GitHub Build Prove
 
 ```bash
 # 1. Verify GitHub Build Provenance for any downloaded release package or checksum file
-gh attestation verify mpmb-reader-<ver>-1.x86_64.rpm -R AFAskar/MPMPAcrobatLinux
+gh attestation verify mpmb-reader-<ver>-1.x86_64.rpm \
+  -R AFAskar/MPMPAcrobatLinux \
+  --signer-workflow AFAskar/MPMPAcrobatLinux/.github/workflows/release.yml
 
 # Verify GitHub Build Provenance for the GHCR container image
-gh attestation verify oci://ghcr.io/afaskar/mpmpacrobatlinux@sha256:<digest> -R AFAskar/MPMPAcrobatLinux
+gh attestation verify oci://ghcr.io/afaskar/mpmpacrobatlinux@sha256:<digest> \
+  -R AFAskar/MPMPAcrobatLinux \
+  --signer-workflow AFAskar/MPMPAcrobatLinux/.github/workflows/container.yml
 
 # 2. Verify GPG-signed checksums and RPM signature (when GPG signing is enabled)
-# First verify the release public key's provenance and inspect its fingerprint before importing:
-gh attestation verify RPM-GPG-KEY-mpmb-reader.asc -R AFAskar/MPMPAcrobatLinux
+# First verify the release public key's provenance and inspect its fingerprint against
+# the repository's published signing key fingerprint before importing:
+gh attestation verify RPM-GPG-KEY-mpmb-reader.asc \
+  -R AFAskar/MPMPAcrobatLinux \
+  --signer-workflow AFAskar/MPMPAcrobatLinux/.github/workflows/release.yml
 gpg --show-keys --with-fingerprint RPM-GPG-KEY-mpmb-reader.asc
 
-gpg --import RPM-GPG-KEY-mpmb-reader.asc
-gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+# Verify SHA256SUMS.txt using an isolated keyring (without modifying your default keyring):
+gpg --no-default-keyring --keyring ./mpmb-release.kbx --import RPM-GPG-KEY-mpmb-reader.asc
+gpg --no-default-keyring --keyring ./mpmb-release.kbx --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 # Confirm your downloaded filename appears with "OK":
 sha256sum --ignore-missing -c SHA256SUMS.txt
 
-sudo rpm --import RPM-GPG-KEY-mpmb-reader.asc
-rpm --define '_pkgverify_level all' --checksig --verbose mpmb-reader-<ver>-1.x86_64.rpm
+# Verify the RPM signature using an isolated RPM DB before importing system-wide:
+mkdir -p ./mpmb-rpmdb
+rpm --dbpath "$PWD/mpmb-rpmdb" --initdb
+rpm --dbpath "$PWD/mpmb-rpmdb" --import RPM-GPG-KEY-mpmb-reader.asc
+rpm --dbpath "$PWD/mpmb-rpmdb" --define '_pkgverify_level all' --checksig --verbose mpmb-reader-<ver>-1.x86_64.rpm
 ```
 
 > **Maintainer note:** To enable GPG signing in `.github/workflows/release.yml`, add a dedicated armored release signing key as the `GPG_PRIVATE_KEY` GitHub Actions secret (plus optional `GPG_PASSPHRASE` secret and `GPG_KEY_FPR` repository variable to pin the expected primary key fingerprint). Without `GPG_PRIVATE_KEY`, releases still publish `SHA256SUMS.txt` and GitHub Build Provenance Attestations.

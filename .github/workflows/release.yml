@@ -22,10 +22,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -319,6 +315,9 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, package-appimage, package-flatpak, package-rpm, package-windows]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -400,6 +399,50 @@ jobs:
           gpg --verify release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release tag target and guard against signed-to-unsigned downgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GPG_SIGNED: ${{ steps.gpg_sign.outputs.signed }}
+        run: |
+          set -euo pipefail
+          TAG_ERR="$(mktemp)"
+          REL_ERR="$(mktemp)"
+          trap 'rm -f "$TAG_ERR" "$REL_ERR"' EXIT
+
+          # 1. If the tag already exists on GitHub, verify it resolves to this exact build commit.
+          if TAG_JSON="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>"$TAG_ERR")"; then
+            OBJ_TYPE="$(printf '%s' "$TAG_JSON" | jq -r '.object.type')"
+            OBJ_SHA="$(printf '%s' "$TAG_JSON" | jq -r '.object.sha')"
+            while [[ "$OBJ_TYPE" == "tag" ]]; do
+              TAG_OBJ="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$OBJ_SHA")"
+              OBJ_TYPE="$(printf '%s' "$TAG_OBJ" | jq -r '.object.type')"
+              OBJ_SHA="$(printf '%s' "$TAG_OBJ" | jq -r '.object.sha')"
+            done
+            if [[ "$OBJ_SHA" != "$GITHUB_SHA" ]]; then
+              echo "Refusing to publish: tag $TAG resolves to $OBJ_SHA, which does not match build commit $GITHUB_SHA." >&2
+              exit 1
+            fi
+          elif ! grep -q "HTTP 404" "$TAG_ERR"; then
+            cat "$TAG_ERR" >&2
+            echo "Failed to query existing tag $TAG from GitHub API." >&2
+            exit 1
+          fi
+
+          # 2. If a release for this tag already exists and this run is unsigned, refuse to downgrade a signed release.
+          if [[ "$GPG_SIGNED" != "true" ]]; then
+            if REL_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>"$REL_ERR")"; then
+              if printf '%s' "$REL_JSON" | jq -e '.assets[]?.name | select(. == "SHA256SUMS.txt.asc" or . == "RPM-GPG-KEY-mpmb-reader.asc")' >/dev/null; then
+                echo "Refusing to overwrite signed release $TAG with an unsigned build (configure GPG_PRIVATE_KEY or publish a new version tag)." >&2
+                exit 1
+              fi
+            elif ! grep -q "HTTP 404" "$REL_ERR"; then
+              cat "$REL_ERR" >&2
+              echo "Failed to query existing release $TAG from GitHub API." >&2
+              exit 1
+            fi
+          fi
+
       - name: Attest release artifacts (GitHub Build Provenance)
         uses: actions/attest-build-provenance@v4
         with:
@@ -419,22 +462,11 @@ jobs:
             release-assets/SHA256SUMS.txt.asc
             release-assets/RPM-GPG-KEY-mpmb-reader.asc
 
-      - name: Remove stale GPG assets on unsigned re-release
-        if: steps.gpg_sign.outputs.signed != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            for asset in SHA256SUMS.txt.asc RPM-GPG-KEY-mpmb-reader.asc; do
-              gh release delete-asset "$TAG" "$asset" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
-            done
-          fi
-
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: MPMB Reader ${{ needs.prepare.outputs.tag }}
           draft: ${{ inputs.draft || false }}
           prerelease: ${{ inputs.prerelease || false }}
