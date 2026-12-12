@@ -1843,6 +1843,9 @@ mod tests {
     fn nested_validation_assignment_increments_host_revision() {
         host(
             r#"var f=getField('A');
+          f.setAction('Format',"event.value='Shown '+event.value;");
+          f.value='Before';
+          var primed=JSON.parse(__host.snapshot()).A.formatted==='Shown Before';
           f.setAction('Validate',"event.target.value=event.value;");
           var r0=__host.revision;
           f.value='Hero';
@@ -1853,7 +1856,8 @@ mod tests {
           var r2=__host.revision;
           f.value='Ignored';
           var r3=__host.revision;
-          f.valueAsString==='Replaced'&&r1>r0&&r1Noop===r1&&r3>r2"#,
+          var snap=JSON.parse(__host.snapshot()).A;
+          primed&&f.valueAsString==='Replaced'&&snap.value==='Replaced'&&snap.formatted==='Shown Replaced'&&r1>r0&&r1Noop===r1&&r3>r2"#,
         );
     }
     #[test]

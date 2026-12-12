@@ -40,6 +40,14 @@ const PWA_SW_JS: &str = include_str!("serve/pwa/sw.js");
 const PWA_ICON_SVG: &str = include_str!("serve/pwa/icon.svg");
 
 const EXTRACT_STATE_JS: &str = r#"(function(){
+  // Evaluate menu enable/mark predicates first because embedded `cEnable`/`cMarked`
+  // scripts can mutate fields before we extract the consistent state and revision.
+  var menus=[];
+  var rawMenus=__host.menuItems();
+  for(var mi=0;mi<rawMenus.length;mi++){
+    var rm=rawMenus[mi];
+    menus.push({name:rm.name,label:rm.label,tooltip:rm.tooltip,enabled:!!rm.enabled,marked:!!rm.marked});
+  }
   function gv(n){var f=getField(n);return f?String(f.valueAsString||''):'';}
   function gd(n){var f=getField(n);if(!f)return '';return f._formatted!==undefined&&f._formatted!==''?String(f._formatted):String(f.valueAsString||'');}
   function gb(n){var f=getField(n);if(!f)return false;var v=String(f.valueAsString||'');return v!==''&&v!=='Off'&&v!=='false';}
@@ -177,12 +185,6 @@ const EXTRACT_STATE_JS: &str = r#"(function(){
     var fname=__host.names[fi];
     var fo=__host.fields[fname];
     fieldCatalog.push({name:fname,type:fo?fo.type:'text',readonly:!!(fo&&fo.readonly)});
-  }
-  var menus=[];
-  var rawMenus=__host.menuItems();
-  for(var mi=0;mi<rawMenus.length;mi++){
-    var rm=rawMenus[mi];
-    menus.push({name:rm.name,label:rm.label,tooltip:rm.tooltip,enabled:!!rm.enabled,marked:!!rm.marked});
   }
   return {
     character:{
@@ -1312,14 +1314,16 @@ impl SheetWorker {
             self.capabilities,
         )?;
         rt.ready()?;
-        let revision = rt
-            .eval("__host.revision")
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        // Extract state BEFORE reading `__host.revision` because `EXTRACT_STATE_JS`
+        // invokes `__host.menuItems()`, whose `cEnable`/`cMarked` scripts may run
+        // one-time startup mutations or dialogs.
         let Value::Object(extracted_obj) = rt.eval(EXTRACT_STATE_JS)? else {
             bail!("state extraction did not return an object");
         };
+        let revision = extracted_obj
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let startup_dirty = revision > 0;
 
         // If startup dialogs/scripts mutated persistent document state and autosave is
@@ -1443,14 +1447,16 @@ impl SheetWorker {
         // Reject sheets that fail their startup readiness check BEFORE replacing
         // the currently active session.
         rt.ready()?;
-        let revision = rt
-            .eval("__host.revision")
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        // Extract state BEFORE reading `__host.revision` because `EXTRACT_STATE_JS`
+        // invokes `__host.menuItems()`, whose `cEnable`/`cMarked` scripts may run
+        // one-time startup mutations or dialogs.
         let Value::Object(extracted_obj) = rt.eval(EXTRACT_STATE_JS)? else {
             bail!("state extraction did not return an object");
         };
+        let revision = extracted_obj
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let startup_dirty = revision > 0;
         self.session_seq += 1;
         let session_id = format!("{}-s{}", self.server_instance_id, self.session_seq);
@@ -7829,6 +7835,17 @@ mod tests {
                         StatusCode::BAD_REQUEST,
                         "opportunistic pull introducing templates/ must still reject templateſ/ open: {pull_alias_body}"
                     );
+                    assert!(
+                        local_dir.join("templates/RemoteBlank.pdf").exists(),
+                        "opportunistic Git pull must have fetched templates/RemoteBlank.pdf locally before rejection"
+                    );
+                    assert!(
+                        pull_alias_body["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("template sheets cannot be opened directly"),
+                        "rejection must come from post-pull template protection: {pull_alias_body}"
+                    );
                     let (st_git_sess, git_sess_body) =
                         get_json(&git_app, "/api/session/state").await;
                     assert_eq!(st_git_sess, StatusCode::OK);
@@ -7932,6 +7949,15 @@ mod tests {
                 getField("PC Name").value = "NestedValidHero";
             }
         "#;
+        let menu_enable_js = r#"
+            var __menuPromptRan = false;
+            app.addMenuItem({
+                cName: "StartupMenuCheck",
+                cUser: "Startup Menu Check",
+                cExec: "void 0;",
+                cEnable: "event.rc = true; if (!__menuPromptRan) { __menuPromptRan = true; var r = app.alert({cMsg: 'Apply menu-enable startup name?', nIcon: 2, nType: 2}); if (r === 4) { getField('PC Name').value = 'MenuEnableHero'; } }"
+            });
+        "#;
 
         make_scripted_hp_pdf(
             &base.join("templates/AlertOnly.pdf"),
@@ -7963,6 +7989,24 @@ mod tests {
             nested_validate_js,
             None,
             Some("event.target.value = event.value;"),
+        );
+        make_scripted_hp_pdf(
+            &base.join("templates/StartupMenuEnable.pdf"),
+            "10",
+            menu_enable_js,
+            None,
+        );
+        make_scripted_hp_pdf(
+            &base.join("ExistingMenuEnableNoAuto.pdf"),
+            "10",
+            menu_enable_js,
+            None,
+        );
+        make_scripted_hp_pdf(
+            &base.join("ExistingMenuEnableAuto.pdf"),
+            "10",
+            menu_enable_js,
+            None,
         );
         make_scripted_hp_pdf(
             &base.join("ExistingAlertOnly.pdf"),
@@ -8127,12 +8171,13 @@ mod tests {
             "StartupHero"
         );
 
-        // 4b. Bookmark-only, field-metadata-only, and nested-validation-setter startup edits
-        //     must also mark dirtySinceSave=true in --no-autosave mode and persist on save.
+        // 4b. Bookmark-only, field-metadata-only, nested-validation-setter, and menu-enable
+        //     startup edits must also mark dirtySinceSave=true in --no-autosave mode and persist on save.
         for (tpl, name) in [
             ("templates/StartupBookmark.pdf", "BookmarkNoAuto"),
             ("templates/StartupMetadata.pdf", "MetaNoAuto"),
             ("templates/StartupNestedValid.pdf", "NestedValidNoAuto"),
+            ("templates/StartupMenuEnable.pdf", "MenuEnableNoAuto"),
         ] {
             let (st, paused) = post_json(
                 &app_no_auto,
@@ -8185,6 +8230,42 @@ mod tests {
         assert_eq!(
             disk_pc_name(&base.join("NestedValidNoAuto.pdf")),
             "NestedValidHero"
+        );
+        assert_eq!(
+            disk_pc_name(&base.join("MenuEnableNoAuto.pdf")),
+            "MenuEnableHero"
+        );
+        // Ordinary open with menu-enable startup mutation in --no-autosave mode.
+        let (st, paused) = post_json(
+            &app_no_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuEnableNoAuto.pdf" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let id = paused["interaction"]["id"].as_str().unwrap().to_owned();
+        let (st, done) = post_json(
+            &app_no_auto,
+            &format!("/api/session/interaction/{id}"),
+            json!({"button": 4}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "menu-enable open failed: {done}");
+        assert_eq!(done["state"]["character"]["name"], "MenuEnableHero");
+        assert_eq!(done["state"]["dirtySinceSave"], true);
+        let (st_sw, sw_body) = post_json(
+            &app_no_auto,
+            "/api/session/open",
+            json!({"path": "OtherClean.pdf"}),
+        )
+        .await;
+        assert_eq!(st_sw, StatusCode::CONFLICT);
+        assert_eq!(sw_body["code"], "unsaved_edits");
+        let (st_save, _) = post_json(&app_no_auto, "/api/session/save", json!({})).await;
+        assert_eq!(st_save, StatusCode::OK);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuEnableNoAuto.pdf")),
+            "MenuEnableHero"
         );
 
         // --- B. autosave=true mode ---
@@ -8261,12 +8342,13 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // 6b. Bookmark-only, field-metadata-only, and nested-validation-setter startup edits
-        //     with autosave=true must autosave directly into the published PDF and report clean.
+        // 6b. Bookmark-only, field-metadata-only, nested-validation-setter, and menu-enable
+        //     startup edits with autosave=true must autosave directly into the published PDF and report clean.
         for (tpl, name) in [
             ("templates/StartupBookmark.pdf", "BookmarkAuto"),
             ("templates/StartupMetadata.pdf", "MetaAuto"),
             ("templates/StartupNestedValid.pdf", "NestedValidAuto"),
+            ("templates/StartupMenuEnable.pdf", "MenuEnableAuto"),
         ] {
             let (st, paused) = post_json(
                 &app_auto,
@@ -8305,6 +8387,36 @@ mod tests {
         assert_eq!(
             disk_pc_name(&base.join("NestedValidAuto.pdf")),
             "NestedValidHero"
+        );
+        assert_eq!(
+            disk_pc_name(&base.join("MenuEnableAuto.pdf")),
+            "MenuEnableHero"
+        );
+        // Ordinary open with menu-enable startup mutation + autosave=true persists immediately.
+        let (st, paused) = post_json(
+            &app_auto,
+            "/api/session/open",
+            json!({ "path": "ExistingMenuEnableAuto.pdf" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let id = paused["interaction"]["id"].as_str().unwrap().to_owned();
+        let (st, done) = post_json(
+            &app_auto,
+            &format!("/api/session/interaction/{id}"),
+            json!({"button": 4}),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "autosave menu-enable open failed: {done}"
+        );
+        assert_eq!(done["state"]["character"]["name"], "MenuEnableHero");
+        assert_eq!(done["state"]["dirtySinceSave"], false);
+        assert_eq!(
+            disk_pc_name(&base.join("ExistingMenuEnableAuto.pdf")),
+            "MenuEnableHero"
         );
         let (st, _) = post_json(
             &app_auto,
