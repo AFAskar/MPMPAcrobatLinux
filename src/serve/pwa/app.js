@@ -433,6 +433,7 @@
       appState.pendingSessionRefreshRetryQueued = false;
       appState.pendingSessionRefreshAttempts = 0;
       clearPendingSessionRefreshRetryTimer();
+      startupCreateModalInstance = null;
       // Invalidate any displayed sheet and PDF view belonging to the retired
       // server so neither stays on screen if the new server is initially busy
       // or reports no open sheet.
@@ -1773,6 +1774,7 @@
     clearedServerInstanceId = null,
     { suppressSessionRefresh = false } = {}
   ) {
+    let hadMatchingInFlight = false;
     if (clearedId) {
       const clearedKey = interactionKey({
         id: clearedId,
@@ -1784,6 +1786,7 @@
       }
       if (appState.inFlightInteractionKey === clearedKey) {
         appState.inFlightInteractionKey = null;
+        hadMatchingInFlight = true;
       }
     } else if (appState.activeInteraction) {
       const activeKey = interactionKey(appState.activeInteraction);
@@ -1793,6 +1796,7 @@
       );
       if (appState.inFlightInteractionKey === activeKey) {
         appState.inFlightInteractionKey = null;
+        hadMatchingInFlight = true;
       }
     } else {
       appState.inFlightInteractionKey = null;
@@ -1800,7 +1804,10 @@
     $('acrobat-modal').classList.add('hidden');
     appState.activeInteraction = null;
     appState.suppressNextBlurSubmit = false;
-    restoreSuspendedNewCharModal();
+    if (!(hadMatchingInFlight && startupCreateModalInstance !== null)) {
+      startupCreateModalInstance = null;
+      restoreSuspendedNewCharModal();
+    }
     if (!suppressSessionRefresh) {
       triggerPendingSessionRefresh();
     }
@@ -1830,6 +1837,10 @@
     appState.inFlightInteractionKey = interKey;
     const wasUnopened = !appState.sheet || !appState.sheet.open;
     const prevSessionId = appState.sheet?.sessionId || null;
+    const originatingCreateModal =
+      startupCreateModalInstance !== null && startupCreateModalInstance === activeNewCharModalInstance
+        ? startupCreateModalInstance
+        : null;
     try {
       const res = await api(`/api/session/interaction/${encodeURIComponent(interId)}`, {
         method: 'POST',
@@ -1842,37 +1853,58 @@
         retireInteraction(interId, interServerId);
         openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
       } else {
+        const switchedToNewSession = Boolean(
+          res.state &&
+          res.state.open &&
+          (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
+        );
+        if (originatingCreateModal !== null && startupCreateModalInstance === originatingCreateModal) {
+          startupCreateModalInstance = null;
+          if (switchedToNewSession) {
+            closeNewCharModal(false, originatingCreateModal);
+          }
+        }
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: Boolean(res && res.state),
         });
-        if (res.state) {
-          const switchedToNewSession = Boolean(
-            res.state.open && (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
-          );
-          if (applyHttpSessionState(res.state) && switchedToNewSession) {
+        if (res.state && applyHttpSessionState(res.state) && switchedToNewSession) {
+          showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
+          if (activeNewCharModalInstance === null && !appState.activeInteraction) {
             appState.page = 0;
-            showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
-            if (activeNewCharModalInstance === null && !appState.activeInteraction) {
-              switchTab('play');
-              const destFocus = $('btn-classes');
-              if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
-            }
-            refreshLibrary();
+            switchTab('play');
+            const destFocus = $('btn-classes');
+            if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
           }
+          refreshLibrary();
         }
       }
     } catch (err) {
       if (appState.inFlightInteractionKey === interKey) {
         appState.inFlightInteractionKey = null;
       }
-      if (err.status === 409) {
-        closeAcrobatModal(interId, interServerId);
-        showBanner(err.message, 'err');
-      } else if (
-        appState.activeInteraction &&
-        interactionKey(appState.activeInteraction) === interKey
+      const isAmbiguousTransport =
+        !err || !err.status || [401, 408, 502, 503, 504].includes(err.status);
+      if (isAmbiguousTransport) {
+        if (!appState.activeInteraction && originatingCreateModal !== null) {
+          startupCreateModalInstance = null;
+          restoreSuspendedNewCharModal();
+        }
+        if (err && err.message && err.message !== 'Authentication required' && err.status !== 401) {
+          showBanner(err.message, 'err');
+        }
+        return;
+      }
+      const hadPendingCreate =
+        originatingCreateModal !== null && startupCreateModalInstance === originatingCreateModal;
+      if (hadPendingCreate) startupCreateModalInstance = null;
+      if (
+        err.status === 409 ||
+        (appState.activeInteraction && interactionKey(appState.activeInteraction) === interKey)
       ) {
         closeAcrobatModal(interId, interServerId);
+        showBanner(err.message, 'err');
+      } else if (hadPendingCreate) {
+        restoreSuspendedNewCharModal();
         showBanner(err.message, 'err');
       }
     }
@@ -1950,6 +1982,7 @@
   let newCharModalInstanceSeq = 0;
   let activeNewCharModalInstance = null;
   let suspendedNewCharModalInstance = null;
+  let startupCreateModalInstance = null;
 
   function suspendNewCharModalForAcrobat() {
     if (activeNewCharModalInstance === null) return;
@@ -1998,6 +2031,7 @@
     newCharModalInstanceSeq += 1;
     activeNewCharModalInstance = newCharModalInstanceSeq;
     suspendedNewCharModalInstance = null;
+    startupCreateModalInstance = null;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
       preselectedTemplatePath ||
@@ -2027,6 +2061,7 @@
     }
     activeNewCharModalInstance = null;
     suspendedNewCharModalInstance = null;
+    startupCreateModalInstance = null;
     $('new-char-modal').classList.add('hidden');
     const opener = newCharModalOpener;
     const openerTemplatePath = newCharModalOpenerTemplatePath;
@@ -2080,8 +2115,18 @@
       const body = { template, name: trimmed, open: true, force };
       if (discard) body.discard = discard;
       const res = await api('/api/sheets/new', { method: 'POST', json: body });
-      closeNewCharModal(false, modalInstance);
+      const awaitingStartupPrompt = res && res.status === 'interaction_required';
+      if (awaitingStartupPrompt) {
+        if (modalInstance !== null && activeNewCharModalInstance === modalInstance) {
+          startupCreateModalInstance = modalInstance;
+        }
+      } else {
+        closeNewCharModal(false, modalInstance);
+      }
       const applied = await handleActionResponse(res);
+      if (awaitingStartupPrompt && !appState.activeInteraction && startupCreateModalInstance === modalInstance) {
+        startupCreateModalInstance = null;
+      }
       const createdSessionRef = res && res.state && res.state.open
         ? {
             sheet: res.state.path || '',
@@ -2096,14 +2141,15 @@
         isCurrentSession(createdSessionRef) &&
         matchesConfirmedSession(res.state)
       ) {
-        appState.page = 0;
         const createdPath = res.sheet?.path || trimmed;
         showBanner(`Created and opened ${createdPath}`, 'ok', 3000);
-        // Do not switch tabs or steal focus behind a newer New Character form or an active Acrobat prompt.
+        // Do not switch tabs, reset the active PDF page, or steal focus behind a
+        // newer New Character form or an active Acrobat prompt.
         const newerModalOpen =
           activeNewCharModalInstance !== null &&
           activeNewCharModalInstance !== modalInstance;
         if (!newerModalOpen && !appState.activeInteraction) {
+          appState.page = 0;
           switchTab('play');
           const destFocus = $('btn-classes');
           if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
@@ -2163,6 +2209,23 @@
     if (ev.key === 'Escape') {
       ev.preventDefault();
       closeNewCharModal(true);
+      return;
+    }
+    if (ev.key === 'Tab') {
+      const focusables = ['nc-close', 'nc-name', 'nc-template', 'nc-cancel', 'nc-create']
+        .map((id) => $(id))
+        .filter((el) => el && !el.disabled && typeof el.focus === 'function');
+      if (!focusables.length) return;
+      const idx = focusables.indexOf(document.activeElement);
+      if (ev.shiftKey) {
+        if (idx <= 0) {
+          ev.preventDefault();
+          focusables[focusables.length - 1].focus();
+        }
+      } else if (idx === -1 || idx === focusables.length - 1) {
+        ev.preventDefault();
+        focusables[0].focus();
+      }
     }
   });
   $('nc-name').addEventListener('input', updateNewCharPreview);
@@ -2304,9 +2367,9 @@
       const res = await api('/api/session/open', { method: 'POST', json: body });
       const applied = await handleActionResponse(res);
       if (applied && res.status !== 'interaction_required') {
-        appState.page = 0;
         showBanner(`Loaded ${path}`, 'ok', 2500);
-        if (!appState.activeInteraction) {
+        if (activeNewCharModalInstance === null && !appState.activeInteraction) {
+          appState.page = 0;
           switchTab('play');
         }
       } else {

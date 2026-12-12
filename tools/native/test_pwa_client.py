@@ -2556,6 +2556,175 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('banner').textContent, 'Duplicate Toast');
       assert.equal(element('banner').className, 'banner ok');
 
+      // 33: POST /api/sheets/new 202 keeps the originating draft suspended across chained
+      // startup prompts, early WS clear before final HTTP result, and terminal 409 (restoring
+      // draft + focus); direct successful startup reply closes it without matching unrelated sheets.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'RaceHero';
+      let resolveRaceFinal;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-r1', serverInstanceId: 'srv-17d-cancel', stateSeq: 10, kind: 'alert', request: { cTitle: 'Step 1', cMsg: '1' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-r1') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-r2', serverInstanceId: 'srv-17d-cancel', stateSeq: 11, kind: 'alert', request: { cTitle: 'Step 2', cMsg: '2' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-r2') {
+          return new Promise((r) => { resolveRaceFinal = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'RaceHero');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      await submitInteraction({ button: 1, checked: false });
+      assert.equal(appState.activeInteraction.id, 'srv-17d-r2');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      const race409Promise = submitInteraction({ button: 1, checked: false });
+      ws17d.onmessage({ data: JSON.stringify({ type: 'interaction_cleared', id: 'srv-17d-r2', serverInstanceId: 'srv-17d-cancel' }) });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      resolveRaceFinal(jsonResp({ error: 'RaceHero.pdf already exists', code: 'already_exists' }, 409));
+      await race409Promise;
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'RaceHero');
+      assert.equal(context.document.activeElement, element('nc-name'));
+
+      // Direct successful startup reply (even after early WS clear) closes the originating form.
+      let resolveRaceOk;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-r3', serverInstanceId: 'srv-17d-cancel', stateSeq: 12, kind: 'alert', request: { cTitle: 'Retry', cMsg: 'ok' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-r3') return new Promise((r) => { resolveRaceOk = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'RaceHero');
+      const raceOkPromise = submitInteraction({ button: 1, checked: false });
+      ws17d.onmessage({ data: JSON.stringify({ type: 'interaction_cleared', id: 'srv-17d-r3', serverInstanceId: 'srv-17d-cancel' }) });
+      resolveRaceOk(jsonResp({
+        status: 'ok',
+        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-race-s1', stateSeq: 13, path: 'RaceHero.pdf', revision: 1, fields: [] },
+      }));
+      await raceOkPromise;
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      assert.equal(element('tab-play').classList.contains('active'), true);
+
+      // 34: Preserve Sheet tab page & controls when skipping Play transition behind an Acrobat prompt.
+      element('tab-play').classList.remove('active');
+      element('tab-sheet').classList.add('active');
+      appState.page = 2;
+      let resolveSheetLib;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'MultiPage.pdf', name: 'MultiPage.pdf', is_template: false, size_bytes: 100 },
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-mp', stateSeq: 14, path: 'MultiPage.pdf', revision: 1, pageCount: 5, fields: [] },
+          });
+        }
+        if (path.includes('/widgets')) return jsonResp({ pageSize: [612, 792], widgets: [] });
+        if (path === '/api/sheets') return new Promise((r) => { resolveSheetLib = r; });
+        return jsonResp({ status: 'ok' });
+      };
+      const mpCreate = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'MultiPage');
+      await flushMicrotasks();
+      assert.equal(element('page-label').textContent, '3 / 5');
+      assert.equal(element('btn-prev-page').disabled, false);
+      ws17d.onmessage({
+        data: JSON.stringify({
+          type: 'interaction_requested',
+          interaction: { id: 'srv-17d-mp-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 15, kind: 'alert', request: { cTitle: 'Prompt', cMsg: 'Stay on page 3' } },
+        }),
+      });
+      resolveSheetLib(jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] }));
+      await mpCreate;
+      assert.equal(element('tab-sheet').classList.contains('active'), true);
+      assert.equal(appState.page, 2);
+      assert.equal(element('page-label').textContent, '3 / 5');
+      assert.equal(element('btn-prev-page').disabled, false);
+      closeAcrobatModal('srv-17d-mp-p', 'srv-17d-cancel');
+
+      // 35: Tab / Shift+Tab stays trapped inside New Character modal and preserves opener focus restoration.
+      const libBtn = element('btn-new-char');
+      libBtn.focus();
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-create').focus();
+      let wrappedFwd = false;
+      element('new-char-modal').listeners.keydown({ key: 'Tab', shiftKey: false, preventDefault() { wrappedFwd = true; } });
+      assert.equal(wrappedFwd, true);
+      assert.equal(context.document.activeElement, element('nc-close'));
+      let wrappedBack = false;
+      element('new-char-modal').listeners.keydown({ key: 'Tab', shiftKey: true, preventDefault() { wrappedBack = true; } });
+      assert.equal(wrappedBack, true);
+      assert.equal(context.document.activeElement, element('nc-create'));
+      closeNewCharModal(true);
+      assert.equal(context.document.activeElement, libBtn);
+
+      // 36: Late openSheet() completion keeps Library active while New Character is open, still applying state.
+      element('tab-play').classList.remove('active');
+      element('tab-sheet').classList.remove('active');
+      element('tab-library').classList.add('active');
+      appState.page = 2;
+      let resolveLateOpen;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') return new Promise((r) => { resolveLateOpen = r; });
+        return jsonResp({ status: 'ok' });
+      };
+      const lateOpen = openSheet('LateOpen.pdf');
+      libBtn.focus();
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      resolveLateOpen(jsonResp({
+        status: 'ok',
+        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 16, path: 'LateOpen.pdf', revision: 1, fields: [] },
+      }));
+      await lateOpen;
+      assert.equal(appState.sheet && appState.sheet.path, 'LateOpen.pdf');
+      assert.equal(element('tab-library').classList.contains('active'), true);
+      assert.equal(element('tab-play').classList.contains('active'), false);
+      assert.equal(appState.page, 2);
+      closeNewCharModal(true);
+      assert.equal(context.document.activeElement, libBtn);
+
+      // 37: Ambiguous transport failure in submitInteraction() keeps prompt open & retryable.
+      openAcrobatInteraction({
+        id: 'srv-17d-net',
+        serverInstanceId: 'srv-17d-cancel',
+        stateSeq: 17,
+        kind: 'alert',
+        request: { cTitle: 'Retryable', cMsg: 'Network failure before delivery' },
+      });
+      let netTries = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/session/interaction/srv-17d-net') {
+          netTries += 1;
+          if (netTries === 1) throw new TypeError('Failed to fetch');
+          return jsonResp({
+            status: 'ok',
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 18, path: 'LateOpen.pdf', revision: 2, fields: [] },
+          });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await submitInteraction({ button: 1, checked: false });
+      assert.equal(appState.inFlightInteractionKey, null);
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-17d-net');
+      assert.equal(element('acrobat-modal').classList.contains('hidden'), false);
+      assert.equal(appState.retiredInteractionKeys.has('srv-17d-cancel:srv-17d-net'), false);
+      await submitInteraction({ button: 1, checked: false });
+      assert.equal(netTries, 2);
+      assert.equal(appState.activeInteraction, null);
+      assert.equal(appState.sheet && appState.sheet.revision, 2);
+
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);
@@ -2583,7 +2752,8 @@ class PwaClientRegressionTests(unittest.TestCase):
                 f"node --check failed for {script}: {check.stderr}",
             )
         run = subprocess.run(
-            [node, "-e", PWA_HARNESS, str(APP_JS)],
+            [node, "-", str(APP_JS)],
+            input=PWA_HARNESS,
             capture_output=True,
             text=True,
             check=False,
