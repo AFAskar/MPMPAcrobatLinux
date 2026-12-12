@@ -22,6 +22,28 @@ Download a prebuilt package from [GitHub Releases](https://github.com/AFAskar/MP
 - **Windows Portable ZIP:** `MPMB-Reader-<ver>-windows-x64-portable.zip` ([`packaging/windows/`](packaging/windows/))
 - **Windows Installer EXE:** `MPMB-Reader-<ver>-windows-x64-setup.exe` ([`packaging/windows/mpmb-reader.iss`](packaging/windows/mpmb-reader.iss))
 
+### Verifying Releases
+
+All release artifacts and GHCR container images include keyless [GitHub Build Provenance Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations), and releases built with the repository's GPG signing key also include a signed `.rpm`, `SHA256SUMS.txt.asc`, and `RPM-GPG-KEY-mpmb-reader.asc`:
+
+```bash
+# Verify GitHub Build Provenance for any downloaded release file
+gh attestation verify mpmb-reader-<ver>-1.x86_64.rpm -R AFAskar/MPMPAcrobatLinux
+
+# Verify GitHub Build Provenance for the container image
+gh attestation verify oci://ghcr.io/afaskar/mpmbacrobatlinux@sha256:<digest> -R AFAskar/MPMPAcrobatLinux
+
+# Verify GPG-signed checksums and RPM signature (when GPG signing is enabled)
+gpg --import RPM-GPG-KEY-mpmb-reader.asc
+gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+sudo rpm --import RPM-GPG-KEY-mpmb-reader.asc
+rpm --checksig --verbose mpmb-reader-<ver>-1.x86_64.rpm
+```
+
+> **Maintainer note:** To enable GPG signing in `.github/workflows/release.yml`, add a dedicated armored release signing key as the `GPG_PRIVATE_KEY` GitHub Actions secret (and optional `GPG_PASSPHRASE` secret). Without it, releases still publish `SHA256SUMS.txt` and GitHub Build Provenance Attestations.
+
 ## Building from Source
 
 Prerequisites on Linux: Rust/Cargo, a C toolchain, OpenGL/Mesa, X11 or Wayland development libraries, `zenity` (file dialogs), Poppler, and DejaVu Sans fonts.

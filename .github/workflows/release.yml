@@ -20,7 +20,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -173,7 +173,7 @@ jobs:
       image: fedora:41
     steps:
       - name: Install RPM build tools
-        run: dnf install -y rpm-build findutils git-core tar
+        run: dnf install -y rpm-build rpm-sign gnupg2 findutils git-core tar
 
       - uses: actions/checkout@v4
 
@@ -190,6 +190,35 @@ jobs:
             "$PWD/target/release/mpmb-reader" \
             "$PWD/output/dist"
           rpm -qlp output/dist/*.rpm
+
+      - name: Sign RPM package (when GPG_PRIVATE_KEY is configured)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
+            echo "::notice::GPG_PRIVATE_KEY secret not set; skipping RPM GPG signing."
+            exit 0
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          export GNUPGHOME
+          PASS_FILE="$GNUPGHOME/passphrase"
+          (umask 077 && printf '%s' "${GPG_PASSPHRASE:-}" > "$PASS_FILE")
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase-file "$PASS_FILE" --import
+          KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [[ -z "$KEY_FPR" ]]; then
+            echo "Failed to determine imported GPG key fingerprint." >&2
+            exit 1
+          fi
+          rpmsign --addsign \
+            --define "_gpg_name $KEY_FPR" \
+            --define "__gpg_sign_cmd %{__gpg} gpg --batch --no-verbose --no-armor --pinentry-mode loopback --passphrase-file $PASS_FILE --no-secmem-warning -u \"%{_gpg_name}\" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}" \
+            output/dist/*.rpm
+          gpg --armor --export "$KEY_FPR" > "$GNUPGHOME/pub.asc"
+          rpm --import "$GNUPGHOME/pub.asc"
+          rpm --checksig --verbose output/dist/*.rpm
 
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
@@ -260,6 +289,10 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, package-appimage, package-flatpak, package-rpm, package-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -281,6 +314,48 @@ jobs:
           sha256sum *.flatpak *.AppImage *.rpm *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: GPG-sign SHA256SUMS.txt & export public key (when GPG_PRIVATE_KEY is configured)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
+            echo "::notice::GPG_PRIVATE_KEY secret not set; skipping SHA256SUMS.txt GPG signing."
+            exit 0
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          export GNUPGHOME
+          PASS_FILE="$GNUPGHOME/passphrase"
+          (umask 077 && printf '%s' "${GPG_PASSPHRASE:-}" > "$PASS_FILE")
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --pinentry-mode loopback --passphrase-file "$PASS_FILE" --import
+          KEY_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          if [[ -z "$KEY_FPR" ]]; then
+            echo "Failed to determine imported GPG key fingerprint." >&2
+            exit 1
+          fi
+          gpg --batch --yes --armor --detach-sign \
+            --digest-algo SHA256 \
+            --pinentry-mode loopback \
+            --passphrase-file "$PASS_FILE" \
+            --local-user "$KEY_FPR" \
+            --output release-assets/SHA256SUMS.txt.asc \
+            release-assets/SHA256SUMS.txt
+          gpg --armor --export "$KEY_FPR" > release-assets/RPM-GPG-KEY-mpmb-reader.asc
+          gpg --verify release-assets/SHA256SUMS.txt.asc release-assets/SHA256SUMS.txt
+
+      - name: Attest release artifacts (GitHub Build Provenance)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            release-assets/*.flatpak
+            release-assets/*.AppImage
+            release-assets/*.rpm
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/SHA256SUMS.txt
+
       - name: Create / update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -296,3 +371,4 @@ jobs:
             release-assets/*.zip
             release-assets/*.exe
             release-assets/SHA256SUMS.txt
+            release-assets/*.asc
