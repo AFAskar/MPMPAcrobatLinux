@@ -2116,16 +2116,20 @@
       if (discard) body.discard = discard;
       const res = await api('/api/sheets/new', { method: 'POST', json: body });
       const awaitingStartupPrompt = res && res.status === 'interaction_required';
-      if (awaitingStartupPrompt) {
-        if (modalInstance !== null && activeNewCharModalInstance === modalInstance) {
-          startupCreateModalInstance = modalInstance;
-        }
-      } else {
+      if (!awaitingStartupPrompt) {
         closeNewCharModal(false, modalInstance);
       }
       const applied = await handleActionResponse(res);
-      if (awaitingStartupPrompt && !appState.activeInteraction && startupCreateModalInstance === modalInstance) {
-        startupCreateModalInstance = null;
+      if (
+        awaitingStartupPrompt &&
+        applied &&
+        modalInstance !== null &&
+        activeNewCharModalInstance === modalInstance &&
+        res.interaction &&
+        appState.activeInteraction &&
+        interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
+      ) {
+        startupCreateModalInstance = modalInstance;
       }
       const createdSessionRef = res && res.state && res.state.open
         ? {

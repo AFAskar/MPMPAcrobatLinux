@@ -2619,6 +2619,40 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('new-char-modal').classList.contains('hidden'), true);
       assert.equal(element('tab-play').classList.contains('active'), true);
 
+      // Stale 202 rejected while an unrelated newer prompt is active must NOT assign draft
+      // ownership to the unrelated prompt (completing it must restore, not close, the draft).
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'PreserveDraft';
+      openAcrobatInteraction({
+        id: 'srv-17d-unrelated',
+        serverInstanceId: 'srv-17d-cancel',
+        stateSeq: 15,
+        kind: 'alert',
+        request: { cTitle: 'Unrelated Prompt', cMsg: 'Not owned by stale 202' },
+      });
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-17d-stale-202', serverInstanceId: 'srv-17d-cancel', stateSeq: 14, kind: 'alert', request: { cTitle: 'Stale', cMsg: 'Old' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-17d-unrelated') {
+          return jsonResp({
+            status: 'ok',
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-unrel-s1', stateSeq: 16, path: 'Unrelated.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'PreserveDraft');
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-17d-unrelated');
+      await submitInteraction({ button: 1, checked: false });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'PreserveDraft');
+      closeNewCharModal(false);
+
       // 34: Preserve Sheet tab page & controls when skipping Play transition behind an Acrobat prompt.
       element('tab-play').classList.remove('active');
       element('tab-sheet').classList.add('active');
@@ -2629,7 +2663,7 @@ PWA_HARNESS = textwrap.dedent(
           return jsonResp({
             status: 'ok',
             sheet: { path: 'MultiPage.pdf', name: 'MultiPage.pdf', is_template: false, size_bytes: 100 },
-            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-mp', stateSeq: 14, path: 'MultiPage.pdf', revision: 1, pageCount: 5, fields: [] },
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-mp', stateSeq: 20, path: 'MultiPage.pdf', revision: 1, pageCount: 5, fields: [] },
           });
         }
         if (path.includes('/widgets')) return jsonResp({ pageSize: [612, 792], widgets: [] });
@@ -2643,7 +2677,7 @@ PWA_HARNESS = textwrap.dedent(
       ws17d.onmessage({
         data: JSON.stringify({
           type: 'interaction_requested',
-          interaction: { id: 'srv-17d-mp-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 15, kind: 'alert', request: { cTitle: 'Prompt', cMsg: 'Stay on page 3' } },
+          interaction: { id: 'srv-17d-mp-p', serverInstanceId: 'srv-17d-cancel', stateSeq: 21, kind: 'alert', request: { cTitle: 'Prompt', cMsg: 'Stay on page 3' } },
         }),
       });
       resolveSheetLib(jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] }));
@@ -2685,7 +2719,7 @@ PWA_HARNESS = textwrap.dedent(
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
       resolveLateOpen(jsonResp({
         status: 'ok',
-        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 16, path: 'LateOpen.pdf', revision: 1, fields: [] },
+        state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 22, path: 'LateOpen.pdf', revision: 1, fields: [] },
       }));
       await lateOpen;
       assert.equal(appState.sheet && appState.sheet.path, 'LateOpen.pdf');
@@ -2699,7 +2733,7 @@ PWA_HARNESS = textwrap.dedent(
       openAcrobatInteraction({
         id: 'srv-17d-net',
         serverInstanceId: 'srv-17d-cancel',
-        stateSeq: 17,
+        stateSeq: 23,
         kind: 'alert',
         request: { cTitle: 'Retryable', cMsg: 'Network failure before delivery' },
       });
@@ -2710,7 +2744,7 @@ PWA_HARNESS = textwrap.dedent(
           if (netTries === 1) throw new TypeError('Failed to fetch');
           return jsonResp({
             status: 'ok',
-            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 18, path: 'LateOpen.pdf', revision: 2, fields: [] },
+            state: { open: true, serverInstanceId: 'srv-17d-cancel', sessionId: 'srv-17d-lo', stateSeq: 24, path: 'LateOpen.pdf', revision: 2, fields: [] },
           });
         }
         return jsonResp({ status: 'ok' });
