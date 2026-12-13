@@ -3306,8 +3306,10 @@ PWA_HARNESS = textwrap.dedent(
       closeAcrobatModal('srv-43-b-p-auth', 'srv-43-b', { suppressSessionRefresh: true });
       closeNewCharModal(false);
 
-      // 46: A delayed create reply from draft A must NOT close the form after the user edited
-      // the same form to draft C and submitted C's own startup prompt.
+      // 46: A delayed create reply from draft A (server-reachable monotonic seq 11) must
+      // NOT close a newer draft C or clear C's pending startup ownership — both when C's
+      // prompt (seq 14) is still visible AND after WS has already cleared C's prompt and
+      // applied seq 15 before C's HTTP reply arrives.
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
       element('nc-name').value = 'DraftA';
       let resolveDraftAReply;
@@ -3326,49 +3328,172 @@ PWA_HARNESS = textwrap.dedent(
       };
       await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftA');
       const draftASubmitPromise = submitInteraction({ button: 1, checked: false });
-      // WS clears Draft A prompt before HTTP reply arrives, then an unrelated prompt clears and
-      // restores the form; user edits the form to Draft C and starts Draft C's startup prompt.
+      // WS clears Draft A prompt before HTTP reply arrives; user opens a fresh draft C on
+      // the same form instance (re-editing to DraftC) and starts C's startup prompt (seq 14).
       closeAcrobatModal('srv-43-b-draft-a', 'srv-43-b', { suppressSessionRefresh: true });
-      openAcrobatInteraction({
-        id: 'srv-43-b-unrel',
-        serverInstanceId: 'srv-43-b',
-        stateSeq: 11,
-        kind: 'alert',
-        request: { cTitle: 'Unrelated', cMsg: 'X' },
-      });
-      closeAcrobatModal('srv-43-b-unrel', 'srv-43-b', { suppressSessionRefresh: true });
-      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      // Simulate user reopening/editing DraftC (or restoring after A wasn't in flight)
+      element('new-char-modal').classList.remove('hidden');
       element('nc-name').value = 'DraftC';
       element('nc-name').listeners.input();
+      let resolveDraftCReply;
       fetchHandler = async (path) => {
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-43-b-draft-c', serverInstanceId: 'srv-43-b', stateSeq: 12, kind: 'alert', request: { cTitle: 'Draft C', cMsg: 'C' } },
+            interaction: { id: 'srv-43-b-draft-c', serverInstanceId: 'srv-43-b', stateSeq: 14, kind: 'alert', request: { cTitle: 'Draft C', cMsg: 'C' } },
           }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-draft-c') {
+          return new Promise((r) => { resolveDraftCReply = r; });
         }
         if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
         return jsonResp({ status: 'ok' });
       };
       await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftC');
-      // Now Draft A's delayed HTTP create reply arrives while Draft C owns the startup prompt.
+      const draftCSubmitPromise = submitInteraction({ button: 1, checked: false });
+      // WS clears C's prompt and delivers C's state_updated at seq 15 BEFORE C's HTTP reply arrives.
+      closeAcrobatModal('srv-43-b-draft-c', 'srv-43-b', { suppressSessionRefresh: true });
+      applySessionState(
+        {
+          open: true,
+          serverInstanceId: 'srv-43-b',
+          sessionId: 'srv-43-b-c',
+          stateSeq: 15,
+          path: 'DraftC.pdf',
+          revision: 1,
+          fields: [],
+        },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      // Now Draft A's delayed HTTP create reply (seq 11 < 15) arrives while C is waiting on HTTP.
+      // It must NOT prematurely restore C's form or clear C's startup ownership!
       resolveDraftAReply(
         jsonResp({
           status: 'ok',
           sheet: { path: 'DraftA.pdf', name: 'DraftA.pdf', is_template: false, size_bytes: 100 },
-          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-a', stateSeq: 13, path: 'DraftA.pdf', revision: 1, fields: [] },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-a', stateSeq: 11, path: 'DraftA.pdf', revision: 1, fields: [] },
         }),
       );
       await draftASubmitPromise;
       await flushMicrotasks();
-      // Clearing Draft C's prompt must still restore Draft C (proving Draft A's reply did NOT close it!).
-      closeAcrobatModal('srv-43-b-draft-c', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'delayed A reply must NOT prematurely restore C after C WS clear',
+      );
+      // Now C's own HTTP create reply (seq 15) arrives -> MUST close C's form cleanly!
+      resolveDraftCReply(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'DraftC.pdf', name: 'DraftC.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-c', stateSeq: 15, path: 'DraftC.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await draftCSubmitPromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'C HTTP reply must still close C form cleanly after delayed A reply',
+      );
+      // And verify the visible-prompt case too: delayed A reply while C prompt is still visible.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'DraftA2';
+      let resolveDraftA2Reply;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-draft-a2', serverInstanceId: 'srv-43-b', stateSeq: 16, kind: 'alert', request: { cTitle: 'Draft A2', cMsg: 'A2' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-draft-a2') {
+          return new Promise((r) => { resolveDraftA2Reply = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftA2');
+      const draftA2SubmitPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-draft-a2', 'srv-43-b', { suppressSessionRefresh: true });
+      element('new-char-modal').classList.remove('hidden');
+      element('nc-name').value = 'DraftC2';
+      element('nc-name').listeners.input();
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-draft-c2', serverInstanceId: 'srv-43-b', stateSeq: 18, kind: 'alert', request: { cTitle: 'Draft C2', cMsg: 'C2' } },
+          }, 202);
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftC2');
+      resolveDraftA2Reply(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'DraftA2.pdf', name: 'DraftA2.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-a2', stateSeq: 17, path: 'DraftA2.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await draftA2SubmitPromise;
+      await flushMicrotasks();
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-43-b-draft-c2');
+      closeAcrobatModal('srv-43-b-draft-c2', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false);
+      assert.equal(element('nc-name').value, 'DraftC2');
+      closeNewCharModal(false);
+
+      // 47: An unrelated successful creation B answered by this client while Draft A's
+      // HTTP reply is delayed must NOT close Draft A or swallow Draft A's delayed 400 error.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'FailedDraftA';
+      let resolveFailDraftA;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-fail-a', serverInstanceId: 'srv-43-b', stateSeq: 20, kind: 'alert', request: { cTitle: 'Draft A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-fail-a') {
+          return new Promise((r) => { resolveFailDraftA = r; });
+        }
+        if (path === '/api/session/interaction/srv-43-b-other-b') {
+          return jsonResp({
+            status: 'ok',
+            sheet: { path: 'Other.pdf', name: 'Other.pdf', is_template: false, size_bytes: 100 },
+            state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-other', stateSeq: 22, path: 'Other.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'FailedDraftA');
+      const failDraftAPromise = submitInteraction({ button: 1, checked: false });
+      // WS clears A's prompt before A's HTTP 400 arrives.
+      closeAcrobatModal('srv-43-b-fail-a', 'srv-43-b', { suppressSessionRefresh: true });
+      // Another client starts creation B; this client answers B and gets a successful `res.sheet`.
+      openAcrobatInteraction(
+        { id: 'srv-43-b-other-b', serverInstanceId: 'srv-43-b', stateSeq: 21, kind: 'alert', request: { cTitle: 'Other Client Create', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      await submitInteraction({ button: 1, checked: false });
+      await flushMicrotasks();
+      assert.equal(appState.sheet && appState.sheet.path, 'Other.pdf');
+      // B must NOT have closed or discarded Draft A; A's delayed HTTP 400 restores Draft A + shows error.
+      resolveFailDraftA(jsonResp({ error: 'Invalid character name for A' }, 400));
+      await failDraftAPromise;
+      await flushMicrotasks();
       assert.equal(
         element('new-char-modal').classList.contains('hidden'),
         false,
-        'delayed create reply from draft A must not close a newer draft C form',
+        'unrelated creation B must not discard Draft A before A delayed 400 restores it',
       );
-      assert.equal(element('nc-name').value, 'DraftC');
+      assert.equal(element('nc-name').value, 'FailedDraftA');
+      assert.equal(element('banner').textContent, 'Invalid character name for A');
       closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');

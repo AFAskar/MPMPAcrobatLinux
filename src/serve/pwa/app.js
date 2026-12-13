@@ -521,8 +521,7 @@
       appState.pendingSessionRefreshRetryQueued = false;
       appState.pendingSessionRefreshAttempts = 0;
       clearPendingSessionRefreshRetryTimer();
-      startupCreateModalInstance = null;
-      startupCreateDraftSeq = null;
+      pendingStartupCreate = null;
       // Invalidate any displayed sheet and PDF view belonging to the retired
       // server so neither stays on screen if the new server is initially busy
       // or reports no open sheet.
@@ -1876,9 +1875,10 @@
     clearedServerInstanceId = null,
     { suppressSessionRefresh = false } = {}
   ) {
+    let clearedKey = null;
     let hadMatchingInFlight = false;
     if (clearedId) {
-      const clearedKey = interactionKey({
+      clearedKey = interactionKey({
         id: clearedId,
         serverInstanceId: clearedServerInstanceId,
       });
@@ -1891,12 +1891,12 @@
         hadMatchingInFlight = true;
       }
     } else if (appState.activeInteraction) {
-      const activeKey = interactionKey(appState.activeInteraction);
+      clearedKey = interactionKey(appState.activeInteraction);
       retireInteraction(
         appState.activeInteraction.id,
         appState.activeInteraction.serverInstanceId
       );
-      if (appState.inFlightInteractionKey === activeKey) {
+      if (appState.inFlightInteractionKey === clearedKey) {
         appState.inFlightInteractionKey = null;
         hadMatchingInFlight = true;
       }
@@ -1906,9 +1906,16 @@
     $('acrobat-modal').classList.add('hidden');
     appState.activeInteraction = null;
     appState.suppressNextBlurSubmit = false;
-    if (!(hadMatchingInFlight && startupCreateModalInstance !== null)) {
-      startupCreateModalInstance = null;
-      startupCreateDraftSeq = null;
+    if (pendingStartupCreate) {
+      const matchesPending = !clearedKey || pendingStartupCreate.interactionKey === clearedKey;
+      const pendingInFlight =
+        hadMatchingInFlight ||
+        appState.inFlightInteractionKey === pendingStartupCreate.interactionKey;
+      if (matchesPending && !pendingInFlight) {
+        pendingStartupCreate = null;
+        restoreSuspendedNewCharModal();
+      }
+    } else {
       restoreSuspendedNewCharModal();
     }
     if (!suppressSessionRefresh) {
@@ -1940,12 +1947,13 @@
     appState.inFlightInteractionKey = interKey;
     const wasUnopened = !appState.sheet || !appState.sheet.open;
     const prevSessionId = appState.sheet?.sessionId || null;
-    const originatingCreateModal =
-      startupCreateModalInstance !== null && startupCreateModalInstance === activeNewCharModalInstance
-        ? startupCreateModalInstance
+    const ownedStartupCreate =
+      pendingStartupCreate &&
+      pendingStartupCreate.interactionKey === interKey &&
+      pendingStartupCreate.modalInstance === activeNewCharModalInstance &&
+      pendingStartupCreate.draftSeq === newCharDraftSeq
+        ? pendingStartupCreate
         : null;
-    const originatingCreateDraftSeq =
-      originatingCreateModal !== null ? startupCreateDraftSeq : null;
     try {
       const res = await api(`/api/session/interaction/${encodeURIComponent(interId)}`, {
         method: 'POST',
@@ -1956,7 +1964,18 @@
       }
       if (res.status === 'interaction_required' && res.interaction) {
         retireInteraction(interId, interServerId);
-        openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
+        const openedNext = openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
+        if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
+          if (
+            openedNext &&
+            appState.activeInteraction &&
+            interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
+          ) {
+            pendingStartupCreate.interactionKey = interactionKey(res.interaction);
+          } else {
+            pendingStartupCreate = null;
+          }
+        }
       } else {
         const isCreateResult = Boolean(res && res.sheet && typeof res.sheet.path === 'string');
         const switchedToNewSession = Boolean(
@@ -1965,15 +1984,14 @@
           (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
         );
         if (
-          originatingCreateModal !== null &&
-          startupCreateModalInstance === originatingCreateModal &&
-          startupCreateDraftSeq === originatingCreateDraftSeq &&
-          newCharDraftSeq === originatingCreateDraftSeq
+          ownedStartupCreate &&
+          pendingStartupCreate === ownedStartupCreate &&
+          activeNewCharModalInstance === ownedStartupCreate.modalInstance &&
+          newCharDraftSeq === ownedStartupCreate.draftSeq
         ) {
-          startupCreateModalInstance = null;
-          startupCreateDraftSeq = null;
+          pendingStartupCreate = null;
           if (isCreateResult) {
-            closeNewCharModal(false, originatingCreateModal);
+            closeNewCharModal(false, ownedStartupCreate.modalInstance);
           }
         }
         closeAcrobatModal(interId, interServerId, {
@@ -2004,12 +2022,10 @@
       if (isAmbiguousTransport) {
         if (
           !appState.activeInteraction &&
-          originatingCreateModal !== null &&
-          startupCreateModalInstance === originatingCreateModal &&
-          startupCreateDraftSeq === originatingCreateDraftSeq
+          ownedStartupCreate &&
+          pendingStartupCreate === ownedStartupCreate
         ) {
-          startupCreateModalInstance = null;
-          startupCreateDraftSeq = null;
+          pendingStartupCreate = null;
           restoreSuspendedNewCharModal();
         }
         if (err && err.message && err.message !== 'Authentication required' && err.status !== 401) {
@@ -2017,13 +2033,11 @@
         }
         return;
       }
-      const hadPendingCreate =
-        originatingCreateModal !== null &&
-        startupCreateModalInstance === originatingCreateModal &&
-        startupCreateDraftSeq === originatingCreateDraftSeq;
+      const hadPendingCreate = Boolean(
+        ownedStartupCreate && pendingStartupCreate === ownedStartupCreate,
+      );
       if (hadPendingCreate) {
-        startupCreateModalInstance = null;
-        startupCreateDraftSeq = null;
+        pendingStartupCreate = null;
       }
       if (
         err.status === 409 ||
@@ -2117,8 +2131,9 @@
   let newCharModalInstanceSeq = 0;
   let activeNewCharModalInstance = null;
   let suspendedNewCharModalInstance = null;
-  let startupCreateModalInstance = null;
-  let startupCreateDraftSeq = null;
+  // Single operation record binding a client-initiated startup-create flow to
+  // its originating modal instance, draft revision, and active interaction key.
+  let pendingStartupCreate = null;
   let newCharDraftSeq = 0;
 
   function suspendNewCharModalForAcrobat() {
@@ -2170,8 +2185,7 @@
     newCharModalInstanceSeq += 1;
     activeNewCharModalInstance = newCharModalInstanceSeq;
     suspendedNewCharModalInstance = null;
-    startupCreateModalInstance = null;
-    startupCreateDraftSeq = null;
+    pendingStartupCreate = null;
     newCharDraftSeq += 1;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
@@ -2202,8 +2216,7 @@
     }
     activeNewCharModalInstance = null;
     suspendedNewCharModalInstance = null;
-    startupCreateModalInstance = null;
-    startupCreateDraftSeq = null;
+    pendingStartupCreate = null;
     $('new-char-modal').classList.add('hidden');
     const opener = newCharModalOpener;
     const openerTemplatePath = newCharModalOpenerTemplatePath;
@@ -2279,8 +2292,11 @@
         appState.activeInteraction &&
         interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
       ) {
-        startupCreateModalInstance = modalInstance;
-        startupCreateDraftSeq = submittedDraftSeq;
+        pendingStartupCreate = {
+          modalInstance,
+          draftSeq: submittedDraftSeq,
+          interactionKey: interactionKey(res.interaction),
+        };
       }
       const createdSessionRef = res && res.state && res.state.open
         ? {

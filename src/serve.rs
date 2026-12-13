@@ -1347,11 +1347,7 @@ impl SheetWorker {
                 let snap = rt.snapshot()?;
                 let projected_bytes = pdf.project(&snap)?;
                 let projected_sha = crate::storage::sha256_hex(&projected_bytes);
-                let sidecar = build_state_sidecar(
-                    &dest_norm,
-                    &Value::Object(extracted_obj.clone()),
-                    &projected_sha,
-                );
+                let sidecar = build_state_sidecar(&dest_norm, &extracted_obj, &projected_sha);
                 (
                     projected_bytes.clone(),
                     projected_sha,
@@ -1926,13 +1922,12 @@ impl SheetWorker {
         let extracted_rev = extracted_obj.get("revision").and_then(|v| v.as_u64());
         self.reconcile_active_revision(extracted_rev);
         let sh = self.active.as_mut().expect("active sheet is present");
-        let extracted = Value::Object(extracted_obj.clone());
 
         // If a prior save already replaced the PDF on disk and only sidecar
         // publication failed, retry ONLY the sidecar write without overwriting
         // the PDF (unless the sheet has new edits or `force` was requested).
         if !force && !sh.dirty_since_save && sh.sidecar_dirty {
-            let sidecar = build_state_sidecar(&sh.rel_path, &extracted, &sh.disk_sha256);
+            let sidecar = build_state_sidecar(&sh.rel_path, &extracted_obj, &sh.disk_sha256);
             self.store
                 .write_sidecar_atomic(&sh.rel_path, &sh.disk_sha256, &sidecar)?;
             sh.sidecar_dirty = false;
@@ -1971,7 +1966,7 @@ impl SheetWorker {
 
         let sidecar = build_state_sidecar(
             &sh.rel_path,
-            &Value::Object(extracted_obj.clone()),
+            &extracted_obj,
             &crate::storage::sha256_hex(&pdf_bytes),
         );
         let save_res = self.store.save_sheet_atomic(
@@ -2138,24 +2133,37 @@ impl SheetWorker {
     }
 }
 
-fn build_state_sidecar(rel_path: &str, extracted: &Value, pdf_sha256: &str) -> Value {
+fn build_state_sidecar(
+    rel_path: &str,
+    extracted: &serde_json::Map<String, Value>,
+    pdf_sha256: &str,
+) -> Value {
+    let field = |k: &str| extracted.get(k).cloned().unwrap_or(Value::Null);
     json!({
         "schema": "mpmb-sheet-state/v1",
         "sheet": rel_path,
         "pdfSha256": pdf_sha256,
-        "revision": extracted["revision"],
-        "pageCount": extracted["pageCount"],
-        "character": extracted["character"],
-        "vitals": extracted["vitals"],
-        "abilities": extracted["abilities"],
-        "resources": extracted["resources"],
-        "spellSlots": extracted["spellSlots"].as_array().map(|arr| {
-            arr.iter().map(|s| json!({
-                "label": s["label"],
-                "used": s["used"],
-                "total": s["total"],
-            })).collect::<Vec<_>>()
-        }).unwrap_or_default(),
+        "revision": field("revision"),
+        "pageCount": field("pageCount"),
+        "character": field("character"),
+        "vitals": field("vitals"),
+        "abilities": field("abilities"),
+        "resources": field("resources"),
+        "spellSlots": extracted
+            .get("spellSlots")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| {
+                        json!({
+                            "label": s["label"],
+                            "used": s["used"],
+                            "total": s["total"],
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
     })
 }
 
