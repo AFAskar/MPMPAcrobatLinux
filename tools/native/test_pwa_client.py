@@ -3496,6 +3496,194 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('banner').textContent, 'Invalid character name for A');
       closeNewCharModal(false);
 
+      // 48: Chained startup prompts where WS clears A and delivers B before A's HTTP 202
+      // arrives, and user answers B before A's 202 advances ownership to B:
+      // 48a: B fails with 400 -> draft is restored with error;
+      // 48b: B succeeds with res.sheet -> draft closes cleanly instead of reopening;
+      // 48c: A's delayed 202 references already-retired B with no in-flight B -> draft restores.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRaceFail';
+      let resolveChainA1;
+      let resolveChainB1;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-ch1-a', serverInstanceId: 'srv-43-b', stateSeq: 25, kind: 'alert', request: { cTitle: 'Step A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-ch1-a') {
+          return new Promise((r) => { resolveChainA1 = r; });
+        }
+        if (path === '/api/session/interaction/srv-43-b-ch1-b') {
+          return new Promise((r) => { resolveChainB1 = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRaceFail');
+      const ch1APromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-ch1-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-ch1-b', serverInstanceId: 'srv-43-b', stateSeq: 26, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const ch1BPromise = submitInteraction({ button: 1, checked: false });
+      // A's HTTP 202 arrives AFTER user submitted B -> advances ownership to B.
+      resolveChainA1(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-ch1-b', serverInstanceId: 'srv-43-b', stateSeq: 26, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        }, 202),
+      );
+      await ch1APromise;
+      closeAcrobatModal('srv-43-b-ch1-b', 'srv-43-b', { suppressSessionRefresh: true });
+      resolveChainB1(jsonResp({ error: 'Chained B failed' }, 400));
+      await ch1BPromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'chained B HTTP 400 after WS-first B delivery must restore draft',
+      );
+      assert.equal(element('nc-name').value, 'ChainRaceFail');
+      assert.equal(element('banner').textContent, 'Chained B failed');
+      closeNewCharModal(false);
+
+      // 48b: Same WS-first B ordering when B succeeds -> draft must close cleanly.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRaceOk';
+      let resolveChainA2;
+      let resolveChainB2;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-ch2-a', serverInstanceId: 'srv-43-b', stateSeq: 27, kind: 'alert', request: { cTitle: 'Step A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-ch2-a') {
+          return new Promise((r) => { resolveChainA2 = r; });
+        }
+        if (path === '/api/session/interaction/srv-43-b-ch2-b') {
+          return new Promise((r) => { resolveChainB2 = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRaceOk');
+      const ch2APromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-ch2-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-ch2-b', serverInstanceId: 'srv-43-b', stateSeq: 28, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const ch2BPromise = submitInteraction({ button: 1, checked: false });
+      resolveChainA2(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-ch2-b', serverInstanceId: 'srv-43-b', stateSeq: 28, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        }, 202),
+      );
+      await ch2APromise;
+      closeAcrobatModal('srv-43-b-ch2-b', 'srv-43-b', { suppressSessionRefresh: true });
+      resolveChainB2(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'ChainRaceOk.pdf', name: 'ChainRaceOk.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-ch2', stateSeq: 29, path: 'ChainRaceOk.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await ch2BPromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'chained B HTTP 200 after WS-first B delivery must close draft instead of reopening',
+      );
+
+      // 48c: Delayed A HTTP 202 referencing already-retired B with no local B in flight restores draft.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRetiredB';
+      let resolveChainA3;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-ch3-a', serverInstanceId: 'srv-43-b', stateSeq: 30, kind: 'alert', request: { cTitle: 'Step A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-ch3-a') {
+          return new Promise((r) => { resolveChainA3 = r; });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRetiredB');
+      const ch3APromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-ch3-a', 'srv-43-b', { suppressSessionRefresh: true });
+      // Another client answered B and cleared B before A's delayed 202 arrives.
+      openAcrobatInteraction(
+        { id: 'srv-43-b-ch3-b', serverInstanceId: 'srv-43-b', stateSeq: 31, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      closeAcrobatModal('srv-43-b-ch3-b', 'srv-43-b', { suppressSessionRefresh: true });
+      resolveChainA3(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-ch3-b', serverInstanceId: 'srv-43-b', stateSeq: 31, kind: 'alert', request: { cTitle: 'Step B', cMsg: 'B' } },
+        }, 202),
+      );
+      await ch3APromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'delayed 202 referencing already-retired successor with no in-flight submit must restore draft',
+      );
+      assert.equal(element('nc-name').value, 'ChainRetiredB');
+      closeNewCharModal(false);
+
+      // 49: Missed WS clear on reconnect: busy snapshot replacing owned prompt A with B
+      // (when this client never submitted A) retires obsolete ownership so clearing B restores draft.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ReconnectReplacedDraft';
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-rec-a', serverInstanceId: 'srv-43-b', stateSeq: 32, kind: 'alert', request: { cTitle: 'Owned A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ReconnectReplacedDraft');
+      // Reconnect busy snapshot delivers unrelated prompt B (seq 33) replacing A directly.
+      applySessionState({
+        open: true,
+        busy: true,
+        serverInstanceId: 'srv-43-b',
+        stateSeq: 33,
+        activeInteraction: {
+          id: 'srv-43-b-rec-b',
+          serverInstanceId: 'srv-43-b',
+          stateSeq: 33,
+          kind: 'alert',
+          request: { cTitle: 'Replaced B', cMsg: 'B' },
+        },
+      });
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-43-b-rec-b');
+      // When B clears, the suspended draft MUST be restored (not stranded behind obsolete A).
+      closeAcrobatModal('srv-43-b-rec-b', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'clearing replacement prompt B after reconnect must restore suspended draft',
+      );
+      assert.equal(element('nc-name').value, 'ReconnectReplacedDraft');
+      closeNewCharModal(false);
+
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);

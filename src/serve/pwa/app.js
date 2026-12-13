@@ -1507,7 +1507,15 @@
     }
     clearPendingSessionRefreshRetryTimer();
     if (appState.activeInteraction) {
+      const prevKey = interactionKey(appState.activeInteraction);
       retireInteraction(appState.activeInteraction.id, appState.activeInteraction.serverInstanceId);
+      if (
+        pendingStartupCreate &&
+        pendingStartupCreate.interactionKey === prevKey &&
+        !inFlightSubmitKeys.has(prevKey)
+      ) {
+        pendingStartupCreate = null;
+      }
     }
     appState.activeInteraction = interaction;
     if (nextSeq !== null && nextSeq > appState.lastInteractionSeq) {
@@ -1910,6 +1918,7 @@
       const matchesPending = !clearedKey || pendingStartupCreate.interactionKey === clearedKey;
       const pendingInFlight =
         hadMatchingInFlight ||
+        inFlightSubmitKeys.has(pendingStartupCreate.interactionKey) ||
         appState.inFlightInteractionKey === pendingStartupCreate.interactionKey;
       if (matchesPending && !pendingInFlight) {
         pendingStartupCreate = null;
@@ -1943,11 +1952,12 @@
     const interServerId = inter.serverInstanceId || appState.lastServerInstanceId || '';
     const interKey = interactionKey({ id: interId, serverInstanceId: interServerId });
     appState.suppressNextBlurSubmit = false;
-    if (appState.inFlightInteractionKey === interKey) return;
+    if (appState.inFlightInteractionKey === interKey || inFlightSubmitKeys.has(interKey)) return;
     appState.inFlightInteractionKey = interKey;
+    inFlightSubmitKeys.add(interKey);
     const wasUnopened = !appState.sheet || !appState.sheet.open;
     const prevSessionId = appState.sheet?.sessionId || null;
-    const ownedStartupCreate =
+    const getOwnedStartupCreate = () =>
       pendingStartupCreate &&
       pendingStartupCreate.interactionKey === interKey &&
       pendingStartupCreate.modalInstance === activeNewCharModalInstance &&
@@ -1962,33 +1972,36 @@
       if (appState.inFlightInteractionKey === interKey) {
         appState.inFlightInteractionKey = null;
       }
+      const ownedStartupCreate = getOwnedStartupCreate();
       if (res.status === 'interaction_required' && res.interaction) {
         retireInteraction(interId, interServerId);
+        const nextKey = interactionKey(res.interaction);
         const openedNext = openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
+        inFlightSubmitKeys.delete(interKey);
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           if (
-            openedNext &&
-            appState.activeInteraction &&
-            interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
+            (openedNext &&
+              appState.activeInteraction &&
+              interactionKey(appState.activeInteraction) === nextKey) ||
+            inFlightSubmitKeys.has(nextKey)
           ) {
-            pendingStartupCreate.interactionKey = interactionKey(res.interaction);
+            pendingStartupCreate.interactionKey = nextKey;
           } else {
             pendingStartupCreate = null;
+            if (!appState.activeInteraction) {
+              restoreSuspendedNewCharModal();
+            }
           }
         }
       } else {
+        inFlightSubmitKeys.delete(interKey);
         const isCreateResult = Boolean(res && res.sheet && typeof res.sheet.path === 'string');
         const switchedToNewSession = Boolean(
           res.state &&
           res.state.open &&
           (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
         );
-        if (
-          ownedStartupCreate &&
-          pendingStartupCreate === ownedStartupCreate &&
-          activeNewCharModalInstance === ownedStartupCreate.modalInstance &&
-          newCharDraftSeq === ownedStartupCreate.draftSeq
-        ) {
+        if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           pendingStartupCreate = null;
           if (isCreateResult) {
             closeNewCharModal(false, ownedStartupCreate.modalInstance);
@@ -2014,9 +2027,11 @@
         }
       }
     } catch (err) {
+      inFlightSubmitKeys.delete(interKey);
       if (appState.inFlightInteractionKey === interKey) {
         appState.inFlightInteractionKey = null;
       }
+      const ownedStartupCreate = getOwnedStartupCreate();
       const isAmbiguousTransport =
         !err || !err.status || [401, 408, 502, 503, 504].includes(err.status);
       if (isAmbiguousTransport) {
@@ -2056,6 +2071,8 @@
         restoreSuspendedNewCharModal();
         showBanner(err.message, 'err');
       }
+    } finally {
+      inFlightSubmitKeys.delete(interKey);
     }
   }
 
@@ -2134,6 +2151,7 @@
   // Single operation record binding a client-initiated startup-create flow to
   // its originating modal instance, draft revision, and active interaction key.
   let pendingStartupCreate = null;
+  const inFlightSubmitKeys = new Set();
   let newCharDraftSeq = 0;
 
   function suspendNewCharModalForAcrobat() {
