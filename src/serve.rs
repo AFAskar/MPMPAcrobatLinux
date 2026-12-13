@@ -1282,8 +1282,7 @@ impl SheetWorker {
         Ok(info)
     }
 
-    fn ensure_projected(&mut self) -> Result<(u64, Vec<u8>)> {
-        let sh = self.active.as_mut().context("no sheet is open")?;
+    fn sync_sheet_revision(sh: &mut ActiveSheet) -> u64 {
         let rev = sh
             .rt
             .eval("__host.revision")
@@ -1292,18 +1291,46 @@ impl SheetWorker {
             .unwrap_or(sh.revision);
         if rev != sh.revision {
             sh.revision = rev;
+            sh.projected = None;
             sh.page_pngs.clear();
             sh.page_sizes.retain(|&(_, r), _| r == rev);
         }
-        if let Some((cached_rev, bytes)) = &sh.projected {
-            if *cached_rev == rev {
-                return Ok((rev, bytes.clone()));
-            }
+        rev
+    }
+
+    fn ensure_projected_bytes(sh: &mut ActiveSheet, rev: u64) -> Result<&[u8]> {
+        let needs_project = !matches!(&sh.projected, Some((cached_rev, _)) if *cached_rev == rev);
+        if needs_project {
+            let snap = sh.rt.snapshot()?;
+            let bytes = sh.pdf.project(&snap)?;
+            #[cfg(test)]
+            tests::record_page_projection();
+            sh.projected = Some((rev, bytes));
         }
-        let snap = sh.rt.snapshot()?;
-        let bytes = sh.pdf.project(&snap)?;
-        sh.projected = Some((rev, bytes.clone()));
-        Ok((rev, bytes))
+        Ok(sh
+            .projected
+            .as_ref()
+            .expect("projected PDF populated above")
+            .1
+            .as_slice())
+    }
+
+    fn resolve_page_target(
+        &mut self,
+        expected_sheet: Option<&str>,
+        expected_session: Option<&str>,
+        expected_rev: Option<u64>,
+    ) -> Result<u64> {
+        self.verify_expected_target(expected_sheet, expected_session)?;
+        let sh = self.active.as_mut().context("no sheet is open")?;
+        let previous = sh.revision;
+        let rev = Self::sync_sheet_revision(sh);
+        if rev != previous {
+            sh.dirty_since_save = true;
+            self.sync_tracker.mark_dirty();
+        }
+        self.verify_page_target(expected_sheet, expected_session, expected_rev, rev)?;
+        Ok(rev)
     }
 
     fn page_widgets(
@@ -1313,9 +1340,7 @@ impl SheetWorker {
         expected_session: Option<&str>,
         expected_rev: Option<u64>,
     ) -> Result<Value> {
-        self.verify_expected_target(expected_sheet, expected_session)?;
-        let (rev, projected) = self.ensure_projected()?;
-        self.verify_page_target(expected_sheet, expected_session, expected_rev, rev)?;
+        let rev = self.resolve_page_target(expected_sheet, expected_session, expected_rev)?;
         let sh = self.active.as_mut().context("no sheet is open")?;
         let widgets = sh
             .rt
@@ -1324,8 +1349,9 @@ impl SheetWorker {
         let size = if let Some(&sz) = sh.page_sizes.get(&(page, rev)) {
             sz
         } else if let Some(renderer) = &self.renderer {
+            let projected = Self::ensure_projected_bytes(sh, rev)?;
             renderer.page_size.set((0.0, 0.0));
-            let rendered_ok = renderer.render(&projected, page, 320).is_ok();
+            let rendered_ok = renderer.render(projected, page, 320).is_ok();
             let sz = renderer.page_size.get();
             if rendered_ok && sz.0 > 0.0 && sz.1 > 0.0 {
                 sh.page_sizes.insert((page, rev), sz);
@@ -1354,11 +1380,9 @@ impl SheetWorker {
         expected_session: Option<&str>,
         expected_rev: Option<u64>,
     ) -> Result<Vec<u8>> {
-        self.verify_expected_target(expected_sheet, expected_session)?;
+        let rev = self.resolve_page_target(expected_sheet, expected_session, expected_rev)?;
         let width = width.clamp(320, 2200);
         let quantized_w = ((width as f32 / 64.0).round() as usize * 64).clamp(320, 2200);
-        let (rev, projected) = self.ensure_projected()?;
-        self.verify_page_target(expected_sheet, expected_session, expected_rev, rev)?;
         let sh = self.active.as_mut().context("no sheet is open")?;
         if let Some(png) = sh.page_pngs.get(&(page, rev, quantized_w)) {
             return Ok(png.clone());
@@ -1367,7 +1391,10 @@ impl SheetWorker {
             .renderer
             .as_ref()
             .context("PDFium renderer is unavailable on this server")?;
-        let (w, h, rgba) = renderer.render(&projected, page, quantized_w)?;
+        let (w, h, rgba) = {
+            let projected = Self::ensure_projected_bytes(sh, rev)?;
+            renderer.render(projected, page, quantized_w)?
+        };
         let sz = renderer.page_size.get();
         if sz.0 > 0.0 && sz.1 > 0.0 {
             sh.page_sizes.insert((page, rev), sz);
@@ -5195,6 +5222,254 @@ mod tests {
         let (st, s2) = get_json(&app2, "/api/session/state").await;
         assert_eq!(st, StatusCode::OK);
         assert_ne!(s2["serverInstanceId"].as_str().unwrap(), srv1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    thread_local! {
+        static PAGE_PROJECTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_page_projection() {
+        PAGE_PROJECTION_COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    fn page_projection_count() -> usize {
+        PAGE_PROJECTION_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn reset_page_projection_count() {
+        PAGE_PROJECTION_COUNT.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn page_caches_and_target_validation_avoid_redundant_projection_and_preserve_invalidation() {
+        reset_page_projection_count();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "mpmb-serve-page-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        let store_dir = base.join("sheets");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        make_scripted_hp_pdf(&store_dir.join("sheet.pdf"), "10", "", None);
+
+        let store = Arc::new(
+            SheetStore::open(StoreConfig {
+                root: store_dir.clone(),
+                git: None,
+            })
+            .unwrap(),
+        );
+        let (interaction_tx, _interaction_rx) = watch::channel(None);
+        let (events_tx, _) = broadcast::channel(16);
+        let bridge = InteractionBridge::new("srv-cache-test".into(), interaction_tx, events_tx);
+        let mut worker = SheetWorker {
+            store,
+            bridge,
+            sync_tracker: Arc::new(StoreSyncTracker::default()),
+            job_seq: Arc::new(AtomicU64::new(1)),
+            server_instance_id: "srv-cache-test".into(),
+            session_seq: 0,
+            renderer: None,
+            autosave: false,
+            capabilities: HostCapabilities::server_restricted(),
+            active: None,
+            last_save_conflict: None,
+        };
+
+        let opened = worker.open_sheet_unchecked("sheet.pdf").unwrap();
+        let sess = opened["state"]["sessionId"].as_str().unwrap().to_owned();
+        let rev0 = opened["state"]["revision"].as_u64().unwrap();
+        assert!(worker.active.as_ref().unwrap().projected.is_none());
+        assert_eq!(page_projection_count(), 0);
+
+        // Stale sheet, session, and revision guards MUST reject BEFORE projecting.
+        let err = worker
+            .page_widgets(0, Some("other.pdf"), Some(&sess), Some(rev0))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        let err = worker
+            .page_widgets(0, Some("sheet.pdf"), Some("wrong-sess"), Some(rev0))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        let err = worker
+            .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev0 + 5))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        let err = worker
+            .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev0 + 5))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        assert!(worker.active.as_ref().unwrap().projected.is_none());
+        assert_eq!(page_projection_count(), 0);
+
+        // Without PDFium, page_widgets falls back and render_page_png returns unavailable
+        // WITHOUT projecting the PDF.
+        let widgets = worker
+            .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap();
+        assert_eq!(widgets["pageSize"], json!([612.0, 792.0]));
+        let err = worker
+            .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap_err();
+        assert!(err.to_string().contains("PDFium"), "{err:#}");
+        assert!(worker.active.as_ref().unwrap().projected.is_none());
+        assert_eq!(page_projection_count(), 0);
+
+        // Pre-populated page_sizes and page_pngs cache hits return immediately WITHOUT
+        // building or copying a projected PDF.
+        {
+            let sh = worker.active.as_mut().unwrap();
+            sh.page_sizes.insert((0, rev0), (500.0, 700.0));
+            sh.page_pngs
+                .insert((0, rev0, 640), b"fake-png-hit".to_vec());
+        }
+        let cached_widgets = worker
+            .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap();
+        assert_eq!(cached_widgets["pageSize"], json!([500.0, 700.0]));
+        let cached_png = worker
+            .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap();
+        assert_eq!(cached_png, b"fake-png-hit");
+        assert!(worker.active.as_ref().unwrap().projected.is_none());
+        assert_eq!(page_projection_count(), 0);
+
+        // Out-of-band runtime revision advance must invalidate projected/PNG/size caches
+        // and reject stale rev0 BEFORE projecting.
+        worker
+            .active
+            .as_ref()
+            .unwrap()
+            .rt
+            .user_edit("HP Current", &json!("42"))
+            .unwrap();
+        let err = worker
+            .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        let conflict = worker
+            .check_discard_guard("open", false, None, None)
+            .unwrap();
+        assert_eq!(conflict["code"], "unsaved_edits");
+        assert!(worker.sync_tracker.is_dirty());
+        let rev1 = {
+            let sh = worker.active.as_ref().unwrap();
+            assert!(sh.dirty_since_save);
+            assert!(sh.revision > rev0);
+            assert!(sh.projected.is_none());
+            assert!(sh.page_pngs.is_empty());
+            assert!(sh.page_sizes.is_empty());
+            assert_eq!(page_projection_count(), 0);
+            sh.revision
+        };
+        let err = worker
+            .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev0))
+            .unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err:#}");
+        assert_eq!(page_projection_count(), 0);
+
+        // When PDFium is available, verify real render cache hits & zero-reprojection reuse.
+        if let Ok(renderer) = Renderer::new() {
+            worker.renderer = Some(renderer);
+            let png1 = worker
+                .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev1))
+                .unwrap();
+            assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let proj_ptr = {
+                let sh = worker.active.as_ref().unwrap();
+                assert_eq!(page_projection_count(), 1);
+                assert!(sh.page_pngs.contains_key(&(0, rev1, 640)));
+                assert!(sh.page_sizes.contains_key(&(0, rev1)));
+                sh.projected.as_ref().unwrap().1.as_ptr()
+            };
+
+            // PNG cache hit: identical bytes, no re-projection, same projected buffer.
+            let png1_hit = worker
+                .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev1))
+                .unwrap();
+            assert_eq!(png1_hit, png1);
+            assert_eq!(page_projection_count(), 1);
+            assert_eq!(
+                worker
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .projected
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .as_ptr(),
+                proj_ptr
+            );
+
+            // page_widgets hits cached page_sizes populated by render_page_png.
+            let w1 = worker
+                .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev1))
+                .unwrap();
+            assert_eq!(w1["revision"], json!(rev1));
+            assert_eq!(page_projection_count(), 1);
+
+            // PNG cache miss at a different width reuses cached projected PDF by borrow
+            // without re-projecting.
+            let png_wide = worker
+                .render_page_png(0, 1024, Some("sheet.pdf"), Some(&sess), Some(rev1))
+                .unwrap();
+            assert!(png_wide.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(page_projection_count(), 1);
+            assert_eq!(
+                worker
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .projected
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .as_ptr(),
+                proj_ptr
+            );
+
+            // Mutation invalidates caches; stale rev1 conflicts without projecting; rev2 projects once more.
+            let edited = worker
+                .edit_field("HP Current", &json!("55"), "user")
+                .unwrap();
+            let rev2 = edited["state"]["revision"].as_u64().unwrap();
+            assert!(rev2 > rev1);
+            assert!(worker.active.as_ref().unwrap().projected.is_none());
+            assert!(worker.active.as_ref().unwrap().page_pngs.is_empty());
+            assert!(worker.active.as_ref().unwrap().page_sizes.is_empty());
+
+            let err = worker
+                .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev1))
+                .unwrap_err();
+            assert!(err.to_string().contains("conflict"), "{err:#}");
+            assert_eq!(page_projection_count(), 1);
+            assert!(worker.active.as_ref().unwrap().projected.is_none());
+
+            // Calling page_widgets first on rev2 projects once and populates page_sizes;
+            // a repeat page_widgets hits page_sizes, and render_page_png reuses projected.
+            let w2 = worker
+                .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev2))
+                .unwrap();
+            assert_eq!(w2["revision"], json!(rev2));
+            assert_eq!(page_projection_count(), 2);
+            let w2_hit = worker
+                .page_widgets(0, Some("sheet.pdf"), Some(&sess), Some(rev2))
+                .unwrap();
+            assert_eq!(w2_hit["pageSize"], w2["pageSize"]);
+            assert_eq!(page_projection_count(), 2);
+
+            let png2 = worker
+                .render_page_png(0, 640, Some("sheet.pdf"), Some(&sess), Some(rev2))
+                .unwrap();
+            assert!(png2.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(page_projection_count(), 2);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
