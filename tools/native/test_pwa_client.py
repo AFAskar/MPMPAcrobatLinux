@@ -3684,6 +3684,138 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('nc-name').value, 'ReconnectReplacedDraft');
       closeNewCharModal(false);
 
+      // 48d & 48e: Reversed HTTP completion order where chained B completes (400 or 200)
+      // BEFORE A's delayed HTTP 202 arrives.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRevFail';
+      let resolveRevFailA;
+      let resolveRevFailB;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-revf-a', serverInstanceId: 'srv-43-b', stateSeq: 34, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-revf-a') return new Promise((r) => { resolveRevFailA = r; });
+        if (path === '/api/session/interaction/srv-43-b-revf-b') return new Promise((r) => { resolveRevFailB = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRevFail');
+      const revFailAPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revf-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-revf-b', serverInstanceId: 'srv-43-b', stateSeq: 35, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const revFailBPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revf-b', 'srv-43-b', { suppressSessionRefresh: true });
+      // B returns 400 BEFORE A's delayed 202 arrives.
+      resolveRevFailB(jsonResp({ error: 'Reversed B failed' }, 400));
+      await revFailBPromise;
+      resolveRevFailA(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-revf-b', serverInstanceId: 'srv-43-b', stateSeq: 35, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        }, 202),
+      );
+      await revFailAPromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'reversed B 400 before A 202 must restore draft',
+      );
+      assert.equal(element('nc-name').value, 'ChainRevFail');
+      assert.equal(element('banner').textContent, 'Reversed B failed');
+      closeNewCharModal(false);
+
+      // 48e: Reversed B 200 res.sheet BEFORE A's delayed 202 arrives must close draft (not reopen).
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRevOk';
+      let resolveRevOkA;
+      let resolveRevOkB;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-revo-a', serverInstanceId: 'srv-43-b', stateSeq: 36, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-revo-a') return new Promise((r) => { resolveRevOkA = r; });
+        if (path === '/api/session/interaction/srv-43-b-revo-b') return new Promise((r) => { resolveRevOkB = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRevOk');
+      const revOkAPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revo-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-revo-b', serverInstanceId: 'srv-43-b', stateSeq: 37, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const revOkBPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revo-b', 'srv-43-b', { suppressSessionRefresh: true });
+      resolveRevOkB(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'ChainRevOk.pdf', name: 'ChainRevOk.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-revo', stateSeq: 38, path: 'ChainRevOk.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await revOkBPromise;
+      resolveRevOkA(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-revo-b', serverInstanceId: 'srv-43-b', stateSeq: 37, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        }, 202),
+      );
+      await revOkAPromise;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        true,
+        'reversed B 200 before A 202 must close completed draft instead of reopening it',
+      );
+
+      // 50: Ambiguous transport failure (HTTP 502) for A while replacement prompt B is visible
+      // retires obsolete ownership of A so clearing B restores the draft instead of stranding it.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'Transport502Draft';
+      let resolve502A;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-502-a', serverInstanceId: 'srv-43-b', stateSeq: 39, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-502-a') return new Promise((r) => { resolve502A = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'Transport502Draft');
+      const p502A = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-502-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-502-b', serverInstanceId: 'srv-43-b', stateSeq: 40, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      resolve502A(jsonResp({ error: 'Bad Gateway' }, 502));
+      await p502A;
+      await flushMicrotasks();
+      // B is still active; once B clears, the suspended draft must be restored.
+      assert.equal(appState.activeInteraction && appState.activeInteraction.id, 'srv-43-b-502-b');
+      closeAcrobatModal('srv-43-b-502-b', 'srv-43-b', { suppressSessionRefresh: true });
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'clearing B after A received 502 must restore suspended draft',
+      );
+      assert.equal(element('nc-name').value, 'Transport502Draft');
+      closeNewCharModal(false);
+
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);

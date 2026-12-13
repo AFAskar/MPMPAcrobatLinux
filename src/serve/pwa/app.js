@@ -521,7 +521,7 @@
       appState.pendingSessionRefreshRetryQueued = false;
       appState.pendingSessionRefreshAttempts = 0;
       clearPendingSessionRefreshRetryTimer();
-      pendingStartupCreate = null;
+      clearPendingStartupCreate();
       // Invalidate any displayed sheet and PDF view belonging to the retired
       // server so neither stays on screen if the new server is initially busy
       // or reports no open sheet.
@@ -1514,7 +1514,7 @@
         pendingStartupCreate.interactionKey === prevKey &&
         !inFlightSubmitKeys.has(prevKey)
       ) {
-        pendingStartupCreate = null;
+        clearPendingStartupCreate();
       }
     }
     appState.activeInteraction = interaction;
@@ -1921,7 +1921,7 @@
         inFlightSubmitKeys.has(pendingStartupCreate.interactionKey) ||
         appState.inFlightInteractionKey === pendingStartupCreate.interactionKey;
       if (matchesPending && !pendingInFlight) {
-        pendingStartupCreate = null;
+        clearPendingStartupCreate();
         restoreSuspendedNewCharModal();
       }
     } else {
@@ -1979,19 +1979,43 @@
         const openedNext = openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
         inFlightSubmitKeys.delete(interKey);
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
-          if (
-            (openedNext &&
+          let curKey = nextKey;
+          while (recentSubmitOutcomes.has(curKey)) {
+            const settled = recentSubmitOutcomes.get(curKey);
+            recentSubmitOutcomes.delete(curKey);
+            if (settled.kind === 'chained') {
+              curKey = settled.nextKey;
+              continue;
+            }
+            clearPendingStartupCreate();
+            if (settled.kind === 'create_ok') {
+              closeNewCharModal(false, ownedStartupCreate.modalInstance);
+            } else {
+              if (settled.kind === 'error' && settled.message) {
+                showBanner(settled.message, 'err');
+              }
+              if (!appState.activeInteraction) {
+                restoreSuspendedNewCharModal();
+              }
+            }
+            curKey = null;
+            break;
+          }
+          if (curKey !== null) {
+            const activeMatches =
               appState.activeInteraction &&
-              interactionKey(appState.activeInteraction) === nextKey) ||
-            inFlightSubmitKeys.has(nextKey)
-          ) {
-            pendingStartupCreate.interactionKey = nextKey;
-          } else {
-            pendingStartupCreate = null;
-            if (!appState.activeInteraction) {
-              restoreSuspendedNewCharModal();
+              interactionKey(appState.activeInteraction) === curKey;
+            if ((openedNext && activeMatches) || activeMatches || inFlightSubmitKeys.has(curKey)) {
+              pendingStartupCreate.interactionKey = curKey;
+            } else {
+              clearPendingStartupCreate();
+              if (!appState.activeInteraction) {
+                restoreSuspendedNewCharModal();
+              }
             }
           }
+        } else if (pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
+          recentSubmitOutcomes.set(interKey, { kind: 'chained', nextKey });
         }
       } else {
         inFlightSubmitKeys.delete(interKey);
@@ -2002,10 +2026,12 @@
           (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
         );
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
-          pendingStartupCreate = null;
+          clearPendingStartupCreate();
           if (isCreateResult) {
             closeNewCharModal(false, ownedStartupCreate.modalInstance);
           }
+        } else if (pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
+          recentSubmitOutcomes.set(interKey, { kind: isCreateResult ? 'create_ok' : 'done' });
         }
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: Boolean(res && res.state),
@@ -2032,16 +2058,19 @@
         appState.inFlightInteractionKey = null;
       }
       const ownedStartupCreate = getOwnedStartupCreate();
+      const stillActive = Boolean(
+        appState.activeInteraction && interactionKey(appState.activeInteraction) === interKey,
+      );
       const isAmbiguousTransport =
         !err || !err.status || [401, 408, 502, 503, 504].includes(err.status);
       if (isAmbiguousTransport) {
-        if (
-          !appState.activeInteraction &&
-          ownedStartupCreate &&
-          pendingStartupCreate === ownedStartupCreate
-        ) {
-          pendingStartupCreate = null;
-          restoreSuspendedNewCharModal();
+        if (!stillActive && ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
+          clearPendingStartupCreate();
+          if (!appState.activeInteraction) {
+            restoreSuspendedNewCharModal();
+          }
+        } else if (!stillActive && pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
+          recentSubmitOutcomes.set(interKey, { kind: 'done' });
         }
         if (err && err.message && err.message !== 'Authentication required' && err.status !== 401) {
           showBanner(err.message, 'err');
@@ -2052,12 +2081,14 @@
         ownedStartupCreate && pendingStartupCreate === ownedStartupCreate,
       );
       if (hadPendingCreate) {
-        pendingStartupCreate = null;
+        clearPendingStartupCreate();
+      } else if (pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
+        recentSubmitOutcomes.set(interKey, {
+          kind: 'error',
+          message: err && err.message ? err.message : '',
+        });
       }
-      if (
-        err.status === 409 ||
-        (appState.activeInteraction && interactionKey(appState.activeInteraction) === interKey)
-      ) {
+      if (err.status === 409 || stillActive) {
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: err.status === 409,
         });
@@ -2152,6 +2183,11 @@
   // its originating modal instance, draft revision, and active interaction key.
   let pendingStartupCreate = null;
   const inFlightSubmitKeys = new Set();
+  const recentSubmitOutcomes = new Map();
+  function clearPendingStartupCreate() {
+    pendingStartupCreate = null;
+    recentSubmitOutcomes.clear();
+  }
   let newCharDraftSeq = 0;
 
   function suspendNewCharModalForAcrobat() {
@@ -2203,7 +2239,7 @@
     newCharModalInstanceSeq += 1;
     activeNewCharModalInstance = newCharModalInstanceSeq;
     suspendedNewCharModalInstance = null;
-    pendingStartupCreate = null;
+    clearPendingStartupCreate();
     newCharDraftSeq += 1;
     newCharModalOpener = document.activeElement || null;
     newCharModalOpenerTemplatePath =
@@ -2234,7 +2270,7 @@
     }
     activeNewCharModalInstance = null;
     suspendedNewCharModalInstance = null;
-    pendingStartupCreate = null;
+    clearPendingStartupCreate();
     $('new-char-modal').classList.add('hidden');
     const opener = newCharModalOpener;
     const openerTemplatePath = newCharModalOpenerTemplatePath;
@@ -2310,6 +2346,7 @@
         appState.activeInteraction &&
         interactionKey(appState.activeInteraction) === interactionKey(res.interaction)
       ) {
+        clearPendingStartupCreate();
         pendingStartupCreate = {
           modalInstance,
           draftSeq: submittedDraftSeq,
