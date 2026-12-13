@@ -3788,6 +3788,66 @@ PWA_HARNESS = textwrap.dedent(
       );
       assert.equal(context.document.activeElement, element('btn-classes'));
 
+      // 48f: If the user opens the field editor in Tools after B succeeds and before A's
+      // delayed 202 arrives, A's 202 must close the draft WITHOUT stealing focus, switching
+      // away from Tools, or resetting the page.
+      element('tab-play').classList.remove('active');
+      element('tab-tools').classList.add('active');
+      appState.page = 2;
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'ChainRevFieldModal';
+      let resolveRevFmA;
+      let resolveRevFmB;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-revfm-a', serverInstanceId: 'srv-43-b', stateSeq: 39, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-revfm-a') return new Promise((r) => { resolveRevFmA = r; });
+        if (path === '/api/session/interaction/srv-43-b-revfm-b') return new Promise((r) => { resolveRevFmB = r; });
+        if (path.startsWith('/api/session/field?')) return jsonResp({ name: 'HP Current', value: '15', type: 'text' });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'ChainRevFieldModal');
+      const revFmAPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revfm-a', 'srv-43-b', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-43-b-revfm-b', serverInstanceId: 'srv-43-b', stateSeq: 40, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const revFmBPromise = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-revfm-b', 'srv-43-b', { suppressSessionRefresh: true });
+      resolveRevFmB(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'ChainRevFieldModal.pdf', name: 'ChainRevFieldModal.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-revfm', stateSeq: 41, path: 'ChainRevFieldModal.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await revFmBPromise;
+      // User opens the field editor in Tools before A's delayed 202 arrives.
+      await openFieldEditorByName('HP Current');
+      const revFmInput = element('fm-body').children[0];
+      revFmInput.focus();
+      resolveRevFmA(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-43-b-revfm-b', serverInstanceId: 'srv-43-b', stateSeq: 40, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        }, 202),
+      );
+      await revFmAPromise;
+      await flushMicrotasks();
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true);
+      assert.equal(element('field-modal').classList.contains('hidden'), false);
+      assert.equal(element('tab-tools').classList.contains('active'), true, 'must not switch away from Tools while field editor is open');
+      assert.equal(appState.page, 2, 'must not reset page while field editor is open');
+      assert.equal(context.document.activeElement, revFmInput, 'must not steal focus from open field editor');
+      element('field-modal').classList.add('hidden');
+      element('tab-tools').classList.remove('active');
+
       // 50: Ambiguous transport failure (HTTP 502) for A while replacement prompt B is visible
       // retires obsolete ownership of A so clearing B restores the draft instead of stranding it.
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
@@ -3797,7 +3857,7 @@ PWA_HARNESS = textwrap.dedent(
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-43-b-502-a', serverInstanceId: 'srv-43-b', stateSeq: 39, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+            interaction: { id: 'srv-43-b-502-a', serverInstanceId: 'srv-43-b', stateSeq: 42, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
           }, 202);
         }
         if (path === '/api/session/interaction/srv-43-b-502-a') return new Promise((r) => { resolve502A = r; });
@@ -3808,7 +3868,7 @@ PWA_HARNESS = textwrap.dedent(
       const p502A = submitInteraction({ button: 1, checked: false });
       closeAcrobatModal('srv-43-b-502-a', 'srv-43-b', { suppressSessionRefresh: true });
       openAcrobatInteraction(
-        { id: 'srv-43-b-502-b', serverInstanceId: 'srv-43-b', stateSeq: 40, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { id: 'srv-43-b-502-b', serverInstanceId: 'srv-43-b', stateSeq: 43, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
         { allowAdoptNewInstance: true, fromWs: true },
       );
       resolve502A(jsonResp({ error: 'Bad Gateway' }, 502));
@@ -3834,7 +3894,7 @@ PWA_HARNESS = textwrap.dedent(
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-43-b-rst-a', serverInstanceId: 'srv-43-b', stateSeq: 41, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+            interaction: { id: 'srv-43-b-rst-a', serverInstanceId: 'srv-43-b', stateSeq: 44, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
           }, 202);
         }
         if (path === '/api/session/interaction/srv-43-b-rst-a') return new Promise((r) => { resolveRestartA = r; });

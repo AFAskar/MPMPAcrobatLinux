@@ -349,6 +349,23 @@
     if (name === 'tools' && appState.sheet) renderFieldList();
   }
 
+  function navigateToPlayIfUnobstructed({ focusClasses = true } = {}) {
+    const fieldModal = $('field-modal');
+    if (
+      activeNewCharModalInstance !== null ||
+      appState.activeInteraction ||
+      (fieldModal && !fieldModal.classList.contains('hidden'))
+    ) {
+      return;
+    }
+    appState.page = 0;
+    switchTab('play');
+    if (focusClasses && !isAuthModalOpen()) {
+      const destFocus = $('btn-classes');
+      if (destFocus && typeof destFocus.focus === 'function') destFocus.focus();
+    }
+  }
+
   async function refreshAll() {
     await Promise.all([refreshLibrary(), refreshSession()]);
   }
@@ -2002,18 +2019,8 @@
             clearPendingStartupCreate();
             if (settled.kind === 'create_ok') {
               closeNewCharModal(false, ownedStartupCreate.modalInstance);
-              if (
-                settled.state &&
-                matchesConfirmedSession(settled.state) &&
-                activeNewCharModalInstance === null &&
-                !appState.activeInteraction
-              ) {
-                appState.page = 0;
-                switchTab('play');
-                const destFocus = $('btn-classes');
-                if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') {
-                  destFocus.focus();
-                }
+              if (settled.state && matchesConfirmedSession(settled.state)) {
+                navigateToPlayIfUnobstructed();
               }
             } else {
               if (settled.kind === 'error' && settled.message) {
@@ -2073,12 +2080,7 @@
         }
         if (stateApplied && switchedToNewSession) {
           showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
-          if (activeNewCharModalInstance === null && !appState.activeInteraction) {
-            appState.page = 0;
-            switchTab('play');
-            const destFocus = $('btn-classes');
-            if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') destFocus.focus();
-          }
+          navigateToPlayIfUnobstructed();
           refreshLibrary();
         } else if (isCreateResult) {
           // A create reply may have published a new sheet even if its state
@@ -2404,13 +2406,8 @@
         const createdPath = res.sheet?.path || trimmed;
         showBanner(`Created and opened ${createdPath}`, 'ok', 3000);
         // Do not switch tabs, reset the active PDF page, or steal focus behind an
-        // edited or newer New Character form or an active Acrobat prompt.
-        if (activeNewCharModalInstance === null && !appState.activeInteraction) {
-          appState.page = 0;
-          switchTab('play');
-          const destFocus = $('btn-classes');
-          if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') destFocus.focus();
-        }
+        // edited/newer New Character form, field editor, or active Acrobat prompt.
+        navigateToPlayIfUnobstructed();
       } else {
         clearBannerIfOwner(bannerToken, creatingMsg);
       }
@@ -2628,10 +2625,7 @@
       const applied = await handleActionResponse(res);
       if (applied && res.status !== 'interaction_required') {
         showBanner(`Loaded ${path}`, 'ok', 2500);
-        if (activeNewCharModalInstance === null && !appState.activeInteraction) {
-          appState.page = 0;
-          switchTab('play');
-        }
+        navigateToPlayIfUnobstructed({ focusClasses: false });
       } else {
         clearBannerIfOwner(bannerToken, loadingMsg);
       }
