@@ -3328,11 +3328,10 @@ PWA_HARNESS = textwrap.dedent(
       };
       await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftA');
       const draftASubmitPromise = submitInteraction({ button: 1, checked: false });
-      // WS clears Draft A prompt before HTTP reply arrives; user opens a fresh draft C on
-      // the same form instance (re-editing to DraftC) and starts C's startup prompt (seq 14).
+      // WS clears Draft A prompt before HTTP reply arrives; user opens a fresh draft C via
+      // the New Character action and starts C's startup prompt (seq 14).
       closeAcrobatModal('srv-43-b-draft-a', 'srv-43-b', { suppressSessionRefresh: true });
-      // Simulate user reopening/editing DraftC (or restoring after A wasn't in flight)
-      element('new-char-modal').classList.remove('hidden');
+      element('btn-new-char').listeners.click();
       element('nc-name').value = 'DraftC';
       element('nc-name').listeners.input();
       let resolveDraftCReply;
@@ -3417,7 +3416,7 @@ PWA_HARNESS = textwrap.dedent(
       await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'DraftA2');
       const draftA2SubmitPromise = submitInteraction({ button: 1, checked: false });
       closeAcrobatModal('srv-43-b-draft-a2', 'srv-43-b', { suppressSessionRefresh: true });
-      element('new-char-modal').classList.remove('hidden');
+      element('btn-new-char').listeners.click();
       element('nc-name').value = 'DraftC2';
       element('nc-name').listeners.input();
       fetchHandler = async (path) => {
@@ -3845,8 +3844,27 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('tab-tools').classList.contains('active'), true, 'must not switch away from Tools while field editor is open');
       assert.equal(appState.page, 2, 'must not reset page while field editor is open');
       assert.equal(context.document.activeElement, revFmInput, 'must not steal focus from open field editor');
-      element('field-modal').classList.add('hidden');
-      element('tab-tools').classList.remove('active');
+      // Closing the field editor through its real handler and running an unobstructed Open
+      // proves the completed draft instance was actually retired rather than merely hidden.
+      element('fm-close').listeners.click();
+      assert.equal(element('field-modal').classList.contains('hidden'), true);
+      fetchHandler = async (path) => {
+        if (path === '/api/session/open') {
+          return jsonResp({
+            status: 'ok',
+            state: { open: true, serverInstanceId: 'srv-43-b', sessionId: 'srv-43-b-revfm-open', stateSeq: 42, path: 'PostRevFmOpen.pdf', revision: 1, fields: [] },
+          });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await openSheet('PostRevFmOpen.pdf');
+      assert.equal(
+        element('tab-play').classList.contains('active'),
+        true,
+        'unobstructed Open after closing field editor must switch to Play (proving draft instance was cleared)',
+      );
+      element('tab-play').classList.remove('active');
 
       // 50: Ambiguous transport failure (HTTP 502) for A while replacement prompt B is visible
       // retires obsolete ownership of A so clearing B restores the draft instead of stranding it.
@@ -3857,7 +3875,7 @@ PWA_HARNESS = textwrap.dedent(
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-43-b-502-a', serverInstanceId: 'srv-43-b', stateSeq: 42, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+            interaction: { id: 'srv-43-b-502-a', serverInstanceId: 'srv-43-b', stateSeq: 43, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
           }, 202);
         }
         if (path === '/api/session/interaction/srv-43-b-502-a') return new Promise((r) => { resolve502A = r; });
@@ -3868,7 +3886,7 @@ PWA_HARNESS = textwrap.dedent(
       const p502A = submitInteraction({ button: 1, checked: false });
       closeAcrobatModal('srv-43-b-502-a', 'srv-43-b', { suppressSessionRefresh: true });
       openAcrobatInteraction(
-        { id: 'srv-43-b-502-b', serverInstanceId: 'srv-43-b', stateSeq: 43, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { id: 'srv-43-b-502-b', serverInstanceId: 'srv-43-b', stateSeq: 44, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
         { allowAdoptNewInstance: true, fromWs: true },
       );
       resolve502A(jsonResp({ error: 'Bad Gateway' }, 502));
@@ -3894,7 +3912,7 @@ PWA_HARNESS = textwrap.dedent(
         if (path === '/api/sheets/new') {
           return jsonResp({
             status: 'interaction_required',
-            interaction: { id: 'srv-43-b-rst-a', serverInstanceId: 'srv-43-b', stateSeq: 44, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+            interaction: { id: 'srv-43-b-rst-a', serverInstanceId: 'srv-43-b', stateSeq: 45, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
           }, 202);
         }
         if (path === '/api/session/interaction/srv-43-b-rst-a') return new Promise((r) => { resolveRestartA = r; });
@@ -3918,6 +3936,165 @@ PWA_HARNESS = textwrap.dedent(
         'server restart without prompt must restore suspended draft instead of stranding it',
       );
       assert.equal(element('nc-name').value, 'RestartDraft');
+      closeNewCharModal(false);
+
+      // 52: Stale interaction_rejected 409 on B (answered by another client) must NOT replay
+      // over a subsequent same-operation creation success on C or reopen the completed draft;
+      // genuine destination-collision 409 on B must still restore the draft and show the error.
+      element('tab-play').classList.remove('active');
+      element('tab-library').classList.add('active');
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'StaleConflictHero';
+      let resolve52A;
+      let resolve52B;
+      let resolve52C;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-51-new-52-a', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52', stateSeq: 2, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-51-new-52-a') return new Promise((r) => { resolve52A = r; });
+        if (path === '/api/session/interaction/srv-51-new-52-b') return new Promise((r) => { resolve52B = r; });
+        if (path === '/api/session/interaction/srv-51-new-52-c') return new Promise((r) => { resolve52C = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'StaleConflictHero');
+      const p52A = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-51-new-52-a', 'srv-51-new', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-51-new-52-b', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52', stateSeq: 3, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const p52B = submitInteraction({ button: 1, checked: false });
+      // Another client answers B first -> WS clears B and opens C (same operationId).
+      closeAcrobatModal('srv-51-new-52-b', 'srv-51-new', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-51-new-52-c', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52', stateSeq: 4, kind: 'alert', request: { cTitle: 'C', cMsg: 'C' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      // This client's stale reply to B gets 409 interaction_rejected.
+      resolve52B(jsonResp({ error: 'interaction id mismatch (dialog already changed)', code: 'interaction_rejected' }, 409));
+      await p52B;
+      // Now this client answers C and completes creation.
+      const p52C = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-51-new-52-c', 'srv-51-new', { suppressSessionRefresh: true });
+      resolve52C(
+        jsonResp({
+          status: 'ok',
+          sheet: { path: 'StaleConflictHero.pdf', name: 'StaleConflictHero.pdf', is_template: false, size_bytes: 100 },
+          state: { open: true, serverInstanceId: 'srv-51-new', sessionId: 'srv-51-new-52-c', stateSeq: 5, path: 'StaleConflictHero.pdf', revision: 1, fields: [] },
+        }),
+      );
+      await p52C;
+      // Finally A's delayed 202 naming B arrives.
+      resolve52A(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-51-new-52-b', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52', stateSeq: 3, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        }, 202),
+      );
+      await p52A;
+      await flushMicrotasks();
+      assert.equal(appState.sheet && appState.sheet.path, 'StaleConflictHero.pdf');
+      assert.equal(element('banner').textContent, 'Loaded StaleConflictHero.pdf', 'stale interaction_rejected 409 must not overwrite success banner');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), true, 'completed draft must stay closed after delayed A 202');
+      assert.equal(element('tab-play').classList.contains('active'), true, 'same-operation C completion must navigate to Play');
+      // Genuine destination-collision 409 on B must still restore the draft and report the error.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'CollisionHero';
+      let resolve52ColA;
+      let resolve52ColB;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-51-new-52col-a', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52col', stateSeq: 6, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-51-new-52col-a') return new Promise((r) => { resolve52ColA = r; });
+        if (path === '/api/session/interaction/srv-51-new-52col-b') return new Promise((r) => { resolve52ColB = r; });
+        if (path === '/api/session/state') {
+          return jsonResp({ open: true, serverInstanceId: 'srv-51-new', sessionId: 'srv-51-new-52-c', stateSeq: 5, path: 'StaleConflictHero.pdf', revision: 1, fields: [] });
+        }
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'CollisionHero');
+      const p52ColA = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-51-new-52col-a', 'srv-51-new', { suppressSessionRefresh: true });
+      openAcrobatInteraction(
+        { id: 'srv-51-new-52col-b', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52col', stateSeq: 7, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      const p52ColB = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-51-new-52col-b', 'srv-51-new', { suppressSessionRefresh: true });
+      resolve52ColB(jsonResp({ error: 'CollisionHero.pdf already exists', code: 'already_exists' }, 409));
+      await p52ColB;
+      resolve52ColA(
+        jsonResp({
+          status: 'interaction_required',
+          interaction: { id: 'srv-51-new-52col-b', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-52col', stateSeq: 7, kind: 'alert', request: { cTitle: 'B', cMsg: 'B' } },
+        }, 202),
+      );
+      await p52ColA;
+      await flushMicrotasks();
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'genuine destination-collision 409 must restore draft');
+      assert.equal(element('nc-name').value, 'CollisionHero');
+      assert.equal(element('banner').textContent, 'CollisionHero.pdf already exists');
+      closeNewCharModal(false);
+
+      // 53: When the server publishes a created character over WS after clearing the prompt
+      // but the final HTTP interaction reply loses its response (502), reconcile by refreshing
+      // the Library while keeping the draft editable.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'LostReplyHero';
+      let resolve53A;
+      let published53 = false;
+      let libraryFetches53 = 0;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-51-new-53-a', serverInstanceId: 'srv-51-new', operationId: 'srv-51-new-job-53', stateSeq: 8, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-51-new-53-a') return new Promise((r) => { resolve53A = r; });
+        if (path === '/api/sheets') {
+          libraryFetches53 += 1;
+          const chars = published53
+            ? [{ path: 'LostReplyHero.pdf', name: 'LostReplyHero.pdf', is_template: false, size_bytes: 100 }]
+            : [];
+          return jsonResp({ sheets: [...appState.templates, ...chars], templates: appState.templates, characters: chars });
+        }
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'LostReplyHero');
+      assert.equal(libraryFetches53, 1);
+      assert.equal(appState.characters.length, 0);
+      const p53A = submitInteraction({ button: 1, checked: false });
+      // Server finishes publication, clears prompt, and broadcasts new session over WS.
+      published53 = true;
+      closeAcrobatModal('srv-51-new-53-a', 'srv-51-new', { suppressSessionRefresh: true });
+      applySessionState(
+        { open: true, serverInstanceId: 'srv-51-new', sessionId: 'srv-51-new-53-s', stateSeq: 9, path: 'LostReplyHero.pdf', revision: 1, fields: [] },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      // Final HTTP reply gets lost with 502.
+      resolve53A(jsonResp({ error: 'Bad Gateway' }, 502));
+      await p53A;
+      await flushMicrotasks();
+      assert.equal(libraryFetches53, 2, 'ambiguous 502 after cleared create prompt must refresh Library');
+      assert.equal(
+        appState.characters.some((c) => c.path === 'LostReplyHero.pdf'),
+        true,
+        'refreshed Library must include the published character',
+      );
+      assert.equal(appState.sheet && appState.sheet.path, 'LostReplyHero.pdf');
+      assert.equal(element('new-char-modal').classList.contains('hidden'), false, 'draft must stay editable after ambiguous 502');
+      assert.equal(element('nc-name').value, 'LostReplyHero');
       closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');

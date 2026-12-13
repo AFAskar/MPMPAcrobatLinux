@@ -1535,18 +1535,32 @@
       appState.pendingSessionRefreshInstanceId = appState.lastServerInstanceId || nextInst;
     }
     clearPendingSessionRefreshRetryTimer();
+    const samePendingOp = Boolean(
+      pendingStartupCreate &&
+      pendingStartupCreate.operationId &&
+      typeof interaction.operationId === 'string' &&
+      interaction.operationId === pendingStartupCreate.operationId
+    );
     if (appState.activeInteraction) {
       const prevKey = interactionKey(appState.activeInteraction);
       retireInteraction(appState.activeInteraction.id, appState.activeInteraction.serverInstanceId);
       if (
         pendingStartupCreate &&
         pendingStartupCreate.interactionKey === prevKey &&
-        !inFlightSubmitKeys.has(prevKey)
+        !inFlightSubmitKeys.has(prevKey) &&
+        !samePendingOp
       ) {
         clearPendingStartupCreate();
       }
     }
     appState.activeInteraction = interaction;
+    if (
+      samePendingOp &&
+      pendingStartupCreate.modalInstance === activeNewCharModalInstance &&
+      pendingStartupCreate.draftSeq === newCharDraftSeq
+    ) {
+      pendingStartupCreate.interactionKey = interactionKey(interaction);
+    }
     if (nextSeq !== null && nextSeq > appState.lastInteractionSeq) {
       appState.lastInteractionSeq = nextSeq;
     }
@@ -1947,7 +1961,7 @@
       const matchesPending = !clearedKey || pendingStartupCreate.interactionKey === clearedKey;
       const pendingInFlight =
         hadMatchingInFlight ||
-        inFlightSubmitKeys.has(pendingStartupCreate.interactionKey) ||
+        hasInFlightSubmitFor(pendingStartupCreate) ||
         appState.inFlightInteractionKey === pendingStartupCreate.interactionKey;
       if (matchesPending && !pendingInFlight) {
         clearPendingStartupCreate();
@@ -1980,10 +1994,13 @@
     const interId = inter.id;
     const interServerId = inter.serverInstanceId || appState.lastServerInstanceId || '';
     const interKey = interactionKey({ id: interId, serverInstanceId: interServerId });
+    const interOpId =
+      typeof inter.operationId === 'string' && inter.operationId ? inter.operationId : null;
     appState.suppressNextBlurSubmit = false;
     if (appState.inFlightInteractionKey === interKey || inFlightSubmitKeys.has(interKey)) return;
     appState.inFlightInteractionKey = interKey;
-    inFlightSubmitKeys.add(interKey);
+    inFlightSubmitKeys.set(interKey, interOpId);
+    let sawAmbiguousTransport = false;
     const wasUnopened = !appState.sheet || !appState.sheet.open;
     const prevSessionId = appState.sheet?.sessionId || null;
     const getOwnedStartupCreate = () =>
@@ -2100,11 +2117,15 @@
       const isAmbiguousTransport =
         !err || !err.status || [401, 408, 502, 503, 504].includes(err.status);
       if (isAmbiguousTransport) {
+        sawAmbiguousTransport = true;
         if (!stillActive && ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           clearPendingStartupCreate();
           if (!appState.activeInteraction) {
             restoreSuspendedNewCharModal();
           }
+          // The server may have published the character before the HTTP reply was
+          // lost; refresh the Library while keeping the draft editable.
+          void refreshLibrary();
         } else if (!stillActive && pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
           recentSubmitOutcomes.set(interKey, { kind: 'done' });
         }
@@ -2113,9 +2134,24 @@
         }
         return;
       }
+      const isInteractionRejected = Boolean(
+        err.status === 409 && err.data && err.data.code === 'interaction_rejected',
+      );
       const hadPendingCreate = Boolean(
         ownedStartupCreate && pendingStartupCreate === ownedStartupCreate,
       );
+      if (isInteractionRejected) {
+        closeAcrobatModal(interId, interServerId, { suppressSessionRefresh: true });
+        if (!appState.activeInteraction) {
+          if (!triggerPendingSessionRefresh()) {
+            refreshSession();
+          }
+        }
+        if (stillActive) {
+          showBanner(err.message, 'err');
+        }
+        return;
+      }
       if (hadPendingCreate) {
         clearPendingStartupCreate();
       } else if (pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
@@ -2135,11 +2171,32 @@
         }
         showBanner(err.message, 'err');
       } else if (hadPendingCreate) {
-        restoreSuspendedNewCharModal();
+        if (!appState.activeInteraction) {
+          restoreSuspendedNewCharModal();
+        }
         showBanner(err.message, 'err');
       }
     } finally {
       inFlightSubmitKeys.delete(interKey);
+      if (
+        interOpId &&
+        pendingStartupCreate &&
+        pendingStartupCreate.operationId === interOpId
+      ) {
+        const activeMatchesOp = Boolean(
+          appState.activeInteraction &&
+          appState.activeInteraction.operationId === pendingStartupCreate.operationId,
+        );
+        if (!activeMatchesOp && !hasInFlightSubmitFor(pendingStartupCreate)) {
+          clearPendingStartupCreate();
+          if (!appState.activeInteraction) {
+            restoreSuspendedNewCharModal();
+          }
+          if (sawAmbiguousTransport) {
+            void refreshLibrary();
+          }
+        }
+      }
     }
   }
 
@@ -2216,10 +2273,21 @@
   let activeNewCharModalInstance = null;
   let suspendedNewCharModalInstance = null;
   // Single operation record binding a client-initiated startup-create flow to
-  // its originating modal instance, draft revision, and active interaction key.
+  // its originating modal instance, draft revision, active interaction key, and
+  // server-scoped operation identity.
   let pendingStartupCreate = null;
-  const inFlightSubmitKeys = new Set();
+  const inFlightSubmitKeys = new Map();
   const recentSubmitOutcomes = new Map();
+  function hasInFlightSubmitFor(pending) {
+    if (!pending) return false;
+    if (inFlightSubmitKeys.has(pending.interactionKey)) return true;
+    if (pending.operationId) {
+      for (const opId of inFlightSubmitKeys.values()) {
+        if (opId === pending.operationId) return true;
+      }
+    }
+    return false;
+  }
   function clearPendingStartupCreate() {
     pendingStartupCreate = null;
     recentSubmitOutcomes.clear();
@@ -2387,6 +2455,10 @@
           modalInstance,
           draftSeq: submittedDraftSeq,
           interactionKey: interactionKey(res.interaction),
+          operationId:
+            typeof res.interaction.operationId === 'string' && res.interaction.operationId
+              ? res.interaction.operationId
+              : null,
         };
       }
       const createdSessionRef = res && res.state && res.state.open

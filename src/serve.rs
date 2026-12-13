@@ -306,6 +306,8 @@ pub struct PublicInteraction {
     pub id: String,
     #[serde(rename = "serverInstanceId", default)]
     pub server_instance_id: String,
+    #[serde(rename = "operationId", default)]
+    pub operation_id: String,
     #[serde(rename = "stateSeq", default)]
     pub state_seq: u64,
     pub kind: String,
@@ -456,6 +458,7 @@ impl InteractionBridge {
         let public = PublicInteraction {
             id,
             server_instance_id: self.server_instance_id.clone(),
+            operation_id: format!("{}-job-{}", self.server_instance_id, job_id),
             state_seq: self.next_state_seq(),
             kind: kind.to_owned(),
             request: request.clone(),
@@ -3431,7 +3434,16 @@ async fn handle_interaction_reply(
     let mut int_rx = state.interaction_rx.clone();
     let (job_id, done_rx) = match state.bridge.respond(&id, reply) {
         Ok(pair) => pair,
-        Err(e) => return err_response(StatusCode::CONFLICT, format!("{e:#}")),
+        Err(e) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("{e:#}"),
+                    "code": "interaction_rejected",
+                })),
+            )
+                .into_response();
+        }
     };
     state
         .await_job_or_interaction(done_rx, &mut int_rx, job_id, None, Some(&id))
@@ -4470,6 +4482,11 @@ mod tests {
         assert_eq!(open_blocked_st, StatusCode::CONFLICT);
         assert_eq!(open_blocked["status"], "interaction_required");
         assert_eq!(open_blocked["interaction"]["id"], step1_id);
+        let step1_op_id = open_blocked["interaction"]["operationId"]
+            .as_str()
+            .expect("interaction must expose server-scoped operationId")
+            .to_owned();
+        assert!(!step1_op_id.is_empty());
 
         // Explicitly cancelling Step 1 advances to the cascading 'Confirm Cancel' alert.
         let (cancel1_st, cancel1) = post_json(
@@ -4480,7 +4497,21 @@ mod tests {
         .await;
         assert_eq!(cancel1_st, StatusCode::ACCEPTED);
         assert_eq!(cancel1["interaction"]["kind"], "alert");
+        assert_eq!(
+            cancel1["interaction"]["operationId"], step1_op_id,
+            "chained prompts from the same worker job must share operationId"
+        );
         let alert_id = cancel1["interaction"]["id"].as_str().unwrap().to_owned();
+
+        // A stale reply to the already-replaced Step 1 returns 409 interaction_rejected.
+        let (stale_st, stale_body) = post_json(
+            &app,
+            &format!("/api/session/interaction/{step1_id}"),
+            json!({"result": "ok", "values": {}}),
+        )
+        .await;
+        assert_eq!(stale_st, StatusCode::CONFLICT);
+        assert_eq!(stale_body["code"], "interaction_rejected");
 
         // Sheet switch is still blocked while the cascading alert is active.
         let (open_blocked2_st, open_blocked2) =
@@ -4661,16 +4692,14 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            post_json(
-                &app,
-                "/api/session/interaction/int-99999",
-                json!({"result": "ok"}),
-            )
-            .await
-            .0,
-            StatusCode::CONFLICT
-        );
+        let (missing_int_st, missing_int_body) = post_json(
+            &app,
+            "/api/session/interaction/int-99999",
+            json!({"result": "ok"}),
+        )
+        .await;
+        assert_eq!(missing_int_st, StatusCode::CONFLICT);
+        assert_eq!(missing_int_body["code"], "interaction_rejected");
         assert_eq!(
             get_json(&app, "/api/sheets/..%2F..%2Fetc%2Fpasswd.pdf/download")
                 .await
