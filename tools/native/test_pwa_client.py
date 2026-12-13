@@ -3731,7 +3731,10 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('banner').textContent, 'Reversed B failed');
       closeNewCharModal(false);
 
-      // 48e: Reversed B 200 res.sheet BEFORE A's delayed 202 arrives must close draft (not reopen).
+      // 48e: Reversed B 200 res.sheet BEFORE A's delayed 202 arrives must close draft AND
+      // perform guarded Play navigation + focus when starting in Library.
+      element('tab-play').classList.remove('active');
+      element('tab-library').classList.add('active');
       openNewCharModal('templates/MPMB-2024-Blank.pdf');
       element('nc-name').value = 'ChainRevOk';
       let resolveRevOkA;
@@ -3778,6 +3781,12 @@ PWA_HARNESS = textwrap.dedent(
         true,
         'reversed B 200 before A 202 must close completed draft instead of reopening it',
       );
+      assert.equal(
+        element('tab-play').classList.contains('active'),
+        true,
+        'reversed B 200 completion must switch from Library to Play once ownership resolves',
+      );
+      assert.equal(context.document.activeElement, element('btn-classes'));
 
       // 50: Ambiguous transport failure (HTTP 502) for A while replacement prompt B is visible
       // retires obsolete ownership of A so clearing B restores the draft instead of stranding it.
@@ -3814,6 +3823,41 @@ PWA_HARNESS = textwrap.dedent(
         'clearing B after A received 502 must restore suspended draft',
       );
       assert.equal(element('nc-name').value, 'Transport502Draft');
+      closeNewCharModal(false);
+
+      // 51: Server restart adopting a new instance without a prompt after WS cleared A
+      // restores the suspended draft instead of stranding it hidden when A later returns 502.
+      openNewCharModal('templates/MPMB-2024-Blank.pdf');
+      element('nc-name').value = 'RestartDraft';
+      let resolveRestartA;
+      fetchHandler = async (path) => {
+        if (path === '/api/sheets/new') {
+          return jsonResp({
+            status: 'interaction_required',
+            interaction: { id: 'srv-43-b-rst-a', serverInstanceId: 'srv-43-b', stateSeq: 41, kind: 'alert', request: { cTitle: 'A', cMsg: 'A' } },
+          }, 202);
+        }
+        if (path === '/api/session/interaction/srv-43-b-rst-a') return new Promise((r) => { resolveRestartA = r; });
+        if (path === '/api/sheets') return jsonResp({ sheets: appState.templates, templates: appState.templates, characters: [] });
+        return jsonResp({ status: 'ok' });
+      };
+      await createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'RestartDraft');
+      const pRstA = submitInteraction({ button: 1, checked: false });
+      closeAcrobatModal('srv-43-b-rst-a', 'srv-43-b', { suppressSessionRefresh: true });
+      // Server restarts to srv-51-new with no active prompt; A later returns 502.
+      applySessionState(
+        { open: false, serverInstanceId: 'srv-51-new', stateSeq: 1 },
+        { allowAdoptNewInstance: true, fromWs: true },
+      );
+      resolveRestartA(jsonResp({ error: 'Bad Gateway' }, 502));
+      await pRstA;
+      await flushMicrotasks();
+      assert.equal(
+        element('new-char-modal').classList.contains('hidden'),
+        false,
+        'server restart without prompt must restore suspended draft instead of stranding it',
+      );
+      assert.equal(element('nc-name').value, 'RestartDraft');
       closeNewCharModal(false);
 
       console.log('PWA_CLIENT_REGRESSIONS_OK');

@@ -501,7 +501,10 @@
       : null;
   }
 
-  function adoptServerInstance(inst, { allowAdoptNewInstance = true, fromWs = false } = {}) {
+  function adoptServerInstance(
+    inst,
+    { allowAdoptNewInstance = true, fromWs = false, openingInteraction = false } = {},
+  ) {
     if (typeof inst !== 'string' || !inst) return true;
     if (appState.retiredServerInstanceIds.has(inst)) {
       return false;
@@ -543,6 +546,9 @@
         closeAcrobatModal(null, null, { suppressSessionRefresh: true });
       }
     }
+    if (switchingInstance && !openingInteraction && !appState.activeInteraction) {
+      restoreSuspendedNewCharModal();
+    }
     appState.lastServerInstanceId = inst;
     if (fromWs) {
       appState.authoritativeEpoch += 1;
@@ -575,7 +581,13 @@
       typeof state.serverInstanceId === 'string' && state.serverInstanceId
         ? state.serverInstanceId
         : '';
-    if (!adoptServerInstance(nextServerInst, { allowAdoptNewInstance, fromWs })) {
+    if (
+      !adoptServerInstance(nextServerInst, {
+        allowAdoptNewInstance,
+        fromWs,
+        openingInteraction: Boolean(state.activeInteraction),
+      })
+    ) {
       return false;
     }
     if (state.busy && !state.path) {
@@ -1499,7 +1511,7 @@
     // Adopt the interaction's server instance consistently so an authoritative WS
     // interaction from a new server retires the previous server before any delayed
     // state response from the old server can arrive and retire the new one.
-    if (!adoptServerInstance(nextInst, { allowAdoptNewInstance, fromWs })) {
+    if (!adoptServerInstance(nextInst, { allowAdoptNewInstance, fromWs, openingInteraction: true })) {
       return false;
     }
     if (!appState.sheet && (appState.lastServerInstanceId || nextInst)) {
@@ -1976,7 +1988,7 @@
       if (res.status === 'interaction_required' && res.interaction) {
         retireInteraction(interId, interServerId);
         const nextKey = interactionKey(res.interaction);
-        const openedNext = openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
+        openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
         inFlightSubmitKeys.delete(interKey);
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           let curKey = nextKey;
@@ -1990,6 +2002,19 @@
             clearPendingStartupCreate();
             if (settled.kind === 'create_ok') {
               closeNewCharModal(false, ownedStartupCreate.modalInstance);
+              if (
+                settled.state &&
+                matchesConfirmedSession(settled.state) &&
+                activeNewCharModalInstance === null &&
+                !appState.activeInteraction
+              ) {
+                appState.page = 0;
+                switchTab('play');
+                const destFocus = $('btn-classes');
+                if (destFocus && !isAuthModalOpen() && typeof destFocus.focus === 'function') {
+                  destFocus.focus();
+                }
+              }
             } else {
               if (settled.kind === 'error' && settled.message) {
                 showBanner(settled.message, 'err');
@@ -2005,7 +2030,7 @@
             const activeMatches =
               appState.activeInteraction &&
               interactionKey(appState.activeInteraction) === curKey;
-            if ((openedNext && activeMatches) || activeMatches || inFlightSubmitKeys.has(curKey)) {
+            if (activeMatches || inFlightSubmitKeys.has(curKey)) {
               pendingStartupCreate.interactionKey = curKey;
             } else {
               clearPendingStartupCreate();
@@ -2025,18 +2050,27 @@
           res.state.open &&
           (wasUnopened || (res.state.sessionId && res.state.sessionId !== prevSessionId))
         );
+        const recordUnownedOutcome = Boolean(
+          !(ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) &&
+          pendingStartupCreate &&
+          pendingStartupCreate.interactionKey !== interKey
+        );
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           clearPendingStartupCreate();
           if (isCreateResult) {
             closeNewCharModal(false, ownedStartupCreate.modalInstance);
           }
-        } else if (pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
-          recentSubmitOutcomes.set(interKey, { kind: isCreateResult ? 'create_ok' : 'done' });
         }
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: Boolean(res && res.state),
         });
         const stateApplied = Boolean(res.state && applyHttpSessionState(res.state));
+        if (recordUnownedOutcome && pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
+          recentSubmitOutcomes.set(interKey, {
+            kind: isCreateResult ? 'create_ok' : 'done',
+            state: stateApplied && switchedToNewSession ? res.state : null,
+          });
+        }
         if (stateApplied && switchedToNewSession) {
           showBanner(`Loaded ${res.state.path}`, 'ok', 2500);
           if (activeNewCharModalInstance === null && !appState.activeInteraction) {
