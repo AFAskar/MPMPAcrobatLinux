@@ -479,8 +479,9 @@
 
   function isMeleeAttack(attack) {
     const r = String(attack?.range ?? '').trim().toLowerCase();
-    if (!r || r.includes('ranged') || r.includes('touch') || r.includes('/')) return false;
+    if (!r || r.includes('ranged') || r.includes('touch')) return false;
     if (r.includes('melee') || r.includes('reach')) return true;
+    if (r.includes('/')) return false;
     const m = r.match(/\d+/);
     if (m) {
       const dist = parseInt(m[0], 10);
@@ -492,7 +493,7 @@
   function isStrMeleeAttack(attack) {
     if (!isMeleeAttack(attack)) return false;
     const ab = String(attack?.ability ?? '').trim().toLowerCase();
-    return !ab || ab === '0' || ab === '1' || ab.startsWith('str') || ab === 'auto';
+    return ab === '1' || ab.startsWith('str');
   }
 
   function rollStrike(attack, label, prefs, extraSources, conditions) {

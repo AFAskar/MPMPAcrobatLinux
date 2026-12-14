@@ -925,11 +925,7 @@
       minus.addEventListener('click', () => {
         const target = currentSessionRef();
         if (!target) return;
-        enqueueStep(target, (ref) => {
-          const latest = (appState.sheet?.resources || []).find((x) => x.usedField === r.usedField);
-          const curUsed = parseInt((latest ? latest.used : r.used) || '0', 10) || 0;
-          return editField(r.usedField, String(Math.max(0, curUsed - 1)), 'user', ref);
-        });
+        enqueueStep(target, (ref) => adjustField({ field: r.usedField, delta: -1, min: 0 }, ref));
       });
       const plus = document.createElement('button');
       plus.type = 'button';
@@ -938,11 +934,12 @@
       plus.addEventListener('click', () => {
         const target = currentSessionRef();
         if (!target) return;
-        enqueueStep(target, (ref) => {
-          const latest = (appState.sheet?.resources || []).find((x) => x.usedField === r.usedField);
-          const curUsed = parseInt((latest ? latest.used : r.used) || '0', 10) || 0;
-          return editField(r.usedField, String(curUsed + 1), 'user', ref);
-        });
+        enqueueStep(target, (ref) => adjustField({
+          field: r.usedField,
+          delta: 1,
+          min: 0,
+          maxField: r.id ? `Limited Feature Max Usages ${r.id}` : undefined,
+        }, ref));
       });
       ctrls.appendChild(minus);
       ctrls.appendChild(plus);
@@ -991,24 +988,22 @@
       const delta = parseInt(btn.dataset.hpDelta, 10);
       const target = currentSessionRef();
       if (!target) return;
-      enqueueStep(target, (ref) => {
-        if (!appState.sheet || !appState.sheet.open) return;
-        const v = appState.sheet.vitals || {};
-        const cur = parseInt(v.hpCurrent, 10);
-        const max = parseInt(v.hpMax, 10);
-        const base = isNaN(cur) ? (isNaN(max) ? 0 : max) : cur;
-        const next = Math.max(0, base + delta);
-        return editField('HP Current', String(next), 'user', ref);
-      });
+      enqueueStep(target, (ref) => adjustField({
+        field: 'HP Current',
+        delta,
+        min: 0,
+        maxField: 'HP Max',
+        blankDefaultFromField: 'HP Max',
+      }, ref));
     });
   });
   $('btn-hp-full').addEventListener('click', () => {
     const target = currentSessionRef();
     if (!target) return;
-    enqueueStep(target, (ref) => {
-      const max = appState.sheet?.vitals?.hpMax;
-      if (max) return editField('HP Current', String(max), 'user', ref);
-    });
+    enqueueStep(target, (ref) => adjustField({
+      field: 'HP Current',
+      copyFromField: 'HP Max',
+    }, ref));
   });
   $('btn-hp-edit').addEventListener('click', () => openFieldEditorByName('HP Current'));
   $('btn-hp-temp').addEventListener('click', () => openFieldEditorByName('HP Temp'));

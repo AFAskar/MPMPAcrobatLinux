@@ -401,11 +401,14 @@ impl SheetAttack {
 
     pub fn is_melee(&self) -> bool {
         let r = self.range.trim().to_ascii_lowercase();
-        if r.is_empty() || r.contains("ranged") || r.contains("touch") || r.contains('/') {
+        if r.is_empty() || r.contains("ranged") || r.contains("touch") {
             return false;
         }
         if r.contains("melee") || r.contains("reach") {
             return true;
+        }
+        if r.contains('/') {
+            return false;
         }
         let mut num = String::new();
         for ch in r.chars() {
@@ -426,8 +429,8 @@ impl SheetAttack {
             return false;
         }
         let ab = self.ability.trim().to_ascii_lowercase();
-        // MPMB Attack.N.Mod uses 1=Str, 2=Dex, 3=Con, 4=Int, 5=Wis, 6=Cha (or empty/0/auto)
-        ab.is_empty() || ab == "0" || ab == "1" || ab.starts_with("str") || ab == "auto"
+        // MPMB Attack.N.Mod uses 1=Str (0=none, 2=Dex, 3=Con, 4=Int, 5=Wis, 6=Cha)
+        ab == "1" || ab.starts_with("str")
     }
 
     pub fn normalized_damage_type(&self) -> String {
@@ -670,18 +673,16 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
           var fname=__host.names[ni];
           if(fname.indexOf(needle)===0){
             var bf=__host.fields[fname];
-            if(!bf)continue;
-            var ch=gb(fname);
-            var addedForField=false;
-            if(bf._widgets && bf._widgets.length>0){
-              for(var wi=0;wi<bf._widgets.length;wi++){
-                var w=bf._widgets[wi];
-                if(typeof w.page!=='number' || w.page<0)continue;
-                var wf=w.flags===undefined?4:w.flags;
-                if((wf&2) || (wf&32))continue;
-                found.push({field:fname,widgetIndex:wi,checked:ch});
-                if(ch && !addedForField){used++;addedForField=true;}
-              }
+            if(!bf || !bf._widgets || bf._widgets.length===0)continue;
+            for(var wi=0;wi<bf._widgets.length;wi++){
+              var w=bf._widgets[wi];
+              if(typeof w.page!=='number' || w.page<0)continue;
+              var wf=w.flags===undefined?4:w.flags;
+              if((wf&2) || (wf&32))continue;
+              var wChecked=typeof bf.isBoxChecked==='function'?(bf.isBoxChecked(wi)===1):gb(fname);
+              found.push({field:fname,widgetIndex:wi,checked:wChecked});
+              if(wChecked)used++;
+              break;
             }
           }
         }
@@ -2163,9 +2164,43 @@ mod tests {
             "PC Raging must not add damage to companion"
         );
 
-        // DEX melee attack, Ranged, Touch, and empty-range attacks must NOT receive STR-melee Reckless/Raging
+        // Thrown STR melee weapon ("Melee, 20/60 ft", ability "1") MUST receive Reckless + Raging
+        let javelin = SheetAttack {
+            key: "pc:2".into(),
+            index: 2,
+            name: "Javelin".into(),
+            to_hit: "+7".into(),
+            damage: "1d6 + 4".into(),
+            damage_type: "Piercing".into(),
+            range: "Melee, 20/60 ft".into(),
+            description: String::new(),
+            ability: "1".into(),
+        };
+        let mut rng_jav = seq_rng(vec![9, 16, 4]);
+        let jav_res = roll_strike_with_rng(
+            &javelin,
+            "Javelin".into(),
+            &AttackRollPrefs::default(),
+            &[],
+            &conds,
+            &mut rng_jav,
+        )
+        .unwrap();
+        assert_eq!(
+            jav_res.d20_rolls.len(),
+            2,
+            "STR Melee, 20/60 ft must get Reckless"
+        );
+        assert_eq!(
+            jav_res.total_damage, 10,
+            "STR Melee, 20/60 ft must get Raging (+2)"
+        );
+
+        // DEX melee, blank/0 ability, Ranged, Touch, and empty-range attacks must NOT receive STR-melee Reckless/Raging
         for (name, range, ability) in [
             ("Rapier", "5 ft", "2"),
+            ("UnsetMod", "Melee", ""),
+            ("ZeroMod", "Melee", "0"),
             ("Longbow", "150/600", "2"),
             ("Sling", "Ranged", "2"),
             ("Shocking Grasp", "Touch", "4"),
@@ -2530,23 +2565,36 @@ mod tests {
             "V" => Object::Name(b"Off".to_vec()),
             "F" => 2,
         });
-        // Inactive template checkbox (not on any active page -> widget page == -1) checked Yes
-        let inactive_tmpl_slot = doc.add_object(dictionary! {
-            "FT" => "Btn",
-            "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.mid".to_vec(), StringFormat::Literal),
-            "V" => Object::Name(b"Yes".to_vec()),
-            "F" => 4,
-            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
-        });
-        let vis_slot_1 = doc.add_object(dictionary! {
+        // Genuine multi-widget /Kids slot field:
+        //   widget 0: inactive template widget (Subtype /Widget, NOT in page /Annots -> page == -1, export "Inactive")
+        //   widget 1: active page widget (in page /Annots -> page == 0, export "Yes")
+        // Field /V is /Inactive so widget 0 is selected, while active widget 1 is UNCHECKED.
+        let multi_slot_parent = doc.new_object_id();
+        let multi_kid_inactive = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
-            "FT" => "Btn",
-            "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.top1".to_vec(), StringFormat::Literal),
-            "V" => Object::Name(b"Yes".to_vec()),
+            "Parent" => multi_slot_parent,
+            "F" => 4,
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "AP" => dictionary! { "N" => dictionary! { "Inactive" => dictionary! {}, "Off" => dictionary! {} } },
+        });
+        let multi_kid_active = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => multi_slot_parent,
             "F" => 4,
             "Rect" => vec![10.into(), 10.into(), 20.into(), 20.into()],
+            "AP" => dictionary! { "N" => dictionary! { "Yes" => dictionary! {}, "Off" => dictionary! {} } },
         });
+        doc.objects.insert(
+            multi_slot_parent,
+            Object::Dictionary(dictionary! {
+                "FT" => "Btn",
+                "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.top1".to_vec(), StringFormat::Literal),
+                "V" => Object::Name(b"Inactive".to_vec()),
+                "Kids" => vec![multi_kid_inactive.into(), multi_kid_active.into()],
+            }),
+        );
         let vis_slot_2 = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
@@ -2556,14 +2604,13 @@ mod tests {
             "F" => 4,
             "Rect" => vec![20.into(), 10.into(), 30.into(), 20.into()],
         });
-        page_annots.push(vis_slot_1.into());
+        page_annots.push(multi_kid_active.into());
         page_annots.push(vis_slot_2.into());
         if let Ok(Object::Dictionary(ref mut pdict)) = doc.get_object_mut(page_id) {
             pdict.set("Annots", Object::Array(page_annots));
         }
         field_refs.push(hidden_slot.into());
-        field_refs.push(inactive_tmpl_slot.into());
-        field_refs.push(vis_slot_1.into());
+        field_refs.push(multi_slot_parent.into());
         field_refs.push(vis_slot_2.into());
         let acro_id = doc.add_object(dictionary! { "Fields" => field_refs });
         let catalog_id = doc.add_object(dictionary! {
@@ -2595,11 +2642,29 @@ mod tests {
         assert_eq!(snap.companions[0].attacks.len(), 1);
         assert_eq!(snap.companions[0].attacks[0].name, "Claw");
         assert_eq!(snap.spell_slots.len(), 1);
-        assert_eq!(snap.spell_slots[0].used, 1);
+        assert_eq!(
+            snap.spell_slots[0].used, 0,
+            "inactive widget export must not count as active slot used"
+        );
         assert_eq!(snap.spell_slots[0].boxes.len(), 2);
-        assert!(snap.spell_slots[0]
+        let top_box = snap.spell_slots[0]
             .boxes
             .iter()
-            .all(|b| b.field.starts_with("P2.SSfront.")));
+            .find(|b| b.field.ends_with(".top1"))
+            .unwrap();
+        assert_eq!(top_box.widget_index, 1);
+        assert!(!top_box.checked);
+
+        // Activate widget 1 explicitly -> active widget becomes checked and used == 1
+        rt.eval("__host.activate('P2.SSfront.SpellSlots.Checkboxes.lvl1.top1', 1, {})")
+            .unwrap();
+        let snap_after = CombatSheetSnapshot::fetch(&rt);
+        assert_eq!(snap_after.spell_slots[0].used, 1);
+        let top_box_after = snap_after.spell_slots[0]
+            .boxes
+            .iter()
+            .find(|b| b.field.ends_with(".top1"))
+            .unwrap();
+        assert!(top_box_after.checked);
     }
 }

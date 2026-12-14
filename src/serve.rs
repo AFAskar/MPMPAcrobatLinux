@@ -155,18 +155,16 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
           var fname=__host.names[ni];
           if(fname.indexOf(needle)===0){
             var bf=__host.fields[fname];
-            if(!bf)continue;
-            var ch=gb(fname);
-            var addedForField=false;
-            if(bf._widgets && bf._widgets.length>0){
-              for(var wi=0;wi<bf._widgets.length;wi++){
-                var w=bf._widgets[wi];
-                if(typeof w.page!=='number' || w.page<0)continue;
-                var wf=w.flags===undefined?4:w.flags;
-                if((wf&2) || (wf&32))continue;
-                found.push({field:fname,widgetIndex:wi,checked:ch});
-                if(ch && !addedForField){used++;addedForField=true;}
-              }
+            if(!bf || !bf._widgets || bf._widgets.length===0)continue;
+            for(var wi=0;wi<bf._widgets.length;wi++){
+              var w=bf._widgets[wi];
+              if(typeof w.page!=='number' || w.page<0)continue;
+              var wf=w.flags===undefined?4:w.flags;
+              if((wf&2) || (wf&32))continue;
+              var wChecked=typeof bf.isBoxChecked==='function'?(bf.isBoxChecked(wi)===1):gb(fname);
+              found.push({field:fname,widgetIndex:wi,checked:wChecked});
+              if(wChecked)used++;
+              break;
             }
           }
         }
@@ -9565,6 +9563,14 @@ mod tests {
         assert!(state.get("companions").and_then(|v| v.as_array()).is_some());
 
         // Atomic /api/session/adjust: sequential deltas never lose updates, and non-numeric fields fail cleanly
+        let (st_before, before_field) = get_json(&app, "/api/session/field?name=Str").await;
+        assert_eq!(st_before, StatusCode::OK);
+        let start_str: i32 = before_field["value"]
+            .as_str()
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0);
         let (st_adj1, b1) = post_json(
             &app,
             "/api/session/adjust",
@@ -9579,7 +9585,14 @@ mod tests {
         )
         .await;
         assert_eq!(st_adj2, StatusCode::OK, "second adjust failed: {b2}");
-        // PC Name is non-numeric ("Hero") -> must reject instead of clobbering with 0
+        let (st_after, after_field) = get_json(&app, "/api/session/field?name=Str").await;
+        assert_eq!(st_after, StatusCode::OK);
+        assert_eq!(
+            after_field["value"].as_str().unwrap_or("").trim(),
+            (start_str + 1).to_string(),
+            "sequential atomic adjusts must accumulate to start+2-1"
+        );
+        // PC Name is non-numeric -> must reject instead of clobbering with 0
         let (st_bad, _) = post_json(
             &app,
             "/api/session/adjust",
