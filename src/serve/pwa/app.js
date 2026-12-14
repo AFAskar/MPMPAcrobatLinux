@@ -2886,7 +2886,10 @@
         const ok = await editField(next.field, String(next.value), 'user', ref);
         if (!ok) {
           try {
-            await refreshSession();
+            const refreshed = await refreshSession();
+            if (!refreshed || refreshed.ok === false) {
+              combatDeltaQueueEpoch += 1;
+            }
           } catch (_) {
             combatDeltaQueueEpoch += 1;
           }

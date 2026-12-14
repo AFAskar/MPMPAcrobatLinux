@@ -223,8 +223,10 @@
     const damage = typeof c.damage === 'string' ? c.damage.trim().slice(0, 120) : '';
     try { if (toHit) parseFormula(toHit); } catch (_) { return null; }
     try { if (damage) parseFormula(damage); } catch (_) { return null; }
+    const id = typeof c.id === 'string' && c.id ? c.id.slice(0, 120) : uid();
+    const meleeOnly = typeof c.meleeOnly === 'boolean' ? c.meleeOnly : (id === 'reckless' || id === 'raging');
     return {
-      id: typeof c.id === 'string' && c.id ? c.id.slice(0, 120) : uid(),
+      id,
       name,
       active: c.active === true,
       effect,
@@ -236,7 +238,7 @@
       actorScope: typeof c.actorScope === 'string' && c.actorScope ? c.actorScope.slice(0, 60) : 'pc',
       appliesToSaves: c.appliesToSaves === true,
       appliesToChecks: c.appliesToChecks === true,
-      meleeOnly: c.meleeOnly === true,
+      meleeOnly,
       note: typeof c.note === 'string' ? c.note.slice(0, 500) : '',
     };
   }
