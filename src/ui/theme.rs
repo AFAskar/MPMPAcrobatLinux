@@ -252,24 +252,55 @@ pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Respo
     )
 }
 
-// Keep document-supplied hues recognizable on either sidebar background.
-pub fn bookmark_color(dark: bool, color: Color32) -> Color32 {
-    let brightness = color.intensity();
-    if dark && brightness < 0.65 {
-        color.lerp_to_gamma(Color32::WHITE, (0.65 - brightness) / (1. - brightness))
-    } else if !dark && brightness > 0.38 {
-        color.lerp_to_gamma(Color32::BLACK, (brightness - 0.38) / brightness)
-    } else {
-        color
+// Bookmark colors come from the PDF. Compare linear sRGB luminance against
+// the actual sidebar surface, preserving colors that already have enough contrast.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    fn luminance(color: Color32) -> f32 {
+        let rgb = egui::Rgba::from(color);
+        0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
     }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn bookmark_color(background: Color32, color: Color32) -> Color32 {
+    if contrast(background, color) >= 4.5 {
+        return color;
+    }
+    let target = if contrast(background, Color32::WHITE) > contrast(background, Color32::BLACK) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..8 {
+        let mid = (low + high) / 2.;
+        if contrast(background, color.lerp_to_gamma(target, mid)) >= 4.5 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    color.lerp_to_gamma(target, high)
 }
 
 #[test]
 fn bookmark_hues_remain_visible_in_both_themes() {
-    for color in [Color32::BLUE, Color32::RED, Color32::YELLOW, Color32::WHITE] {
-        assert!(bookmark_color(true, color).intensity() >= 0.64);
-        assert!(bookmark_color(false, color).intensity() <= 0.39);
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let bg = Palette::for_mode(mode).panel_bg;
+        for color in [
+            Color32::BLUE,
+            Color32::RED,
+            Color32::YELLOW,
+            Color32::WHITE,
+            Color32::BLACK,
+            Color32::GREEN,
+        ] {
+            let adjusted = bookmark_color(bg, color);
+            assert!(contrast(bg, adjusted) >= 4.5, "{mode:?} {color:?}");
+            if contrast(bg, color) >= 4.5 {
+                assert_eq!(adjusted, color);
+            }
+        }
     }
-    assert_eq!(bookmark_color(true, Color32::YELLOW), Color32::YELLOW);
-    assert_eq!(bookmark_color(false, Color32::BLUE), Color32::BLUE);
 }

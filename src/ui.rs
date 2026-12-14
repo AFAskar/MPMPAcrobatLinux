@@ -788,7 +788,7 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
                         (color[index].as_f64().unwrap_or(0.).clamp(0., 1.) * 255.).round() as u8
                     };
                     text = text.color(theme::bookmark_color(
-                        ui.visuals().dark_mode,
+                        ui.visuals().panel_fill,
                         egui::Color32::from_rgb(component(1), component(2), component(3)),
                     ));
                 }
