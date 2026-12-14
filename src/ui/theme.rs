@@ -70,12 +70,12 @@ impl Palette {
                 toolbar_bg: Color32::from_rgb(31, 36, 46),
                 card_bg: Color32::from_rgb(36, 42, 54),
                 card_stroke: Color32::from_rgb(56, 65, 82),
-                accent: Color32::from_rgb(218, 160, 62),
+                accent: Color32::from_rgb(242, 183, 86),
                 accent_text: Color32::from_rgb(20, 22, 26),
-                accent_soft: Color32::from_rgba_unmultiplied(218, 160, 62, 34),
+                accent_soft: Color32::from_rgba_unmultiplied(242, 183, 86, 34),
                 text_primary: Color32::from_rgb(236, 240, 246),
                 text_secondary: Color32::from_rgb(176, 185, 200),
-                text_muted: Color32::from_rgb(122, 132, 148),
+                text_muted: Color32::from_rgb(155, 167, 186),
                 ok: Color32::from_rgb(74, 210, 142),
                 ok_bg: Color32::from_rgba_unmultiplied(74, 210, 142, 28),
                 warn: Color32::from_rgb(240, 178, 72),
@@ -83,8 +83,8 @@ impl Palette {
                 err: Color32::from_rgb(238, 102, 102),
                 err_bg: Color32::from_rgba_unmultiplied(238, 102, 102, 32),
                 ro_badge_bg: Color32::from_rgb(52, 58, 72),
-                widget_hover_fill: Color32::from_rgba_unmultiplied(218, 160, 62, 32),
-                widget_hover_stroke: Color32::from_rgba_unmultiplied(218, 160, 62, 200),
+                widget_hover_fill: Color32::from_rgba_unmultiplied(242, 183, 86, 32),
+                widget_hover_stroke: Color32::from_rgba_unmultiplied(242, 183, 86, 200),
                 widget_selected_fill: Color32::from_rgba_unmultiplied(92, 168, 255, 28),
                 widget_selected_stroke: Color32::from_rgba_unmultiplied(92, 168, 255, 210),
                 page_shadow: Shadow {
@@ -100,21 +100,21 @@ impl Palette {
                 toolbar_bg: Color32::from_rgb(252, 252, 254),
                 card_bg: Color32::from_rgb(255, 255, 255),
                 card_stroke: Color32::from_rgb(212, 218, 228),
-                accent: Color32::from_rgb(176, 104, 18),
+                accent: Color32::from_rgb(151, 83, 11),
                 accent_text: Color32::from_rgb(255, 255, 255),
-                accent_soft: Color32::from_rgba_unmultiplied(176, 104, 18, 24),
+                accent_soft: Color32::from_rgba_unmultiplied(151, 83, 11, 24),
                 text_primary: Color32::from_rgb(24, 30, 42),
                 text_secondary: Color32::from_rgb(76, 86, 104),
-                text_muted: Color32::from_rgb(122, 132, 150),
+                text_muted: Color32::from_rgb(90, 103, 123),
                 ok: Color32::from_rgb(22, 134, 78),
                 ok_bg: Color32::from_rgba_unmultiplied(22, 134, 78, 24),
-                warn: Color32::from_rgb(176, 104, 18),
-                warn_bg: Color32::from_rgba_unmultiplied(176, 104, 18, 24),
+                warn: Color32::from_rgb(151, 83, 11),
+                warn_bg: Color32::from_rgba_unmultiplied(151, 83, 11, 24),
                 err: Color32::from_rgb(192, 42, 42),
                 err_bg: Color32::from_rgba_unmultiplied(192, 42, 42, 24),
                 ro_badge_bg: Color32::from_rgb(232, 236, 242),
-                widget_hover_fill: Color32::from_rgba_unmultiplied(176, 104, 18, 28),
-                widget_hover_stroke: Color32::from_rgba_unmultiplied(176, 104, 18, 210),
+                widget_hover_fill: Color32::from_rgba_unmultiplied(151, 83, 11, 28),
+                widget_hover_stroke: Color32::from_rgba_unmultiplied(151, 83, 11, 210),
                 widget_selected_fill: Color32::from_rgba_unmultiplied(38, 114, 216, 22),
                 widget_selected_stroke: Color32::from_rgba_unmultiplied(38, 114, 216, 220),
                 page_shadow: Shadow {
@@ -250,4 +250,57 @@ pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Respo
             .stroke(Stroke::new(1.0_f32, p.accent))
             .corner_radius(CornerRadius::same(6)),
     )
+}
+
+// Bookmark colors come from the PDF. Compare linear sRGB luminance against
+// the actual sidebar surface, preserving colors that already have enough contrast.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    fn luminance(color: Color32) -> f32 {
+        let rgb = egui::Rgba::from(color);
+        0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub fn bookmark_color(background: Color32, color: Color32) -> Color32 {
+    if contrast(background, color) >= 4.5 {
+        return color;
+    }
+    let target = if contrast(background, Color32::WHITE) > contrast(background, Color32::BLACK) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..8 {
+        let mid = (low + high) / 2.;
+        if contrast(background, color.lerp_to_gamma(target, mid)) >= 4.5 {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    color.lerp_to_gamma(target, high)
+}
+
+#[test]
+fn bookmark_hues_remain_visible_in_both_themes() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let bg = Palette::for_mode(mode).panel_bg;
+        for color in [
+            Color32::BLUE,
+            Color32::RED,
+            Color32::YELLOW,
+            Color32::WHITE,
+            Color32::BLACK,
+            Color32::GREEN,
+        ] {
+            let adjusted = bookmark_color(bg, color);
+            assert!(contrast(bg, adjusted) >= 4.5, "{mode:?} {color:?}");
+            if contrast(bg, color) >= 4.5 {
+                assert_eq!(adjusted, color);
+            }
+        }
+    }
 }

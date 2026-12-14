@@ -64,6 +64,16 @@ fn crit_color(p: &Palette) -> (Color32, Color32) {
     }
 }
 
+fn ability_columns(width: f32) -> usize {
+    // Keep the six ability cards in complete rows, including proficient saves.
+    match width {
+        w if w >= 1200. => 6,
+        w if w >= 600. => 3,
+        w if w >= 400. => 2,
+        _ => 1,
+    }
+}
+
 pub fn draw_combat_dashboard(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -75,7 +85,7 @@ pub fn draw_combat_dashboard(
     state.prune_stale_turn_results(snapshot);
 
     // Keyboard shortcuts when no text field has focus
-    if !ctx.wants_keyboard_input() {
+    if !ctx.wants_keyboard_input() && ctx.memory(|m| m.top_modal_layer().is_none()) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             if let Err(err) = roll_all_with_rng(snapshot, state, &mut default_roll_die) {
                 state.last_error = Some(err);
@@ -88,6 +98,7 @@ pub fn draw_combat_dashboard(
 
     // Header action bar
     card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let char_name = if snapshot.name.trim().is_empty() {
                 "Character"
@@ -107,44 +118,43 @@ pub fn draw_combat_dashboard(
                         .color(p.text_secondary),
                 );
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::accent_button(ui, p, "Roll All (Space)").clicked() {
-                    if let Err(err) = roll_all_with_rng(snapshot, state, &mut default_roll_die) {
-                        state.last_error = Some(err);
-                    }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if theme::accent_button(ui, p, "Roll All (Space)").clicked() {
+                if let Err(err) = roll_all_with_rng(snapshot, state, &mut default_roll_die) {
+                    state.last_error = Some(err);
                 }
-                let has_turn = !state.current_turn.is_empty();
-                if ui
-                    .add_enabled(has_turn, egui::Button::new("Copy Breakdown"))
-                    .clicked()
-                {
-                    let text = state.format_turn_breakdown();
-                    if !text.is_empty() {
-                        mutations.push(SheetMutation::CopyText { text });
-                    }
+            }
+            let has_turn = !state.current_turn.is_empty();
+            if ui
+                .add_enabled(has_turn, egui::Button::new("Copy Breakdown"))
+                .clicked()
+            {
+                let text = state.format_turn_breakdown();
+                if !text.is_empty() {
+                    mutations.push(SheetMutation::CopyText { text });
                 }
-                if ui
-                    .selectable_label(
-                        state.history_open,
-                        format!("History ({})", state.history.len()),
-                    )
-                    .on_hover_text("Toggle roll history (H)")
-                    .clicked()
-                {
-                    state.history_open = !state.history_open;
-                }
-                if ui.button("Long Rest").clicked() {
-                    mutations.push(SheetMutation::RunCommand {
-                        action: "long_rest",
-                    });
-                }
-                if ui.button("Short Rest").clicked() {
-                    mutations.push(SheetMutation::RunCommand {
-                        action: "short_rest",
-                    });
-                }
-            });
+            }
+            if ui
+                .selectable_label(
+                    state.history_open,
+                    format!("History ({})", state.history.len()),
+                )
+                .on_hover_text("Toggle roll history (H)")
+                .clicked()
+            {
+                state.history_open = !state.history_open;
+            }
+            if ui.button("Long Rest").clicked() {
+                mutations.push(SheetMutation::RunCommand {
+                    action: "long_rest",
+                });
+            }
+            if ui.button("Short Rest").clicked() {
+                mutations.push(SheetMutation::RunCommand {
+                    action: "short_rest",
+                });
+            }
         });
 
         ui.add_space(8.0);
@@ -254,7 +264,7 @@ pub fn draw_combat_dashboard(
                 } else {
                     format!("{delta}")
                 };
-                if ui.small_button(lbl).clicked() {
+                if ui.button(lbl).clicked() {
                     mutations.push(SheetMutation::AdjustNumericField {
                         field: "HP Current".into(),
                         delta,
@@ -462,17 +472,19 @@ pub fn draw_combat_dashboard(
                             .color(p.accent),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for ab in &snapshot.abilities {
-                            sub_card_frame(p).show(ui, |ui| {
-                                ui.vertical(|ui| {
+                    let columns = ability_columns(ui.available_width());
+                    for row in snapshot.abilities.chunks(columns) {
+                        ui.columns(columns, |cols| {
+                            for (col, ab) in cols.iter_mut().zip(row) {
+                                sub_card_frame(p).show(col, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.label(
                                         RichText::new(format!("{} ({})", ab.label, ab.score))
                                             .small()
                                             .strong()
                                             .color(p.text_muted),
                                     );
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         let mod_txt = if ab.modifier.trim().is_empty() {
                                             "+0"
                                         } else {
@@ -514,9 +526,9 @@ pub fn draw_combat_dashboard(
                                         }
                                     });
                                 });
-                            });
-                        }
-                    });
+                            }
+                        });
+                    }
                 });
                 ui.add_space(8.0);
             }
@@ -1327,4 +1339,70 @@ fn draw_history_card(
                 });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combat::SheetAbility;
+    use crate::ui::ThemeMode;
+
+    #[test]
+    fn all_ability_buttons_fit_with_and_without_sidebar() {
+        let snapshot = CombatSheetSnapshot {
+            name: "A character with a long name for a tiled desktop".into(),
+            abilities: ["STR", "DEX", "CON", "INT", "WIS", "CHA"]
+                .map(|label| SheetAbility {
+                    label: label.into(),
+                    score: "18".into(),
+                    modifier: "+4".into(),
+                    save_mod: "+10".into(),
+                    save_prof: true,
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        for width in [410., 560., 890., 1320.] {
+            let ctx = egui::Context::default();
+            let p = theme::apply(&ctx, ThemeMode::Dark);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 2400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_combat_dashboard(
+                            ctx,
+                            ui,
+                            &p,
+                            &snapshot,
+                            &mut CombatDashboardState::default(),
+                            &mut vec![],
+                        );
+                    });
+                },
+            );
+            let mut count = 0;
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    if text.galley.text().starts_with("Check ")
+                        || text.galley.text().starts_with("Save ")
+                    {
+                        let rect = text.visual_bounding_rect();
+                        assert!(
+                            rect.left() >= 0. && rect.right() <= width,
+                            "{width}: {rect:?}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 12, "width {width}");
+        }
+    }
 }
