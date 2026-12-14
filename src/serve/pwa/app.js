@@ -337,12 +337,26 @@
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
-  $('btn-go-library').addEventListener('click', () => switchTab('library'));
+  function openLibrary() {
+    switchTab('library');
+    $('btn-new-char').focus();
+  }
+
+  document.querySelectorAll('[data-open-library]').forEach((btn) => {
+    btn.addEventListener('click', openLibrary);
+  });
+  $('btn-upload-character').addEventListener('click', () => $('file-upload').click());
+  $('btn-go-library').addEventListener('click', openLibrary);
   $('btn-empty-new-char').addEventListener('click', () => openNewCharModal());
   $('btn-new-char').addEventListener('click', () => openNewCharModal());
 
   function switchTab(name) {
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    if (!$('tab-' + name).classList.contains('active')) $('main-scroll').scrollTop = 0;
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      const active = b.dataset.tab === name;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
     if (name === 'combat') {
       try {
@@ -365,7 +379,7 @@
     ) {
       return;
     }
-    appState.page = 0;
+    setPdfPage(0);
     switchTab('play');
     if (focusClasses && !isAuthModalOpen()) {
       const destFocus = $('btn-classes');
@@ -500,9 +514,16 @@
     return p;
   }
 
+  function setPdfPage(page) {
+    appState.page = page;
+    const viewport = $('pdf-viewport');
+    viewport.scrollTop = 0;
+    viewport.scrollLeft = 0;
+  }
+
   function clearPdfView() {
     appState.pageLoadSeq += 1;
-    appState.page = 0;
+    setPdfPage(0);
     appState.pageWidgets = [];
     const img = $('pdf-img');
     if (img) img.src = '';
@@ -721,7 +742,7 @@
     appState.sheet = state;
     if (state.git) appState.git = state.git;
     if (state.pageCount && appState.page >= state.pageCount) {
-      appState.page = Math.max(0, state.pageCount - 1);
+      setPdfPage(Math.max(0, state.pageCount - 1));
     }
     renderTopbar();
     renderPlay();
@@ -732,7 +753,7 @@
       forceBtn.classList.toggle('hidden', !state.saveConflict);
     }
     if (state.saveConflict) {
-      showBanner('File changed externally on disk — pull latest or tap Force Save in the Git tab', 'warn', 0);
+      showBanner('File changed externally on disk — pull latest or tap Force Save in the Library tab', 'warn', 0);
     }
     if (state.activeInteraction) {
       openAcrobatInteraction(state.activeInteraction, {
@@ -768,6 +789,8 @@
   function renderTopbar() {
     const s = appState.sheet;
     const syncBtn = $('btn-top-sync');
+    $('main-scroll').classList.toggle('no-character', !s?.open);
+    syncBtn.classList.toggle('hidden', !s?.open);
     if (!s || !s.open) {
       $('top-char-name').textContent = 'MPMB Sheet';
       $('top-char-sub').textContent = 'No sheet loaded';
@@ -780,7 +803,7 @@
     const subParts = [];
     if (ch.classAndLevels) subParts.push(ch.classAndLevels);
     else if (ch.level) subParts.push(`Level ${ch.level}`);
-    subParts.push(`Rev ${s.revision}`);
+    if (!subParts.length) subParts.push(ch.name ? s.path : 'Character sheet');
     $('top-char-sub').textContent = subParts.join(' • ');
 
     const gitDirty = appState.git && appState.git.enabled && (appState.git.dirty || appState.git.ahead > 0);
@@ -822,6 +845,7 @@
     const cur = parseInt(v.hpCurrent, 10);
     const max = parseInt(v.hpMax, 10);
     $('v-hp-cur').textContent = v.hpCurrent || '—';
+    $('btn-hp-edit').ariaLabel = `Edit current hit points, ${$('v-hp-cur').textContent}`;
     $('v-hp-max').textContent = v.hpMax || '—';
     const pct = (!isNaN(cur) && !isNaN(max) && max > 0) ? Math.max(0, Math.min(100, (cur / max) * 100)) : 0;
     const fill = $('hp-bar-fill');
@@ -1022,14 +1046,14 @@
   // --- PDF SHEET VIEW ---
   $('btn-prev-page').addEventListener('click', () => {
     if (appState.page > 0) {
-      appState.page--;
+      setPdfPage(appState.page - 1);
       loadPdfPage();
     }
   });
   $('btn-next-page').addEventListener('click', () => {
     const maxPages = appState.sheet?.pageCount || 1;
     if (appState.page + 1 < maxPages) {
-      appState.page++;
+      setPdfPage(appState.page + 1);
       loadPdfPage();
     }
   });
@@ -1042,9 +1066,18 @@
     applyPdfZoom();
   });
 
+  $('zoom-label').addEventListener('click', () => {
+    appState.zoom = 1;
+    applyPdfZoom();
+    $('pdf-viewport').scrollLeft = 0;
+  });
+
   function applyPdfZoom() {
+    $('btn-zoom-out').disabled = appState.zoom <= 0.75;
+    $('btn-zoom-in').disabled = appState.zoom >= 2.5;
     $('zoom-label').textContent = `${Math.round(appState.zoom * 100)}%`;
-    $('pdf-stage').style.width = `${Math.round(appState.zoom * 100)}%`;
+    $('zoom-label').ariaLabel = `Fit page width, current zoom ${$('zoom-label').textContent}`;
+    $('pdf-stage').style.width = $('zoom-label').textContent;
   }
 
   async function loadPdfPage() {
@@ -2238,10 +2271,13 @@
     const pullBtn = $('btn-git-pull');
     const histCard = $('git-history-card');
 
+    $('git-commit-msg').classList.toggle('hidden', !g?.enabled);
+    syncBtn.classList.toggle('hidden', !g?.enabled);
+    pullBtn.classList.toggle('hidden', !g?.enabled);
     if (!g || !g.enabled) {
       badge.textContent = 'Local Store';
       badge.className = 'status-badge';
-      summary.textContent = 'Running against local directory storage. Pass --git-repo / MPMB_GIT_REPO to enable GitHub sync.';
+      summary.textContent = 'Characters are saved on this server. Git sync is off.';
       syncBtn.disabled = true;
       pullBtn.disabled = true;
       conflictBox.classList.add('hidden');
@@ -2366,6 +2402,7 @@
     if (!tpls.length) {
       showBanner('No templates yet — upload a blank MPMB PDF under Sheet Templates first', 'warn', 5000);
       switchTab('library');
+      $('template-upload').focus();
       return;
     }
     newCharModalInstanceSeq += 1;
@@ -2604,7 +2641,7 @@
     const meta = [
       sh.class_and_levels || (sh.level ? `Lv ${sh.level}` : ''),
       `${(sh.size_bytes / (1024 * 1024)).toFixed(2)} MB`,
-      sh.path,
+      sh.path !== sh.name ? sh.path : '',
     ].filter(Boolean).join(' • ');
     row.innerHTML = `
       <div class="row-main">
@@ -2619,7 +2656,7 @@
     dl.href = `/api/sheets/${encodeURIComponent(sh.path)}/download${tokenQs}`;
     dl.className = 'btn small';
     dl.textContent = '↓';
-    dl.title = 'Download PDF';
+    dl.title = `Download ${sh.name}`;
     const openBtn = document.createElement('button');
     openBtn.type = 'button';
     openBtn.className = activePath === sh.path ? 'btn small accent' : 'btn small primary';
@@ -2647,7 +2684,7 @@
       list.innerHTML = tpls.length
         ? '<div class="muted small-text">No characters yet. Tap "+ New Character" to start from a blank MPMB template.</div>'
         : '<div class="muted small-text">No characters yet. Upload a blank template below or upload a PDF.</div>';
-      emptyChars.classList.add('hidden');
+      emptyChars.textContent = 'Your uploaded and created characters will appear here.';
     } else {
       chars.forEach((sh) => {
         list.appendChild(buildCharacterRow(sh, activePath));
@@ -2679,7 +2716,7 @@
         dl.href = `/api/sheets/${encodeURIComponent(tpl.path)}/download${tokenQs}`;
         dl.className = 'btn small';
         dl.textContent = '↓';
-        dl.title = 'Download Template PDF';
+        dl.title = `Download ${tpl.name}`;
         const useBtn = document.createElement('button');
         useBtn.type = 'button';
         useBtn.className = 'btn small primary';
@@ -2899,7 +2936,7 @@
     },
     showBanner: (msg, kind) => showBanner(msg, kind),
     isActiveTab: () => $('tab-combat')?.classList.contains('active') === true,
-    openLibrary: () => switchTab('library'),
+    openLibrary,
   });
 
   // Boot

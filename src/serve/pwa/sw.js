@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'mpmb-pwa-shell-v5';
+const CACHE_SHELL = 'mpmb-pwa-shell-v6';
 const CACHE_API_PREFIX = 'mpmb-pwa-api-v5-';
 const MAX_CACHED_PAGE_ENTRIES = 30;
 const SHELL_ASSETS = ['/', '/style.css', '/app.js', '/combat.js', '/manifest.webmanifest', '/icon.svg'];
@@ -14,7 +14,8 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_SHELL && !k.startsWith(CACHE_API_PREFIX))
+          .filter((k) => (k.startsWith('mpmb-pwa-shell-') && k !== CACHE_SHELL) ||
+            (k.startsWith('mpmb-pwa-api-') && !k.startsWith(CACHE_API_PREFIX)))
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -57,7 +58,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Cache-first with network update for shell assets.
+  // Network-first with fallback to this version of the app shell.
   if (SHELL_ASSETS.includes(url.pathname)) {
     event.respondWith(
       fetch(req)
@@ -70,7 +71,7 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req))
+        .catch(() => caches.open(CACHE_SHELL).then((cache) => cache.match(req)))
     );
     return;
   }
