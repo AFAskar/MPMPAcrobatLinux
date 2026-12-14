@@ -1,7 +1,13 @@
+mod combat;
 mod state;
 mod theme;
 
-use crate::{pdf::Pdf, render::Renderer, runtime::Runtime};
+use crate::{
+    combat::{CombatDashboardState, CombatSheetSnapshot},
+    pdf::Pdf,
+    render::Renderer,
+    runtime::Runtime,
+};
 use anyhow::{bail, Result};
 use eframe::egui::{self, ColorImage};
 use serde_json::{json, Value};
@@ -308,6 +314,10 @@ pub fn main() -> Result<()> {
         last_tick: std::time::Instant::now(),
         bookmarks_pane_applied: false,
         save_path,
+        combat_open: false,
+        combat_state: CombatDashboardState::default(),
+        combat_snapshot: CombatSheetSnapshot::default(),
+        combat_snapshot_rev: None,
     };
     eframe::run_native(
         "MPMB Linux Reader",
@@ -667,6 +677,10 @@ struct Reader {
     last_tick: std::time::Instant,
     bookmarks_pane_applied: bool,
     save_path: String,
+    combat_open: bool,
+    combat_state: CombatDashboardState,
+    combat_snapshot: CombatSheetSnapshot,
+    combat_snapshot_rev: Option<u64>,
 }
 fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Option<String>) {
     if let Some(children) = node["children"].as_array() {
@@ -973,6 +987,9 @@ impl Reader {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
+            self.combat_open = !self.combat_open;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals))
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus))
         {
@@ -1010,6 +1027,13 @@ impl Reader {
                         .clicked()
                     {
                         self.sidebar_open = !self.sidebar_open;
+                    }
+                    if ui
+                        .selectable_label(self.combat_open, "⚔ Combat")
+                        .on_hover_text("Toggle Combat Dashboard (Ctrl+D)")
+                        .clicked()
+                    {
+                        self.combat_open = !self.combat_open;
                     }
                     ui.separator();
 
@@ -1683,6 +1707,128 @@ impl Reader {
             });
     }
 
+    fn draw_combat_panel(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.combat_snapshot_rev != Some(self.render_revision) {
+            self.combat_snapshot = CombatSheetSnapshot::fetch(&self.rt);
+            self.combat_snapshot_rev = Some(self.render_revision);
+        }
+        let canvas_frame = egui::Frame::new()
+            .fill(p.canvas_bg)
+            .inner_margin(egui::Margin::same(14));
+        let mut mutations = Vec::new();
+        egui::CentralPanel::default()
+            .frame(canvas_frame)
+            .show(ctx, |ui| {
+                combat::draw_combat_dashboard(
+                    ctx,
+                    ui,
+                    p,
+                    &self.combat_snapshot,
+                    &mut self.combat_state,
+                    &mut mutations,
+                );
+            });
+        for m in mutations {
+            match m {
+                combat::SheetMutation::AdjustNumericField {
+                    field,
+                    delta,
+                    min,
+                    max_field,
+                    blank_default_from_field,
+                } => {
+                    let r = self.commit_pending_edit().and_then(|_| {
+                        let read_raw = |rt: &Runtime, name: &str| -> Result<String> {
+                            let q = serde_json::to_string(name)?;
+                            let val = rt.eval(&format!(
+                                "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                            ))?;
+                            Ok(val.as_str().unwrap_or("").trim().to_string())
+                        };
+                        let raw = read_raw(&self.rt, &field)?;
+                        let cur = if raw.is_empty() {
+                            if let Some(df) = &blank_default_from_field {
+                                let draw = read_raw(&self.rt, df)?;
+                                crate::combat::parse_signed_int(&draw).unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            crate::combat::parse_signed_int(&raw).ok_or_else(|| {
+                                anyhow::anyhow!("Field '{field}' has non-numeric value '{raw}'")
+                            })?
+                        };
+                        let mut next = cur.saturating_add(delta).max(min);
+                        if let Some(mf) = &max_field {
+                            let mraw = read_raw(&self.rt, mf)?;
+                            if let Some(max_val) = crate::combat::parse_signed_int(&mraw) {
+                                if max_val > 0 {
+                                    next = next.min(max_val);
+                                }
+                            }
+                        }
+                        self.rt.user_edit(&field, &json!(next.to_string())).map(|_| ())
+                    });
+                    self.result(r);
+                    self.combat_snapshot_rev = None;
+                }
+                combat::SheetMutation::CopyField {
+                    from_field,
+                    to_field,
+                } => {
+                    let r = self.commit_pending_edit().and_then(|_| {
+                        let q = serde_json::to_string(&from_field)?;
+                        let val = self.rt.eval(&format!(
+                            "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                        ))?;
+                        let s = val.as_str().unwrap_or("").trim().to_string();
+                        if !s.is_empty() {
+                            self.rt.user_edit(&to_field, &json!(s)).map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    self.result(r);
+                    self.combat_snapshot_rev = None;
+                }
+                combat::SheetMutation::ActivateField {
+                    field,
+                    widget_index,
+                } => {
+                    let r = self.commit_pending_edit().and_then(|_| {
+                        self.rt
+                            .eval(&format!(
+                                "__host.activate({},{widget_index},{{}})",
+                                serde_json::to_string(&field).unwrap()
+                            ))
+                            .map(|_| ())
+                    });
+                    self.result(r);
+                    self.combat_snapshot_rev = None;
+                }
+                combat::SheetMutation::RunCommand { action } => {
+                    let script = match action {
+                        "short_rest" => "if(typeof resetLimFeaUsed==='function')resetLimFeaUsed('short rest');calculateNow();",
+                        "long_rest" => "if(typeof resetLimFeaUsed==='function')resetLimFeaUsed('long rest');var hm=getField('HP Max'),hc=getField('HP Current');if(hm&&hc&&hm.valueAsString)hc.value=hm.valueAsString;calculateNow();",
+                        _ => "",
+                    };
+                    if !script.is_empty() {
+                        let r = self
+                            .commit_pending_edit()
+                            .and_then(|_| self.rt.command(script).map(|_| ()));
+                        self.result(r);
+                        self.combat_snapshot_rev = None;
+                    }
+                }
+                combat::SheetMutation::CopyText { text } => {
+                    ctx.copy_text(text);
+                    self.status = "Copied combat breakdown to clipboard".into();
+                    self.status_is_error = false;
+                }
+            }
+        }
+    }
+
     fn draw_canvas(&mut self, ctx: &egui::Context, p: &Palette) {
         let canvas_frame = egui::Frame::new()
             .fill(p.canvas_bg)
@@ -2083,7 +2229,11 @@ impl eframe::App for Reader {
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
         self.draw_sidebar(ctx, &palette);
-        self.draw_canvas(ctx, &palette);
+        if self.combat_open {
+            self.draw_combat_panel(ctx, &palette);
+        } else {
+            self.draw_canvas(ctx, &palette);
+        }
         self.draw_save_modal(ctx, &palette);
         self.draw_console(ctx);
         // Process this after text input so a close request in the same frame

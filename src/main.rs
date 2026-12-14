@@ -1,4 +1,5 @@
 mod attachments;
+mod combat;
 mod icon_import;
 mod pdf;
 mod platform;

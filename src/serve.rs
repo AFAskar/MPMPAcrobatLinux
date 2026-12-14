@@ -35,6 +35,7 @@ use tokio::sync::{broadcast, watch};
 const PWA_INDEX_HTML: &str = include_str!("serve/pwa/index.html");
 const PWA_STYLE_CSS: &str = include_str!("serve/pwa/style.css");
 const PWA_APP_JS: &str = include_str!("serve/pwa/app.js");
+const PWA_COMBAT_JS: &str = include_str!("serve/pwa/combat.js");
 const PWA_MANIFEST: &str = include_str!("serve/pwa/manifest.webmanifest");
 const PWA_SW_JS: &str = include_str!("serve/pwa/sw.js");
 const PWA_ICON_SVG: &str = include_str!("serve/pwa/icon.svg");
@@ -91,8 +92,8 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     }
   }
   var attacks=[];
-  for(var ai=1;ai<=5;ai++){
-    var wName=gv('BlueText.Attack.'+ai)||gv('Attack.'+ai+'.Weapon Selection');
+  for(var ai=1;ai<=6;ai++){
+    var wName=gv('Attack.'+ai+'.Weapon Selection')||gv('Attack.'+ai+'.Weapon');
     var toHit=gv('Attack.'+ai+'.To Hit');
     var dmg=gv('Attack.'+ai+'.Damage');
     if(wName||toHit||dmg){
@@ -103,7 +104,8 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
         damage:dmg,
         damageType:gv('Attack.'+ai+'.Damage Type'),
         range:gv('Attack.'+ai+'.Range'),
-        description:gv('Attack.'+ai+'.Description')
+        description:gv('Attack.'+ai+'.Description'),
+        ability:gv('Attack.'+ai+'.Mod')
       });
     }
   }
@@ -130,48 +132,66 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     }
   }
   var spellSlots=[];
-  var slotOrder=['mid','top1','top2.1','top2.2','bottom1','bottom2.1','bottom2.2'];
-  for(var lvl=1;lvl<=9;lvl++){
-    var total=parseInt(gv('SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
-    if(total>0){
-      var boxes=[];
-      var usedCount=0;
-      for(var bi=0;bi<slotOrder.length;bi++){
-        var bName='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bi];
-        var bf=getField(bName);
-        if(bf && bf.display!==display.hidden && bf.display!==display.noView){
-          var ch=gb(bName);
-          if(ch)usedCount++;
-          boxes.push({field:bName,checked:ch});
-        }
-      }
-      if(boxes.length===0){
-        for(var bj=0;bj<Math.min(total,slotOrder.length);bj++){
-          var fb='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bj];
-          if(getField(fb)){
-            var ch2=gb(fb);
-            if(ch2)usedCount++;
-            boxes.push({field:fb,checked:ch2});
+  var slotPrefixes=[];
+  var seenSlotPre={};
+  var rawSS=gv('Template.extras.SSfront');
+  if(rawSS){
+    var ssParts=rawSS.split(',');
+    for(var ssi=ssParts.length-1;ssi>=0;ssi--){
+      var sp=ssParts[ssi].trim();
+      if(sp && !seenSlotPre[sp]){seenSlotPre[sp]=true;slotPrefixes.push(sp);}
+    }
+  }
+  slotPrefixes.push('');
+  function collectVisibleSlotBoxes(lvl){
+    var slotRoots=['SpellSlots.Checkboxes.lvl'+lvl+'.','SpellSlots2.Checkboxes.lvl'+lvl+'.'];
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var found=[];
+      var used=0;
+      for(var ri=0;ri<slotRoots.length;ri++){
+        var needle=pre+slotRoots[ri];
+        for(var ni=0;ni<__host.names.length;ni++){
+          var fname=__host.names[ni];
+          if(fname.indexOf(needle)===0){
+            var bf=__host.fields[fname];
+            if(!bf || !bf._widgets || bf._widgets.length===0)continue;
+            for(var wi=0;wi<bf._widgets.length;wi++){
+              var w=bf._widgets[wi];
+              if(typeof w.page!=='number' || w.page<0)continue;
+              var wf=w.flags===undefined?4:w.flags;
+              if((wf&2) || (wf&32))continue;
+              var wChecked=typeof bf.isBoxChecked==='function'?(bf.isBoxChecked(wi)===1):gb(fname);
+              found.push({field:fname,widgetIndex:wi,checked:wChecked});
+              if(wChecked)used++;
+              break;
+            }
           }
         }
       }
-      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:usedCount,boxes:boxes});
+      if(found.length>0)return {boxes:found,used:used};
+    }
+    return {boxes:[],used:0};
+  }
+  function slotTotalFor(lvl){
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var t=parseInt(gv(pre+'SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
+      if(t>0)return t;
+    }
+    return 0;
+  }
+  for(var lvl=1;lvl<=9;lvl++){
+    var vis=collectVisibleSlotBoxes(lvl);
+    var total=slotTotalFor(lvl)||vis.boxes.length;
+    if(total>0 && vis.boxes.length>0){
+      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:vis.used,boxes:vis.boxes});
     }
   }
-  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||0;
-  if(pactTotal>0){
-    var pBoxes=[];
-    var pUsed=0;
-    for(var pi=0;pi<slotOrder.length;pi++){
-      var pb='SpellSlots.Checkboxes.lvl0.'+slotOrder[pi];
-      var pf=getField(pb);
-      if(pf && pf.display!==display.hidden && pf.display!==display.noView){
-        var pc=gb(pb);
-        if(pc)pUsed++;
-        pBoxes.push({field:pb,checked:pc});
-      }
-    }
-    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pUsed,boxes:pBoxes});
+  var pactVis=collectVisibleSlotBoxes(0);
+  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||pactVis.boxes.length;
+  if(pactTotal>0 && pactVis.boxes.length>0){
+    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pactVis.used,boxes:pactVis.boxes});
   }
   var notesSpec=[
     ['Class Features','Class Features'],
@@ -190,6 +210,65 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     var fo=__host.fields[fname];
     fieldCatalog.push({name:fname,type:fo?fo.type:'text',readonly:!!(fo&&fo.readonly)});
   }
+  var compPrefixes=[];
+  var seenComp={};
+  var rawComp=gv('Template.extras.AScomp');
+  if(rawComp){
+    var parts=rawComp.split(',');
+    for(var ci=0;ci<parts.length;ci++){
+      var p=parts[ci].trim();
+      if(p && !seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
+    }
+  }
+  if(!seenComp[''] && (gv('Comp.Desc.Name')||gv('Comp.Race')||gv('Comp.Use.Name')||gv('Comp.Use.Attack.1.Weapon Selection'))){
+    seenComp['']=true;
+    compPrefixes.unshift('');
+  }
+  var companions=[];
+  for(var cpi=0;cpi<compPrefixes.length;cpi++){
+    var cp=compPrefixes[cpi];
+    var compId=cp?('comp:'+cp):'comp:base';
+    var cName=gv(cp+'Comp.Desc.Name')||gv(cp+'Comp.Race')||gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
+    var cAc=gv(cp+'Comp.Use.AC');
+    var cHpCur=gv(cp+'Comp.Use.HP.Current');
+    var cHpMax=gv(cp+'Comp.Use.HP.Max');
+    var cHpTemp=gv(cp+'Comp.Use.HP.Temp');
+    var cAttacks=[];
+    for(var cai=1;cai<=3;cai++){
+      var cw=gv(cp+'Comp.Use.Attack.'+cai+'.Weapon Selection')||gv(cp+'Comp.Use.Attack.'+cai+'.Weapon');
+      var cth=gv(cp+'Comp.Use.Attack.'+cai+'.To Hit');
+      var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
+      if(cw||cth||cdmg){
+        cAttacks.push({
+          key:compId+':'+cai,
+          index:cai,
+          name:cw||('Attack '+cai),
+          toHit:cth,
+          damage:cdmg,
+          damageType:gv(cp+'Comp.Use.Attack.'+cai+'.Damage Type'),
+          range:gv(cp+'Comp.Use.Attack.'+cai+'.Range'),
+          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description'),
+          ability:gv(cp+'Comp.Use.Attack.'+cai+'.Mod')
+        });
+      }
+    }
+    if(cName||cAc||cHpMax||cAttacks.length>0){
+      var cIdx=companions.length;
+      companions.push({
+        id:compId,
+        prefix:cp,
+        name:cName||('Companion '+(cIdx+1)),
+        ac:cAc,
+        hpCurrent:cHpCur,
+        hpMax:cHpMax,
+        hpTemp:cHpTemp,
+        hpField:cp+'Comp.Use.HP.Current',
+        hpMaxField:cp+'Comp.Use.HP.Max',
+        hpTempField:cp+'Comp.Use.HP.Temp',
+        attacks:cAttacks
+      });
+    }
+  }
   return {
     character:{
       name:gv('PC Name'),
@@ -202,7 +281,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     },
     vitals:{
       ac:gv('AC'),
-      init:gd('Init'),
+      init:gd('Initiative bonus')||gd('Init'),
       speed:gv('Speed'),
       proficiency:gd('Proficiency Bonus'),
       hpCurrent:gv('HP Current'),
@@ -210,9 +289,23 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       hpTemp:gv('HP Temp'),
       inspiration:gb('Inspiration')
     },
+    spellcasting:{
+      dc1:gv('Spell save DC 1'),
+      mod1:gd('Spell DC 1 Mod'),
+      dc2:gv('Spell save DC 2'),
+      mod2:gd('Spell DC 2 Mod')
+    },
+    currency:{
+      cp:gv('Copper Pieces'),
+      sp:gv('Silver Pieces'),
+      ep:gv('Electrum Pieces'),
+      gp:gv('Gold Pieces'),
+      pp:gv('Platinum Pieces')
+    },
     abilities:abilities,
     skills:skills,
     attacks:attacks,
+    companions:companions,
     resources:resources,
     spellSlots:spellSlots,
     notes:notes,
@@ -559,6 +652,19 @@ enum WorkerCommand {
         field: String,
         value: Value,
         mode: String,
+        expected_sheet: Option<String>,
+        expected_session: Option<String>,
+    },
+    Adjust {
+        job_id: u64,
+        gate: JobGate,
+        done: watch::Sender<Option<JobOutcome>>,
+        field: String,
+        delta: Option<i32>,
+        min: i32,
+        max_field: Option<String>,
+        blank_default_from_field: Option<String>,
+        copy_from_field: Option<String>,
         expected_sheet: Option<String>,
         expected_session: Option<String>,
     },
@@ -925,6 +1031,34 @@ impl SheetWorker {
                         expected_session.as_deref(),
                     )?;
                     w.edit_field(&field, &value, &mode)
+                });
+            }
+            WorkerCommand::Adjust {
+                job_id,
+                gate,
+                done,
+                field,
+                delta,
+                min,
+                max_field,
+                blank_default_from_field,
+                copy_from_field,
+                expected_sheet,
+                expected_session,
+            } => {
+                self.run_job(job_id, gate, done, |w| {
+                    w.verify_expected_target(
+                        expected_sheet.as_deref(),
+                        expected_session.as_deref(),
+                    )?;
+                    w.adjust_field(
+                        &field,
+                        delta,
+                        min,
+                        max_field.as_deref(),
+                        blank_default_from_field.as_deref(),
+                        copy_from_field.as_deref(),
+                    )
                 });
             }
             WorkerCommand::Activate {
@@ -1820,6 +1954,60 @@ impl SheetWorker {
         self.finish_mutation(eval_result)
     }
 
+    fn adjust_field(
+        &mut self,
+        field: &str,
+        delta: Option<i32>,
+        min: i32,
+        max_field: Option<&str>,
+        blank_default_from_field: Option<&str>,
+        copy_from_field: Option<&str>,
+    ) -> Result<Value> {
+        let eval_result = {
+            let sh = self.active.as_ref().context("no sheet is open")?;
+            let read_raw = |name: &str| -> Result<String> {
+                let q = serde_json::to_string(name)?;
+                let val = sh.rt.eval(&format!(
+                    "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                ))?;
+                Ok(val.as_str().unwrap_or("").trim().to_string())
+            };
+            let next_str = if let Some(src) = copy_from_field {
+                let s = read_raw(src)?;
+                if s.is_empty() {
+                    bail!("source field '{src}' is empty");
+                }
+                s
+            } else {
+                let d = delta.context("delta or copyFromField is required")?;
+                let raw = read_raw(field)?;
+                let cur = if raw.is_empty() {
+                    if let Some(df) = blank_default_from_field {
+                        let draw = read_raw(df)?;
+                        crate::combat::parse_signed_int(&draw).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    crate::combat::parse_signed_int(&raw)
+                        .ok_or_else(|| anyhow!("field '{field}' has non-numeric value '{raw}'"))?
+                };
+                let mut next = cur.saturating_add(d).max(min);
+                if let Some(mf) = max_field {
+                    let mraw = read_raw(mf)?;
+                    if let Some(max_val) = crate::combat::parse_signed_int(&mraw) {
+                        if max_val > 0 {
+                            next = next.min(max_val);
+                        }
+                    }
+                }
+                next.to_string()
+            };
+            sh.rt.user_edit(field, &json!(next_str))
+        };
+        self.finish_mutation(eval_result)
+    }
+
     fn activate_field(
         &mut self,
         field: &str,
@@ -2620,6 +2808,26 @@ struct PageWidgetsQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdjustRequest {
+    field: String,
+    #[serde(default)]
+    delta: Option<i32>,
+    #[serde(default)]
+    min: i32,
+    #[serde(default)]
+    max_field: Option<String>,
+    #[serde(default)]
+    blank_default_from_field: Option<String>,
+    #[serde(default)]
+    copy_from_field: Option<String>,
+    #[serde(default)]
+    sheet: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct EditRequest {
     field: String,
     value: Value,
@@ -2718,6 +2926,7 @@ fn build_router(state: AppState) -> Router {
         .route("/", get(handle_index))
         .route("/style.css", get(handle_css))
         .route("/app.js", get(handle_js))
+        .route("/combat.js", get(handle_combat_js))
         .route("/manifest.webmanifest", get(handle_manifest))
         .route("/sw.js", get(handle_sw))
         .route("/icon.svg", get(handle_icon))
@@ -2733,6 +2942,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/session/state", get(handle_session_state))
         .route("/api/session/field", get(handle_get_field))
         .route("/api/session/edit", post(handle_edit_field))
+        .route("/api/session/adjust", post(handle_adjust_field))
         .route("/api/session/activate", post(handle_activate_field))
         .route("/api/session/menu", post(handle_invoke_menu))
         .route("/api/session/command", post(handle_run_command))
@@ -2789,6 +2999,15 @@ async fn handle_js() -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         PWA_APP_JS,
+    )
+}
+async fn handle_combat_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        PWA_COMBAT_JS,
     )
 }
 async fn handle_manifest() -> impl IntoResponse {
@@ -3246,6 +3465,31 @@ async fn handle_edit_field(
             field: req.field,
             value: req.value,
             mode: req.mode,
+            expected_sheet: req.sheet,
+            expected_session: req.session,
+        })
+        .await
+}
+
+async fn handle_adjust_field(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdjustRequest>,
+) -> Response {
+    if !state.check_auth(&headers, None) {
+        return err_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    state
+        .dispatch_job(|job_id, gate, done| WorkerCommand::Adjust {
+            job_id,
+            gate,
+            done,
+            field: req.field,
+            delta: req.delta,
+            min: req.min,
+            max_field: req.max_field,
+            blank_default_from_field: req.blank_default_from_field,
+            copy_from_field: req.copy_from_field,
             expected_sheet: req.sheet,
             expected_session: req.session,
         })
@@ -9243,6 +9487,179 @@ mod tests {
         let (st_sess, sess) = get_json(&app_auto, "/api/session/state").await;
         assert_eq!(st_sess, StatusCode::OK);
         assert_eq!(sess["path"], "OtherClean.pdf");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn combat_dashboard_pwa_routes_and_state_extraction() {
+        let base =
+            std::env::temp_dir().join(format!("mpmb-serve-combat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pdf_path = base.join("hero.pdf");
+        make_interactive_test_pdf(&pdf_path);
+
+        let cfg = ServeConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            store: StoreConfig {
+                root: base.clone(),
+                git: None,
+            },
+            default_sheet: Some("hero.pdf".into()),
+            auth_token: None,
+            allow_unauthenticated: true,
+            autosave: false,
+            git_auto_sync_secs: 0,
+        };
+        let app = build_router(AppState::start(&cfg).unwrap());
+
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/combat.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("javascript"), "unexpected content-type: {ct}");
+        let js_bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let js_text = String::from_utf8_lossy(&js_bytes);
+        assert!(js_text.contains("window.CombatDashboard"));
+
+        let sw_res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/sw.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sw_res.status(), StatusCode::OK);
+        let sw_bytes = axum::body::to_bytes(sw_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&sw_bytes).contains("/combat.js"));
+
+        let (st_open, _) =
+            post_json(&app, "/api/session/open", json!({ "path": "hero.pdf" })).await;
+        assert_eq!(st_open, StatusCode::OK);
+        let (st_state, state) = get_json(&app, "/api/session/state").await;
+        assert_eq!(st_state, StatusCode::OK);
+        assert!(state.get("spellcasting").is_some());
+        assert!(state.get("currency").is_some());
+        assert!(state.get("companions").and_then(|v| v.as_array()).is_some());
+
+        // Atomic /api/session/adjust: sequential deltas never lose updates, and non-numeric fields fail cleanly
+        let (st_before, before_field) = get_json(&app, "/api/session/field?name=Str").await;
+        assert_eq!(st_before, StatusCode::OK);
+        let start_str: i32 = before_field["value"]
+            .as_str()
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let (st_adj1, b1) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "Str", "delta": 2, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_adj1, StatusCode::OK, "first adjust failed: {b1}");
+        let (st_adj2, b2) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "Str", "delta": -1, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_adj2, StatusCode::OK, "second adjust failed: {b2}");
+        let (st_after, after_field) = get_json(&app, "/api/session/field?name=Str").await;
+        assert_eq!(st_after, StatusCode::OK);
+        assert_eq!(
+            after_field["value"].as_str().unwrap_or("").trim(),
+            (start_str + 1).to_string(),
+            "sequential atomic adjusts must accumulate to start+2-1"
+        );
+        // PC Name is non-numeric -> must reject instead of clobbering with 0
+        let (st_bad, _) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "PC Name", "delta": -1, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // A4 sheets support 6 attack rows: verify row 6 is extracted by /api/session/state
+        {
+            use lopdf::{dictionary, Document, Object, StringFormat};
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let mut field_refs = Vec::new();
+            for (name, val) in [
+                ("Attack.5.Weapon Selection", "Handaxe"),
+                ("Attack.5.To Hit", "+6"),
+                ("Attack.5.Damage", "1d6 + 3"),
+                ("Attack.6.Weapon Selection", "Javelin"),
+                ("Attack.6.To Hit", "+6"),
+                ("Attack.6.Damage", "1d6 + 3"),
+                ("Attack.6.Range", "Melee, 30/120 ft"),
+                ("Attack.6.Mod", "1"),
+            ] {
+                let fid = doc.add_object(dictionary! {
+                    "FT" => "Tx",
+                    "T" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
+                    "V" => Object::String(val.as_bytes().to_vec(), StringFormat::Literal),
+                });
+                field_refs.push(fid.into());
+            }
+            let acro_id = doc.add_object(dictionary! { "Fields" => field_refs });
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+                "AcroForm" => acro_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc.save(base.join("a4.pdf")).unwrap();
+        }
+        let (st_save, _) = post_json(&app, "/api/session/save", json!({})).await;
+        assert_eq!(st_save, StatusCode::OK);
+        let (st_open_a4, _) =
+            post_json(&app, "/api/session/open", json!({ "path": "a4.pdf" })).await;
+        assert_eq!(st_open_a4, StatusCode::OK);
+        let (st_a4_state, a4_state) = get_json(&app, "/api/session/state").await;
+        assert_eq!(st_a4_state, StatusCode::OK);
+        let a4_attacks = a4_state["attacks"].as_array().unwrap();
+        assert_eq!(a4_attacks.len(), 2, "expected rows 5 and 6: {a4_attacks:?}");
+        assert_eq!(a4_attacks[0]["index"], 5);
+        assert_eq!(a4_attacks[0]["name"], "Handaxe");
+        assert_eq!(a4_attacks[1]["index"], 6);
+        assert_eq!(a4_attacks[1]["name"], "Javelin");
+        assert_eq!(a4_attacks[1]["ability"], "1");
 
         let _ = std::fs::remove_dir_all(&base);
     }

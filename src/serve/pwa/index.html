@@ -123,6 +123,155 @@
       </div>
     </section>
 
+    <!-- TAB 1B: COMBAT DASHBOARD -->
+    <section id="tab-combat" class="tab-panel">
+      <div id="combat-empty" class="card empty-card">
+        <h2>No Character Open</h2>
+        <p class="muted">Open a character sheet first — the Combat Dashboard pulls attacks, stats, resources, and companions directly from the live sheet.</p>
+        <div class="btn-row empty-actions">
+          <button class="btn primary" id="cb-btn-go-library" type="button">Open Library</button>
+        </div>
+      </div>
+
+      <div id="combat-content" class="hidden">
+        <!-- Top Combat Actions & Vitals -->
+        <div class="card cb-header-card">
+          <div class="cb-header-bar">
+            <div class="cb-header-actions">
+              <button class="btn accent" id="cb-btn-roll-all" type="button" aria-keyshortcuts="Space">Roll All <kbd>Space</kbd></button>
+              <button class="btn small" id="cb-btn-copy" type="button" disabled>Copy Breakdown</button>
+              <button class="btn small" id="cb-btn-history" type="button" aria-expanded="false" aria-controls="cb-history-panel">History <kbd>H</kbd></button>
+            </div>
+            <div class="cb-header-rests">
+              <button class="btn small" id="cb-btn-short-rest" type="button">Short Rest</button>
+              <button class="btn small" id="cb-btn-long-rest" type="button">Long Rest</button>
+            </div>
+          </div>
+
+          <div class="cb-vitals-strip">
+            <div class="cb-vital-chip"><span class="vital-label">AC</span><strong id="cb-ac">—</strong></div>
+            <button class="btn small" id="cb-init-btn" type="button">Init — 🎲</button>
+            <div class="cb-vital-chip"><span class="vital-label">Speed</span><strong id="cb-speed">—</strong></div>
+            <div class="cb-vital-chip"><span class="vital-label">Prof</span><strong id="cb-prof">—</strong></div>
+            <div class="cb-vital-chip hidden" id="cb-dc-wrap"><span class="vital-label">Spell DC</span><strong id="cb-dc">—</strong></div>
+            <button class="btn small" id="cb-insp-btn" type="button">☆ Inspiration</button>
+          </div>
+
+          <div class="hp-panel cb-hp-panel">
+            <div class="hp-header">
+              <div class="cb-hp-readout">
+                <span class="vital-label">HP</span>
+                <strong id="cb-hp-cur">—</strong>
+                <span class="muted">/</span>
+                <span id="cb-hp-max">—</span>
+                <span class="hp-temp-badge hidden" id="cb-hp-temp-wrap">+<span id="cb-hp-temp">0</span> temp</span>
+              </div>
+              <div class="seg-group">
+                <button class="btn danger small" data-cb-hp-delta="-5" type="button">−5</button>
+                <button class="btn danger small" data-cb-hp-delta="-1" type="button">−1</button>
+                <button class="btn success small" data-cb-hp-delta="1" type="button">+1</button>
+                <button class="btn success small" data-cb-hp-delta="5" type="button">+5</button>
+                <button class="btn small" id="cb-hp-full" type="button">Full</button>
+              </div>
+            </div>
+            <div class="hp-bar-track"><div class="hp-bar-fill" id="cb-hp-bar"></div></div>
+          </div>
+
+          <div id="cb-error" class="cb-error hidden" role="alert"></div>
+        </div>
+
+        <!-- Sticky Turn Totals -->
+        <div id="cb-turn-totals" class="cb-turn-totals hidden" aria-live="polite"></div>
+
+        <!-- Actor Cards (Character + Sheet Companions) -->
+        <div id="cb-actor-cards" class="cb-actor-grid"></div>
+
+        <!-- Conditions & Extra Damage Overlays -->
+        <div class="cb-two-col">
+          <div class="card">
+            <div class="card-header-row">
+              <div class="card-title">Conditions</div>
+              <div class="seg-group">
+                <span class="muted small-text" id="cb-cond-count">None active</span>
+                <button class="btn small hidden" id="cb-cond-clear" type="button">Clear</button>
+              </div>
+            </div>
+            <div id="cb-conditions-list" class="cb-cond-chips"></div>
+            <details class="cb-add-details">
+              <summary>+ Add custom condition</summary>
+              <form id="cb-add-cond-form" class="cb-inline-form">
+                <input type="text" id="cb-cond-name" placeholder="Name (e.g. Shield, GWM)" required />
+                <select id="cb-cond-effect">
+                  <option value="none">Track only</option>
+                  <option value="advantage">Advantage</option>
+                  <option value="extra">+1d20 Adv</option>
+                  <option value="disadvantage">Disadvantage</option>
+                </select>
+                <input type="text" id="cb-cond-tohit" placeholder="To-hit (e.g. -5, +1d4)" />
+                <input type="text" id="cb-cond-dmg" placeholder="Dmg (e.g. 10, 1d6)" />
+                <input type="number" id="cb-cond-ac" value="0" placeholder="AC mod" />
+                <button class="btn small primary" type="submit">Add</button>
+              </form>
+            </details>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Bonus Damage Modifiers</div>
+            <div id="cb-sources-list" class="cb-sources-list"></div>
+            <details class="cb-add-details">
+              <summary>+ Add damage modifier</summary>
+              <form id="cb-add-src-form" class="cb-inline-form">
+                <input type="text" id="cb-src-name" placeholder="Name (e.g. Hex, Smite)" required />
+                <input type="text" id="cb-src-formula" value="1d6" placeholder="Formula (e.g. 1d6)" required />
+                <select id="cb-src-type"></select>
+                <select id="cb-src-crit">
+                  <option value="dice">Double dice</option>
+                  <option value="result">Double dice result</option>
+                  <option value="none">Do not double</option>
+                </select>
+                <select id="cb-src-cond">
+                  <option value="always">Always</option>
+                  <option value="crit">Critical hit</option>
+                  <option value="noncrit">Non-crit</option>
+                </select>
+                <button class="btn small primary" type="submit">Add</button>
+              </form>
+            </details>
+          </div>
+        </div>
+
+        <!-- Sheet Resources & Spell Slots -->
+        <div class="card hidden" id="cb-resources-card">
+          <div class="card-title">Resources &amp; Spell Slots (Sheet)</div>
+          <div id="cb-resources-list" class="stack-list"></div>
+        </div>
+
+        <!-- Quick Ability Checks & Saves -->
+        <details class="card accordion">
+          <summary class="card-title">Quick Ability Checks &amp; Saves</summary>
+          <div id="cb-abilities-strip" class="cb-abilities-strip"></div>
+        </details>
+
+        <!-- Currency (Sheet-backed) -->
+        <details class="card accordion">
+          <summary class="card-title">Currency (Sheet) · <span id="cb-gp-summary" class="muted">0 GP</span></summary>
+          <div id="cb-currency-grid" class="cb-currency-grid"></div>
+        </details>
+      </div>
+
+      <!-- Slide-over Roll History Drawer -->
+      <aside id="cb-history-panel" class="cb-history-panel hidden" aria-label="Roll history">
+        <div class="card-header-row">
+          <div class="card-title">Roll History</div>
+          <div class="seg-group">
+            <button class="btn small danger" id="cb-history-clear" type="button">Clear</button>
+            <button class="icon-btn" id="cb-history-close" type="button" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="cb-history-list" class="cb-history-list"></div>
+      </aside>
+    </section>
+
     <!-- TAB 2: INTERACTIVE PDF SHEET VIEW -->
     <section id="tab-sheet" class="tab-panel">
       <div class="sheet-toolbar">
@@ -241,7 +390,8 @@
 
   <!-- iOS Bottom Tab Bar -->
   <nav class="tabbar" role="tablist">
-    <button class="tab-btn active" data-tab="play" type="button"><span class="tab-ico">⚔</span><span>Play</span></button>
+    <button class="tab-btn active" data-tab="play" type="button"><span class="tab-ico">🛡</span><span>Play</span></button>
+    <button class="tab-btn" data-tab="combat" type="button"><span class="tab-ico">⚔</span><span>Combat</span></button>
     <button class="tab-btn" data-tab="sheet" type="button"><span class="tab-ico">📄</span><span>Sheet</span></button>
     <button class="tab-btn" data-tab="tools" type="button"><span class="tab-ico">⚙</span><span>Tools</span></button>
     <button class="tab-btn" data-tab="library" type="button"><span class="tab-ico">☁</span><span>Git</span></button>
@@ -312,6 +462,7 @@
     </div>
   </div>
 
+  <script src="/combat.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

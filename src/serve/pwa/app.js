@@ -344,6 +344,13 @@
   function switchTab(name) {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
+    if (name === 'combat') {
+      try {
+        window.CombatDashboard?.render(appState.sheet);
+      } catch (err) {
+        console.error('CombatDashboard render failed:', err);
+      }
+    }
     if (name === 'sheet' && appState.sheet) loadPdfPage();
     if (name === 'library') refreshLibrary();
     if (name === 'tools' && appState.sheet) renderFieldList();
@@ -787,11 +794,20 @@
   }
 
   // --- PLAY / TABLE VIEW ---
+  function safeRenderCombat() {
+    try {
+      window.CombatDashboard?.render(appState.sheet);
+    } catch (err) {
+      console.error('CombatDashboard render failed:', err);
+    }
+  }
+
   function renderPlay() {
     const s = appState.sheet;
     if (!s || !s.open) {
       $('play-empty').classList.remove('hidden');
       $('play-content').classList.add('hidden');
+      safeRenderCombat();
       return;
     }
     $('play-empty').classList.add('hidden');
@@ -875,7 +891,7 @@
         pip.className = `slot-pip ${box.checked ? 'used' : ''}`;
         pip.textContent = String(idx + 1);
         pip.title = box.field;
-        pip.addEventListener('click', () => activateField(box.field, 0));
+        pip.addEventListener('click', () => activateField(box.field, box.widgetIndex ?? 0));
         pips.appendChild(pip);
       });
       row.appendChild(left);
@@ -909,11 +925,7 @@
       minus.addEventListener('click', () => {
         const target = currentSessionRef();
         if (!target) return;
-        enqueueStep(target, (ref) => {
-          const latest = (appState.sheet?.resources || []).find((x) => x.usedField === r.usedField);
-          const curUsed = parseInt((latest ? latest.used : r.used) || '0', 10) || 0;
-          return editField(r.usedField, String(Math.max(0, curUsed - 1)), 'user', ref);
-        });
+        enqueueStep(target, (ref) => adjustField({ field: r.usedField, delta: -1, min: 0 }, ref));
       });
       const plus = document.createElement('button');
       plus.type = 'button';
@@ -922,11 +934,12 @@
       plus.addEventListener('click', () => {
         const target = currentSessionRef();
         if (!target) return;
-        enqueueStep(target, (ref) => {
-          const latest = (appState.sheet?.resources || []).find((x) => x.usedField === r.usedField);
-          const curUsed = parseInt((latest ? latest.used : r.used) || '0', 10) || 0;
-          return editField(r.usedField, String(curUsed + 1), 'user', ref);
-        });
+        enqueueStep(target, (ref) => adjustField({
+          field: r.usedField,
+          delta: 1,
+          min: 0,
+          maxField: r.id ? `Limited Feature Max Usages ${r.id}` : undefined,
+        }, ref));
       });
       ctrls.appendChild(minus);
       ctrls.appendChild(plus);
@@ -955,6 +968,7 @@
       block.innerHTML = `<div class="vital-label">${esc(n.label)}</div><pre>${esc(n.value)}</pre>`;
       notesList.appendChild(block);
     });
+    safeRenderCombat();
   }
 
   function enqueueStep(target, fn) {
@@ -974,24 +988,22 @@
       const delta = parseInt(btn.dataset.hpDelta, 10);
       const target = currentSessionRef();
       if (!target) return;
-      enqueueStep(target, (ref) => {
-        if (!appState.sheet || !appState.sheet.open) return;
-        const v = appState.sheet.vitals || {};
-        const cur = parseInt(v.hpCurrent, 10);
-        const max = parseInt(v.hpMax, 10);
-        const base = isNaN(cur) ? (isNaN(max) ? 0 : max) : cur;
-        const next = Math.max(0, base + delta);
-        return editField('HP Current', String(next), 'user', ref);
-      });
+      enqueueStep(target, (ref) => adjustField({
+        field: 'HP Current',
+        delta,
+        min: 0,
+        maxField: 'HP Max',
+        blankDefaultFromField: 'HP Max',
+      }, ref));
     });
   });
   $('btn-hp-full').addEventListener('click', () => {
     const target = currentSessionRef();
     if (!target) return;
-    enqueueStep(target, (ref) => {
-      const max = appState.sheet?.vitals?.hpMax;
-      if (max) return editField('HP Current', String(max), 'user', ref);
-    });
+    enqueueStep(target, (ref) => adjustField({
+      field: 'HP Current',
+      copyFromField: 'HP Max',
+    }, ref));
   });
   $('btn-hp-edit').addEventListener('click', () => openFieldEditorByName('HP Current'));
   $('btn-hp-temp').addEventListener('click', () => openFieldEditorByName('HP Temp'));
@@ -1351,8 +1363,24 @@
         json: Object.assign({ field, value, mode }, targetPayload(target)),
       });
       await handleActionResponse(res);
+      return true;
     } catch (err) {
       showBanner(err.message, 'err');
+      return false;
+    }
+  }
+
+  async function adjustField(payload, target = null) {
+    try {
+      const res = await api('/api/session/adjust', {
+        method: 'POST',
+        json: Object.assign({}, payload, targetPayload(target)),
+      });
+      await handleActionResponse(res);
+      return true;
+    } catch (err) {
+      showBanner(err.message, 'err');
+      return false;
     }
   }
 
@@ -2852,6 +2880,27 @@
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
   }
+
+  window.CombatDashboard?.init({
+    adjustField: (payload) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => adjustField(payload, ref));
+    },
+    activateField: (field, widgetIndex = 0) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => activateField(field, widgetIndex, false, false, ref));
+    },
+    runCommand: (action) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => runCommand(action, ref));
+    },
+    showBanner: (msg, kind) => showBanner(msg, kind),
+    isActiveTab: () => $('tab-combat')?.classList.contains('active') === true,
+    openLibrary: () => switchTab('library'),
+  });
 
   // Boot
   updateConnDot();
