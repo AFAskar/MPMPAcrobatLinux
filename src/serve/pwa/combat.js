@@ -8,32 +8,37 @@
   const FORMULA_PATTERN = /^[+-]?(?:\d*d\d+|\d+)(?:[+-](?:\d*d\d+|\d+))*$/;
   const TERM_PATTERN = /([+-]?)(\d*d\d+|\d+)/g;
   const MAX_HISTORY = 50;
-  const STORAGE_PREFIX = 'mpmb_combat_overlay_v1:';
+  const STORAGE_PREFIX = 'mpmb_combat_overlay_v2:';
 
   let bridge = null;
   let currentSheet = null;
-  let currentSheetKey = null;
+  let currentSessionKey = null;
+  let currentStorageKey = null;
 
   function defaultConditions() {
     return [
-      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Advantage on melee STR attacks; attacks against you have advantage.' },
-      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Bonus melee damage while raging.' },
-      { id: 'bless', name: 'Bless', active: false, effect: 'none', toHit: '+1d4', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Add 1d4 to attack rolls and saving throws.' },
-      { id: 'blinded', name: 'Blinded', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Attack rolls have disadvantage.' },
-      { id: 'frightened', name: 'Frightened', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Disadvantage while source of fear is in sight.' },
-      { id: 'poisoned', name: 'Poisoned', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Disadvantage on attack rolls and ability checks.' },
-      { id: 'prone', name: 'Prone', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Disadvantage on attack rolls.' },
-      { id: 'restrained', name: 'Restrained', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Attack rolls have disadvantage; speed 0.' },
-      { id: 'invisible', name: 'Invisible', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, note: 'Advantage on attack rolls against targets that cannot see you.' },
+      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'Advantage on melee STR attacks (PC only).' },
+      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'Bonus melee damage while raging (PC only).' },
+      { id: 'bless', name: 'Bless', active: false, effect: 'none', toHit: '+1d4', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: true, appliesToChecks: false, note: 'Add 1d4 to PC attack rolls and saving throws.' },
+      { id: 'blinded', name: 'Blinded', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage.' },
+      { id: 'frightened', name: 'Frightened', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, note: 'PC disadvantage on attack rolls and ability checks.' },
+      { id: 'poisoned', name: 'Poisoned', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, note: 'PC disadvantage on attack rolls and ability checks.' },
+      { id: 'prone', name: 'Prone', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage.' },
+      { id: 'restrained', name: 'Restrained', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage; speed 0.' },
+      { id: 'invisible', name: 'Invisible', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC advantage on attack rolls against targets that cannot see you.' },
     ];
   }
 
-  let overlay = {
-    prefs: {},
-    extraSources: [],
-    conditions: defaultConditions(),
-    history: [],
-  };
+  function freshOverlay() {
+    return {
+      prefs: {},
+      extraSources: [],
+      conditions: defaultConditions(),
+      history: [],
+    };
+  }
+
+  let overlay = freshOverlay();
   const currentTurn = new Map();
   let historyOpen = false;
   let lastError = '';
@@ -96,40 +101,75 @@
 
   function extractSheetDamageFormula(raw) {
     const seg = String(raw ?? '').split('/')[0].trim();
-    if (!seg) return null;
+    if (!seg || seg === '—' || seg === '-' || seg.toLowerCase() === 'none') {
+      return { ok: true, formula: null };
+    }
     try {
       parseFormula(seg);
-      return seg;
+      return { ok: true, formula: seg };
     } catch (_) {}
-    const norm = normalizeMinus(seg);
-    const m = norm.match(/^[\ddD+\-\s]+/);
-    if (!m) return null;
-    const cand = m[0].trim().replace(/[+-]+$/, '').trim();
-    if (!cand) return null;
-    try {
-      parseFormula(cand);
-      return cand;
-    } catch (_) {
-      return null;
+    const norm = normalizeMinus(seg).trim();
+    const parts = norm.split(/\s+/);
+    if (parts.length >= 2) {
+      const last = parts[parts.length - 1].toLowerCase();
+      if (DAMAGE_TYPES.includes(last)) {
+        const candidate = parts.slice(0, -1).join(' ').trim();
+        if (candidate) {
+          try {
+            parseFormula(candidate);
+            return { ok: true, formula: candidate };
+          } catch (_) {}
+        }
+      }
     }
+    return {
+      ok: false,
+      formula: null,
+      warning: `Unsupported damage formula '${seg}'; edit the sheet or roll manually.`,
+    };
   }
 
   function parseToHit(raw) {
     const trimmed = String(raw ?? '').trim();
-    if (!trimmed) return { kind: 'direct' };
+    if (!trimmed || trimmed === '—' || trimmed === '-' || /^(auto|direct)$/i.test(trimmed)) {
+      return { kind: 'direct' };
+    }
     const bonus = parseSignedInt(trimmed);
-    if (bonus !== null) return { kind: 'attack', bonus };
+    if (bonus !== null) return { kind: 'attack', bonus, extraFormula: null };
+    try {
+      parseFormula(trimmed);
+      return { kind: 'attack', bonus: 0, extraFormula: trimmed };
+    } catch (_) {}
+
     const upper = trimmed.toUpperCase();
+    const tokens = upper.split(/\s+/);
     const abilities = ['STR', 'DEX', 'CON', 'INT', 'WIS', 'CHA'];
-    const ability = abilities.find((ab) => upper.split(/\s+/).some((t) => t === ab || t.startsWith(`${ab}:`))) || null;
-    if (upper.includes('DC') || ability) {
-      const m = upper.match(/\d+/);
-      if (m) {
-        const dc = parseInt(m[0], 10);
-        if (dc >= 1 && dc <= 60) return { kind: 'save', ability, dc };
+    const parseDcNum = (tok) => {
+      if (!/^\d+$/.test(tok)) return null;
+      const n = parseInt(tok, 10);
+      return n >= 1 && n <= 60 ? n : null;
+    };
+    if (tokens.length === 1 && tokens[0].startsWith('DC')) {
+      const dc = parseDcNum(tokens[0].slice(2));
+      if (dc !== null) return { kind: 'save', ability: null, dc };
+    } else if (tokens.length === 2) {
+      if (tokens[0] === 'DC') {
+        const dc = parseDcNum(tokens[1]);
+        if (dc !== null) return { kind: 'save', ability: null, dc };
+      }
+      const ab0 = tokens[0].replace(/:$/, '');
+      if (abilities.includes(ab0)) {
+        const dc = tokens[1].startsWith('DC') ? parseDcNum(tokens[1].slice(2)) : parseDcNum(tokens[1]);
+        if (dc !== null) return { kind: 'save', ability: ab0, dc };
+      }
+    } else if (tokens.length === 3) {
+      const ab0 = tokens[0].replace(/:$/, '');
+      if (abilities.includes(ab0) && tokens[1] === 'DC') {
+        const dc = parseDcNum(tokens[2]);
+        if (dc !== null) return { kind: 'save', ability: ab0, dc };
       }
     }
-    return { kind: 'direct' };
+    return { kind: 'unsupported', raw: trimmed };
   }
 
   function randomDie(sides) {
@@ -147,43 +187,131 @@
     return Math.floor(Math.random() * sides) + 1;
   }
 
-  // --- Persistence (localStorage overlay per sheet, never mutating PDF) ---
+  // --- Strict Sanitization & Sheet-Isolated Persistence ---
 
-  function sheetOverlayKey(sheet) {
-    if (!sheet || !sheet.open) return null;
-    return STORAGE_PREFIX + (sheet.sheet || sheet.character?.name || 'default');
+  function cleanCondition(c) {
+    if (!c || typeof c !== 'object') return null;
+    const name = String(c.name ?? '').trim().slice(0, 120);
+    if (!name) return null;
+    const effect = ['none', 'advantage', 'extra', 'disadvantage'].includes(c.effect) ? c.effect : 'none';
+    const acRaw = parseSignedInt(String(c.ac ?? 0)) ?? 0;
+    const ac = Math.max(-100, Math.min(100, acRaw));
+    const toHit = typeof c.toHit === 'string' ? c.toHit.trim().slice(0, 120) : '';
+    const damage = typeof c.damage === 'string' ? c.damage.trim().slice(0, 120) : '';
+    try { if (toHit) parseFormula(toHit); } catch (_) { return null; }
+    try { if (damage) parseFormula(damage); } catch (_) { return null; }
+    return {
+      id: typeof c.id === 'string' && c.id ? c.id.slice(0, 120) : uid(),
+      name,
+      active: c.active === true,
+      effect,
+      toHit,
+      damage,
+      damageType: c.damageType === 'primary' || DAMAGE_TYPES.includes(c.damageType) ? c.damageType : 'primary',
+      damageCrit: ['dice', 'result', 'none'].includes(c.damageCrit) ? c.damageCrit : 'none',
+      ac,
+      actorScope: typeof c.actorScope === 'string' && c.actorScope ? c.actorScope.slice(0, 60) : 'pc',
+      appliesToSaves: c.appliesToSaves === true,
+      appliesToChecks: c.appliesToChecks === true,
+      note: typeof c.note === 'string' ? c.note.slice(0, 500) : '',
+    };
   }
 
-  function loadOverlay(sheet) {
-    const key = sheetOverlayKey(sheet);
-    if (key === currentSheetKey) return;
-    currentSheetKey = key;
+  function cleanSource(s) {
+    if (!s || typeof s !== 'object') return null;
+    const name = String(s.name ?? '').trim().slice(0, 120);
+    const formula = String(s.formula ?? '').trim().slice(0, 250);
+    if (!name || !formula) return null;
+    try { parseFormula(formula); } catch (_) { return null; }
+    return {
+      id: typeof s.id === 'string' && s.id ? s.id.slice(0, 120) : uid(),
+      name,
+      enabled: s.enabled !== false,
+      formula,
+      damageType: DAMAGE_TYPES.includes(s.damageType) || s.damageType === 'primary' ? s.damageType : 'untyped',
+      critMode: ['dice', 'result', 'none'].includes(s.critMode) ? s.critMode : 'dice',
+      condition: ['always', 'crit', 'noncrit', 'natural_gt'].includes(s.condition) ? s.condition : 'always',
+      scope: typeof s.scope === 'string' ? s.scope.slice(0, 60) : '',
+    };
+  }
+
+  function cleanHistoryEntry(h) {
+    if (!h || typeof h !== 'object') return null;
+    const label = String(h.label ?? '').slice(0, 160);
+    const headline = String(h.headline ?? '').slice(0, 120);
+    const breakdown = String(h.breakdown ?? '').slice(0, 4000);
+    if (!label && !breakdown) return null;
+    const time = Number.isFinite(Number(h.time)) ? Number(h.time) : Date.now();
+    return { id: typeof h.id === 'string' && h.id ? h.id : uid(), time, label, headline, breakdown };
+  }
+
+  function cleanPrefsMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [k, v] of Object.entries(raw)) {
+      if (!v || typeof v !== 'object') continue;
+      out[String(k).slice(0, 60)] = {
+        repeatCount: Math.max(1, Math.min(6, Number(v.repeatCount) || 1)),
+        rollMode: ['normal', 'advantage', 'disadvantage', 'super'].includes(v.rollMode) ? v.rollMode : 'normal',
+        critThreshold: Math.max(15, Math.min(20, Number(v.critThreshold) || 20)),
+        critMode: ['dice', 'result', 'none'].includes(v.critMode) ? v.critMode : 'dice',
+        toHitAdjustment: typeof v.toHitAdjustment === 'string' ? v.toHitAdjustment.slice(0, 120) : '',
+      };
+    }
+    return out;
+  }
+
+  function resetTransientState() {
+    currentSessionKey = null;
+    currentStorageKey = null;
     currentTurn.clear();
     lastError = '';
-    overlay = {
-      prefs: {},
-      extraSources: [],
-      conditions: defaultConditions(),
-      history: [],
-    };
-    if (!key) return;
+    overlay = freshOverlay();
+  }
+
+  function syncOverlayForSheet(sheet) {
+    if (!sheet || !sheet.open) {
+      resetTransientState();
+      return;
+    }
+    const path = typeof sheet.path === 'string' && sheet.path.trim() ? sheet.path.trim() : null;
+    const sessId = typeof sheet.sessionId === 'string' && sheet.sessionId.trim() ? sheet.sessionId.trim() : '';
+    const sessionKey = `${path || 'ephemeral'}::${sessId}`;
+    const storageKey = path ? STORAGE_PREFIX + encodeURIComponent(path) : null;
+
+    if (sessionKey === currentSessionKey) return;
+    currentSessionKey = sessionKey;
+    currentStorageKey = storageKey;
+    currentTurn.clear();
+    lastError = '';
+    overlay = freshOverlay();
+
+    if (!storageKey) return;
     try {
-      const raw = localStorage.getItem(key);
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return;
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        if (parsed.prefs && typeof parsed.prefs === 'object') overlay.prefs = parsed.prefs;
-        if (Array.isArray(parsed.extraSources)) overlay.extraSources = parsed.extraSources;
-        if (Array.isArray(parsed.conditions) && parsed.conditions.length) overlay.conditions = parsed.conditions;
-        if (Array.isArray(parsed.history)) overlay.history = parsed.history.slice(0, MAX_HISTORY);
+      if (!parsed || typeof parsed !== 'object') return;
+      overlay.prefs = cleanPrefsMap(parsed.prefs);
+      if (Array.isArray(parsed.extraSources)) {
+        overlay.extraSources = parsed.extraSources.map(cleanSource).filter(Boolean).slice(0, 100);
       }
-    } catch (_) {}
+      if (Array.isArray(parsed.conditions)) {
+        const cleaned = parsed.conditions.map(cleanCondition).filter(Boolean).slice(0, 50);
+        if (cleaned.length) overlay.conditions = cleaned;
+      }
+      if (Array.isArray(parsed.history)) {
+        overlay.history = parsed.history.map(cleanHistoryEntry).filter(Boolean).slice(0, MAX_HISTORY);
+      }
+    } catch (_) {
+      overlay = freshOverlay();
+    }
   }
 
   function saveOverlay() {
-    if (!currentSheetKey) return;
+    if (!currentStorageKey) return;
     try {
-      localStorage.setItem(currentSheetKey, JSON.stringify(overlay));
+      localStorage.setItem(currentStorageKey, JSON.stringify(overlay));
     } catch (_) {}
   }
 
@@ -212,6 +340,7 @@
       isCompanion: false,
       attacks: (sheet.attacks || []).map((a) => ({
         key: `pc:${a.index}`,
+        actorId: 'pc',
         name: a.name || `Attack ${a.index}`,
         toHit: a.toHit || '',
         damage: a.damage || '',
@@ -229,6 +358,7 @@
         companion: comp,
         attacks: (comp.attacks || []).map((a) => ({
           key: a.key || `${comp.id}:${a.index}`,
+          actorId: comp.id,
           name: a.name || `Attack ${a.index}`,
           toHit: a.toHit || '',
           damage: a.damage || '',
@@ -249,6 +379,10 @@
     return null;
   }
 
+  function conditionMatchesActor(c, actorId) {
+    return !c.actorScope || c.actorScope === 'all' || c.actorScope === actorId;
+  }
+
   // --- Roll Engine ---
 
   function resolveD20Pool(mode, conditions) {
@@ -256,7 +390,7 @@
     let hasDis = mode === 'disadvantage';
     let extra = 0;
     for (const c of conditions) {
-      if (!c.active) continue;
+      if (!c || !c.active) continue;
       if (c.effect === 'advantage') advCount = Math.max(advCount, 1);
       else if (c.effect === 'extra') { advCount = Math.max(advCount, 1); extra += 1; }
       else if (c.effect === 'disadvantage') hasDis = true;
@@ -298,6 +432,10 @@
 
   function rollStrike(attack, label, prefs, extraSources, conditions) {
     const rollKind = parseToHit(attack.toHit);
+    const actorId = attack.actorId || 'pc';
+    const scopedConditions = conditions.filter((c) => c && c.active && conditionMatchesActor(c, actorId));
+    const warnings = [];
+
     let d20Rolls = [];
     let keptIndex = 0;
     let keptD20 = 0;
@@ -311,7 +449,7 @@
 
     if (rollKind.kind === 'attack') {
       baseBonus = rollKind.bonus;
-      const pool = resolveD20Pool(prefs.rollMode, conditions);
+      const pool = resolveD20Pool(prefs.rollMode, scopedConditions);
       for (let i = 0; i < pool.count; i++) d20Rolls.push(randomDie(20));
       for (let i = 1; i < d20Rolls.length; i++) {
         if ((pool.keepHigh && d20Rolls[i] > d20Rolls[keptIndex]) || (!pool.keepHigh && d20Rolls[i] < d20Rolls[keptIndex])) {
@@ -321,11 +459,12 @@
       keptD20 = d20Rolls[keptIndex];
 
       const adjTerms = [];
+      if (rollKind.extraFormula) adjTerms.push(...parseFormula(rollKind.extraFormula));
       if (prefs.toHitAdjustment && prefs.toHitAdjustment.trim()) {
         adjTerms.push(...parseFormula(prefs.toHitAdjustment));
       }
-      for (const c of conditions) {
-        if (c.active && c.toHit && c.toHit.trim()) {
+      for (const c of scopedConditions) {
+        if (c.toHit && c.toHit.trim()) {
           adjTerms.push(...parseFormula(c.toHit));
         }
       }
@@ -337,6 +476,8 @@
       const thresh = Math.max(15, Math.min(20, Number(prefs.critThreshold) || 20));
       critical = !naturalOne && keptD20 >= thresh;
       hit = !naturalOne;
+    } else if (rollKind.kind === 'unsupported') {
+      warnings.push(`Unsupported to-hit expression '${rollKind.raw}'; resolve attack roll manually.`);
     }
 
     const damageRows = [];
@@ -345,26 +486,28 @@
     const primaryType = attack.damageType || 'untyped';
 
     if (hit) {
-      const dmgFormula = extractSheetDamageFormula(attack.damage);
-      if (dmgFormula) {
-        const terms = parseFormula(dmgFormula);
+      const dmgRes = extractSheetDamageFormula(attack.damage);
+      if (dmgRes.ok && dmgRes.formula) {
+        const terms = parseFormula(dmgRes.formula);
         const { rolled, total } = rollTerms(terms, prefs.critMode, critical);
         const clamped = Math.max(0, total);
         byType[primaryType] = (byType[primaryType] || 0) + clamped;
         damageRows.push({
           name: attack.name,
           damageType: primaryType,
-          formula: dmgFormula,
+          formula: dmgRes.formula,
           terms: rolled,
           total: clamped,
         });
+      } else if (!dmgRes.ok && dmgRes.warning) {
+        warnings.push(dmgRes.warning);
       }
 
       const isAttackRoll = rollKind.kind === 'attack';
 
       for (const src of extraSources) {
-        if (!src.enabled) continue;
-        if (src.scope && src.scope !== attack.key) continue;
+        if (!src || !src.enabled) continue;
+        if (src.scope ? src.scope !== attack.key : actorId !== 'pc') continue;
         let triggered = true;
         if (src.condition === 'crit') triggered = isAttackRoll && critical;
         else if (src.condition === 'noncrit') triggered = !critical;
@@ -387,8 +530,8 @@
       }
 
       if (isAttackRoll) {
-        for (const c of conditions) {
-          if (!c.active || !c.damage || !c.damage.trim()) continue;
+        for (const c of scopedConditions) {
+          if (!c.damage || !c.damage.trim()) continue;
           const terms = parseFormula(c.damage);
           const { rolled, total } = rollTerms(terms, c.damageCrit || 'none', critical);
           const dtype = !c.damageType || c.damageType === 'primary' ? primaryType : c.damageType;
@@ -404,7 +547,13 @@
       }
     }
 
-    const totalDamage = Math.max(0, damageRows.reduce((s, r) => s + r.total, 0));
+    // Clamp each damage type net total >= 0 so typed totals always reconcile with totalDamage.
+    let totalDamage = 0;
+    for (const k of Object.keys(byType)) {
+      if (byType[k] < 0) byType[k] = 0;
+      totalDamage += byType[k];
+    }
+
     return {
       label,
       rollKind,
@@ -422,6 +571,7 @@
       excluded,
       totalDamage,
       byType,
+      warning: warnings.length ? warnings.join(' ') : null,
     };
   }
 
@@ -432,6 +582,8 @@
       head = `${actorName} — ${st.label}: d20 [${st.d20Rolls.join(', ')}] → ${st.keptD20} ${signed(st.baseBonus + st.adjTotal)} = ${st.attackTotal}${tag}`;
     } else if (st.rollKind.kind === 'save') {
       head = `${actorName} — ${st.label} (${st.rollKind.ability || 'Save'} DC ${st.rollKind.dc})`;
+    } else if (st.rollKind.kind === 'unsupported') {
+      head = `${actorName} — ${st.label} [Unsupported to-hit: ${st.rollKind.raw}]`;
     } else {
       head = `${actorName} — ${st.label}`;
     }
@@ -465,6 +617,8 @@
               : `${st.attackTotal} · ${st.totalDamage}`;
         } else if (st.rollKind.kind === 'save') {
           summary = `${st.rollKind.ability || 'Save'} DC ${st.rollKind.dc} · ${st.totalDamage}`;
+        } else if (st.rollKind.kind === 'unsupported') {
+          summary = `Unsupported (${st.rollKind.raw})`;
         }
         chips.push({ name: st.label, summary, critical: st.critical, miss: !st.hit });
       }
@@ -589,13 +743,28 @@
     }
   }
 
-  function rollCheck(label, bonusRaw) {
+  function rollCheck(label, bonusRaw, checkKind = 'check') {
     const bonus = parseSignedInt(bonusRaw) ?? 0;
-    const d20 = randomDie(20);
-    const total = d20 + bonus;
-    const breakdown = `${label}: d20 [${d20}] ${signed(bonus)} = ${total}`;
+    const applicable = overlay.conditions.filter(
+      (c) => c && c.active && conditionMatchesActor(c, 'pc') && (checkKind === 'save' ? c.appliesToSaves : c.appliesToChecks)
+    );
+    const pool = resolveD20Pool('normal', applicable);
+    const rolls = [];
+    for (let i = 0; i < pool.count; i++) rolls.push(randomDie(20));
+    const kept = pool.keepHigh ? Math.max(...rolls) : Math.min(...rolls);
+    let adjTotal = 0;
+    for (const c of applicable) {
+      if (c.toHit && c.toHit.trim()) {
+        try {
+          adjTotal += rollTerms(parseFormula(c.toHit), 'none', false).total;
+        } catch (_) {}
+      }
+    }
+    const total = kept + bonus + adjTotal;
+    const adjPart = adjTotal !== 0 ? ` ${signed(adjTotal)}` : '';
+    const breakdown = `${label}: d20 [${rolls.join(', ')}] → ${kept} ${signed(bonus)}${adjPart} = ${total}`;
     pushHistory(label, String(total), breakdown);
-    bridge?.showBanner?.(`${label}: ${total} (d20: ${d20} ${signed(bonus)})`, 'ok');
+    bridge?.showBanner?.(`${label}: ${total} (d20: ${rolls.join(', ')} ${signed(bonus)}${adjPart})`, 'ok');
     renderHistoryDrawer();
   }
 
@@ -615,7 +784,7 @@
     }
   }
 
-  // --- Faceted SVG Polyhedral Dice (inspired by CombatDashboard) ---
+  // --- Faceted SVG Polyhedral Dice ---
 
   function svgNode(tag, attrs = {}) {
     const x = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -684,7 +853,11 @@
   // --- UI Rendering ---
 
   function activeAcDelta() {
-    return overlay.conditions.reduce((s, c) => s + (c.active ? Number(c.ac) || 0 : 0), 0);
+    return overlay.conditions.reduce((s, c) => {
+      if (!c || !c.active || !conditionMatchesActor(c, 'pc')) return s;
+      const ac = Math.max(-100, Math.min(100, Number(c.ac) || 0));
+      return s + ac;
+    }, 0);
   }
 
   function toggleHistory(open) {
@@ -779,6 +952,8 @@
       else if (st.naturalOne) head.append(el('span', 'cb-status miss', 'MISS'));
     } else if (st.rollKind.kind === 'save') {
       head.append(el('span', 'cb-status save', `${st.rollKind.ability || 'Save'} DC ${st.rollKind.dc}`));
+    } else if (st.rollKind.kind === 'unsupported') {
+      head.append(el('span', 'cb-status miss', `Unsupported (${st.rollKind.raw})`));
     }
 
     const reroll = el('button', 'btn small cb-reroll', '↻');
@@ -787,6 +962,10 @@
     reroll.onclick = () => rerollStrike(attackKey, idx);
     head.append(reroll);
     card.append(head);
+
+    if (st.warning) {
+      card.append(el('div', 'cb-error', st.warning));
+    }
 
     if (st.rollKind.kind === 'attack') {
       const diceRow = el('div', 'cb-dice-row');
@@ -844,17 +1023,22 @@
 
       if (actor.isCompanion && actor.companion) {
         const comp = actor.companion;
+        const compId = comp.id;
         const hpWrap = el('div', 'seg-group');
-        const hpCur = parseSignedInt(comp.hpCurrent) ?? 0;
-        const hpMax = parseSignedInt(comp.hpMax) ?? 0;
         hpWrap.append(el('span', 'status-badge', `HP ${comp.hpCurrent || '—'}/${comp.hpMax || '—'}`));
         for (const delta of [-5, -1, 1, 5]) {
           const b = el('button', `btn small ${delta < 0 ? 'danger' : 'success'}`, delta > 0 ? `+${delta}` : String(delta));
           b.type = 'button';
           b.onclick = () => {
-            const next = Math.max(0, hpCur + delta);
-            const clamped = hpMax > 0 ? Math.min(hpMax, next) : next;
-            bridge?.editField?.(comp.hpField, String(clamped));
+            bridge?.enqueueSheetEdit?.((latest) => {
+              const latestComp = (latest.companions || []).find((c) => c.id === compId);
+              if (!latestComp) return null;
+              const cur = parseSignedInt(latestComp.hpCurrent) ?? 0;
+              const max = parseSignedInt(latestComp.hpMax) ?? 0;
+              const next = Math.max(0, cur + delta);
+              const clamped = max > 0 ? Math.min(max, next) : next;
+              return { field: latestComp.hpField, value: String(clamped) };
+            });
           };
           hpWrap.append(b);
         }
@@ -947,13 +1131,14 @@
     const root = $('cb-conditions-list');
     if (!root) return;
     root.replaceChildren();
-    const activeCount = overlay.conditions.filter((c) => c.active).length;
+    const activeCount = overlay.conditions.filter((c) => c && c.active).length;
     const badge = $('cb-cond-count');
     if (badge) badge.textContent = activeCount ? `${activeCount} active` : 'None active';
     const clr = $('cb-cond-clear');
     if (clr) clr.classList.toggle('hidden', activeCount === 0);
 
     for (const c of overlay.conditions) {
+      if (!c) continue;
       const chip = el('button', `cb-cond-chip${c.active ? ' active' : ''}`, c.name);
       chip.type = 'button';
       const meta = [
@@ -977,10 +1162,11 @@
     if (!root) return;
     root.replaceChildren();
     if (!overlay.extraSources.length) {
-      root.append(el('p', 'muted small-text', 'Add situational damage (Hex, Hunter’s Mark, Sneak Attack, Smite, Brutal Critical) to auto-include on attack rolls.'));
+      root.append(el('p', 'muted small-text', 'Add situational damage (Hex, Hunter’s Mark, Sneak Attack, Smite, Brutal Critical) to auto-include on PC attack rolls.'));
       return;
     }
     overlay.extraSources.forEach((src, idx) => {
+      if (!src) return;
       const row = el('div', 'cb-src-row');
       const lbl = el('label', 'cb-src-toggle');
       const chk = el('input');
@@ -1011,7 +1197,7 @@
     const initBtn = $('cb-init-btn');
     if (initBtn) {
       initBtn.textContent = `Init ${v.init || '—'} 🎲`;
-      initBtn.onclick = () => rollCheck('Initiative', v.init || '0');
+      initBtn.onclick = () => rollCheck('Initiative', v.init || '0', 'check');
     }
     if ($('cb-speed')) $('cb-speed').textContent = v.speed || '—';
     if ($('cb-prof')) $('cb-prof').textContent = v.proficiency || '—';
@@ -1046,7 +1232,7 @@
       if ($('cb-hp-temp')) $('cb-hp-temp').textContent = tempVal;
     }
 
-    // Resources (sheet-backed)
+    // Resources (sheet-backed, computed against latest accepted sheet inside enqueueStep)
     const resCard = $('cb-resources-card');
     const resList = $('cb-resources-list');
     const resources = sheet.resources || [];
@@ -1054,6 +1240,7 @@
       resCard.classList.toggle('hidden', !resources.length && !(sheet.spellSlots || []).length);
       resList.replaceChildren();
       for (const r of resources) {
+        const usedField = r.usedField;
         const row = el('div', 'row-card');
         const usedNum = parseSignedInt(r.used) ?? 0;
         const maxNum = parseSignedInt(r.max) ?? 0;
@@ -1065,14 +1252,21 @@
         const ctrls = el('div', 'seg-group');
         const minus = el('button', 'btn small', '−');
         minus.type = 'button';
-        minus.onclick = () => bridge?.editField?.(r.usedField, String(Math.max(0, usedNum - 1)));
+        minus.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
+          const latestR = (latest.resources || []).find((x) => x.usedField === usedField);
+          const curUsed = parseSignedInt(latestR ? latestR.used : r.used) ?? 0;
+          return { field: usedField, value: String(Math.max(0, curUsed - 1)) };
+        });
         const plus = el('button', 'btn small accent', '+ Use');
         plus.type = 'button';
         plus.disabled = maxNum > 0 && usedNum >= maxNum;
-        plus.onclick = () => {
-          const next = usedNum + 1;
-          bridge?.editField?.(r.usedField, String(maxNum > 0 ? Math.min(maxNum, next) : next));
-        };
+        plus.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
+          const latestR = (latest.resources || []).find((x) => x.usedField === usedField);
+          const curUsed = parseSignedInt(latestR ? latestR.used : r.used) ?? 0;
+          const curMax = parseSignedInt(latestR ? latestR.max : r.max) ?? 0;
+          const next = curUsed + 1;
+          return { field: usedField, value: String(curMax > 0 ? Math.min(curMax, next) : next) };
+        });
         ctrls.append(minus, plus);
         row.append(info, ctrls);
         resList.append(row);
@@ -1104,40 +1298,46 @@
         const btns = el('div', 'cb-ab-btns');
         const chk = el('button', 'btn small', `Chk ${ab.modifier || '+0'}`);
         chk.type = 'button';
-        chk.onclick = () => rollCheck(`${ab.label} Check`, ab.modifier || '0');
+        chk.onclick = () => rollCheck(`${ab.label} Check`, ab.modifier || '0', 'check');
         const sav = el('button', 'btn small', `Save ${ab.saveProf ? '● ' : ''}${ab.saveMod || ab.modifier || '+0'}`);
         sav.type = 'button';
-        sav.onclick = () => rollCheck(`${ab.label} Save`, ab.saveMod || ab.modifier || '0');
+        sav.onclick = () => rollCheck(`${ab.label} Save`, ab.saveMod || ab.modifier || '0', 'save');
         btns.append(chk, sav);
         box.append(btns);
         abRoot.append(box);
       }
     }
 
-    // Currency (sheet-backed)
+    // Currency (sheet-backed, computed against latest accepted sheet inside enqueueStep)
     const currRoot = $('cb-currency-grid');
     const c = sheet.currency || {};
     if ($('cb-gp-summary')) $('cb-gp-summary').textContent = `${c.gp || '0'} GP`;
     if (currRoot) {
       currRoot.replaceChildren();
       [
-        ['CP', 'Copper Pieces', c.cp],
-        ['SP', 'Silver Pieces', c.sp],
-        ['EP', 'Electrum Pieces', c.ep],
-        ['GP', 'Gold Pieces', c.gp],
-        ['PP', 'Platinum Pieces', c.pp],
-      ].forEach(([lbl, field, val]) => {
-        const curNum = parseSignedInt(val) ?? 0;
+        ['CP', 'cp', 'Copper Pieces'],
+        ['SP', 'sp', 'Silver Pieces'],
+        ['EP', 'ep', 'Electrum Pieces'],
+        ['GP', 'gp', 'Gold Pieces'],
+        ['PP', 'pp', 'Platinum Pieces'],
+      ].forEach(([lbl, key, field]) => {
+        const curNum = parseSignedInt(c[key]) ?? 0;
         const cell = el('div', 'cb-coin-cell');
         cell.append(el('span', 'vital-label', lbl));
         const ctrls = el('div', 'seg-group');
         const m = el('button', 'btn small', '−');
         m.type = 'button';
-        m.onclick = () => bridge?.editField?.(field, String(Math.max(0, curNum - 1)));
+        m.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
+          const latestVal = parseSignedInt(latest.currency?.[key]) ?? 0;
+          return { field, value: String(Math.max(0, latestVal - 1)) };
+        });
         const n = el('strong', 'cb-coin-val', String(curNum));
         const p = el('button', 'btn small', '+');
         p.type = 'button';
-        p.onclick = () => bridge?.editField?.(field, String(curNum + 1));
+        p.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
+          const latestVal = parseSignedInt(latest.currency?.[key]) ?? 0;
+          return { field, value: String(latestVal + 1) };
+        });
         ctrls.append(m, n, p);
         cell.append(ctrls);
         currRoot.append(cell);
@@ -1151,11 +1351,12 @@
     const content = $('combat-content');
     if (!empty || !content) return;
     if (!sheet || !sheet.open) {
+      resetTransientState();
       empty.classList.remove('hidden');
       content.classList.add('hidden');
       return;
     }
-    loadOverlay(sheet);
+    syncOverlayForSheet(sheet);
     empty.classList.add('hidden');
     content.classList.remove('hidden');
 
@@ -1173,6 +1374,10 @@
     if (historyOpen) renderHistoryDrawer();
   }
 
+  function isModalOpen() {
+    return !!document.querySelector('.modal-backdrop:not(.hidden), dialog[open]');
+  }
+
   function bindStaticControls() {
     $('cb-btn-go-library')?.addEventListener('click', () => bridge?.openLibrary?.());
     $('cb-btn-roll-all')?.addEventListener('click', rollAll);
@@ -1184,27 +1389,31 @@
       saveOverlay();
       renderHistoryDrawer();
     });
-    $('cb-btn-short-rest')?.addEventListener('click', () => bridge?.invokeMenu?.('ShortRestButton'));
-    $('cb-btn-long-rest')?.addEventListener('click', () => bridge?.invokeMenu?.('LongRestButton'));
+    $('cb-btn-short-rest')?.addEventListener('click', () => bridge?.runCommand?.('short_rest'));
+    $('cb-btn-long-rest')?.addEventListener('click', () => bridge?.runCommand?.('long_rest'));
 
     document.querySelectorAll('[data-cb-hp-delta]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!currentSheet?.open) return;
         const delta = parseInt(btn.dataset.cbHpDelta, 10) || 0;
-        const cur = parseSignedInt(currentSheet.vitals?.hpCurrent) ?? 0;
-        const max = parseSignedInt(currentSheet.vitals?.hpMax) ?? 0;
-        const next = Math.max(0, cur + delta);
-        const clamped = max > 0 ? Math.min(max, next) : next;
-        bridge?.editField?.('HP Current', String(clamped));
+        bridge?.enqueueSheetEdit?.((latest) => {
+          const cur = parseSignedInt(latest.vitals?.hpCurrent);
+          const max = parseSignedInt(latest.vitals?.hpMax);
+          const base = cur !== null ? cur : (max !== null ? max : 0);
+          const next = Math.max(0, base + delta);
+          const clamped = max !== null && max > 0 ? Math.min(max, next) : next;
+          return { field: 'HP Current', value: String(clamped) };
+        });
       });
     });
     $('cb-hp-full')?.addEventListener('click', () => {
-      const max = (currentSheet?.vitals?.hpMax || '').trim();
-      if (max) bridge?.editField?.('HP Current', max);
+      bridge?.enqueueSheetEdit?.((latest) => {
+        const max = (latest.vitals?.hpMax || '').trim();
+        return max ? { field: 'HP Current', value: max } : null;
+      });
     });
 
     $('cb-cond-clear')?.addEventListener('click', () => {
-      overlay.conditions.forEach((c) => { c.active = false; });
+      overlay.conditions.forEach((c) => { if (c) c.active = false; });
       saveOverlay();
       render(currentSheet);
     });
@@ -1223,6 +1432,7 @@
         render(currentSheet);
         return;
       }
+      const acRaw = parseSignedInt($('cb-cond-ac')?.value || '0') ?? 0;
       overlay.conditions.push({
         id: uid(),
         name,
@@ -1232,7 +1442,10 @@
         damage,
         damageType: 'primary',
         damageCrit: 'none',
-        ac: parseSignedInt($('cb-cond-ac')?.value || '0') ?? 0,
+        ac: Math.max(-100, Math.min(100, acRaw)),
+        actorScope: 'pc',
+        appliesToSaves: false,
+        appliesToChecks: false,
         note: '',
       });
       $('cb-cond-name').value = '';
@@ -1272,7 +1485,6 @@
       render(currentSheet);
     });
 
-    // Populate damage type dropdown
     const typeSel = $('cb-src-type');
     if (typeSel && !typeSel.options.length) {
       DAMAGE_TYPES.forEach((t) => {
@@ -1282,9 +1494,9 @@
       });
     }
 
-    // Keyboard shortcuts (Space = Roll All, H = History, Esc = close history) only when Combat tab is active
+    // Keyboard shortcuts: suspended during modals and when focused on interactive controls
     document.addEventListener('keydown', (e) => {
-      if (!bridge?.isActiveTab?.()) return;
+      if (!bridge?.isActiveTab?.() || isModalOpen()) return;
       if (e.key === 'Escape' && historyOpen) {
         e.preventDefault();
         toggleHistory(false);
@@ -1292,11 +1504,14 @@
       }
       if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
       const t = e.target;
-      if (t instanceof Element && t.closest('input,textarea,select,[contenteditable]')) return;
+      const isTextControl = t instanceof Element && !!t.closest('input,textarea,select,[contenteditable]');
+      const isInteractive = t instanceof Element && !!t.closest('button,a[href],summary,[role="button"],input,textarea,select,[contenteditable]');
       if (e.code === 'Space' || e.key === ' ') {
+        if (isInteractive) return;
         e.preventDefault();
         if (!e.repeat) rollAll();
       } else if (e.key.toLowerCase() === 'h') {
+        if (isTextControl) return;
         e.preventDefault();
         if (!e.repeat) toggleHistory(!historyOpen);
       }
@@ -1309,7 +1524,15 @@
       bindStaticControls();
     },
     render,
-    // Exposed for unit testing if needed
-    _internal: { parseFormula, parseToHit, extractSheetDamageFormula, resolveD20Pool },
+    _internal: {
+      parseFormula,
+      parseToHit,
+      extractSheetDamageFormula,
+      resolveD20Pool,
+      cleanCondition,
+      cleanSource,
+      syncOverlayForSheet,
+      getOverlay: () => overlay,
+    },
   };
 })();

@@ -1730,10 +1730,52 @@ impl Reader {
             });
         for m in mutations {
             match m {
-                combat::SheetMutation::EditField { field, value } => {
-                    let r = self
-                        .commit_pending_edit()
-                        .and_then(|_| self.rt.edit(&field, &json!(value)).map(|_| ()));
+                combat::SheetMutation::AdjustNumericField {
+                    field,
+                    delta,
+                    min,
+                    max_field,
+                } => {
+                    let r = self.commit_pending_edit().and_then(|_| {
+                        let read_int = |rt: &Runtime, name: &str| -> Option<i32> {
+                            let q = serde_json::to_string(name).ok()?;
+                            let val = rt
+                                .eval(&format!(
+                                    "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                                ))
+                                .ok()?;
+                            crate::combat::parse_signed_int(val.as_str().unwrap_or(""))
+                        };
+                        let cur = read_int(&self.rt, &field).unwrap_or(0);
+                        let mut next = cur.saturating_add(delta).max(min);
+                        if let Some(mf) = &max_field {
+                            if let Some(max_val) = read_int(&self.rt, mf) {
+                                if max_val > 0 {
+                                    next = next.min(max_val);
+                                }
+                            }
+                        }
+                        self.rt.user_edit(&field, &json!(next.to_string())).map(|_| ())
+                    });
+                    self.result(r);
+                    self.combat_snapshot_rev = None;
+                }
+                combat::SheetMutation::CopyField {
+                    from_field,
+                    to_field,
+                } => {
+                    let r = self.commit_pending_edit().and_then(|_| {
+                        let q = serde_json::to_string(&from_field)?;
+                        let val = self.rt.eval(&format!(
+                            "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                        ))?;
+                        let s = val.as_str().unwrap_or("").trim().to_string();
+                        if !s.is_empty() {
+                            self.rt.user_edit(&to_field, &json!(s)).map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    });
                     self.result(r);
                     self.combat_snapshot_rev = None;
                 }
@@ -1749,17 +1791,19 @@ impl Reader {
                     self.result(r);
                     self.combat_snapshot_rev = None;
                 }
-                combat::SheetMutation::InvokeMenu { name } => {
-                    let r = self.commit_pending_edit().and_then(|_| {
-                        self.rt
-                            .eval(&format!(
-                                "__host.invokeMenu({})",
-                                serde_json::to_string(&name).unwrap()
-                            ))
-                            .map(|_| ())
-                    });
-                    self.result(r);
-                    self.combat_snapshot_rev = None;
+                combat::SheetMutation::RunCommand { action } => {
+                    let script = match action {
+                        "short_rest" => "if(typeof resetLimFeaUsed==='function')resetLimFeaUsed('short rest');calculateNow();",
+                        "long_rest" => "if(typeof resetLimFeaUsed==='function')resetLimFeaUsed('long rest');var hm=getField('HP Max'),hc=getField('HP Current');if(hm&&hc&&hm.valueAsString)hc.value=hm.valueAsString;calculateNow();",
+                        _ => "",
+                    };
+                    if !script.is_empty() {
+                        let r = self
+                            .commit_pending_edit()
+                            .and_then(|_| self.rt.command(script).map(|_| ()));
+                        self.result(r);
+                        self.combat_snapshot_rev = None;
+                    }
                 }
                 combat::SheetMutation::CopyText { text } => {
                     ctx.copy_text(text);

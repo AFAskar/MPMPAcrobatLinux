@@ -93,7 +93,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
   }
   var attacks=[];
   for(var ai=1;ai<=5;ai++){
-    var wName=gv('BlueText.Attack.'+ai)||gv('Attack.'+ai+'.Weapon Selection');
+    var wName=gv('Attack.'+ai+'.Weapon Selection')||gv('Attack.'+ai+'.Weapon');
     var toHit=gv('Attack.'+ai+'.To Hit');
     var dmg=gv('Attack.'+ai+'.Damage');
     if(wName||toHit||dmg){
@@ -131,48 +131,60 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     }
   }
   var spellSlots=[];
-  var slotOrder=['mid','top1','top2.1','top2.2','bottom1','bottom2.1','bottom2.2'];
-  for(var lvl=1;lvl<=9;lvl++){
-    var total=parseInt(gv('SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
-    if(total>0){
-      var boxes=[];
-      var usedCount=0;
-      for(var bi=0;bi<slotOrder.length;bi++){
-        var bName='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bi];
-        var bf=getField(bName);
-        if(bf && bf.display!==display.hidden && bf.display!==display.noView){
-          var ch=gb(bName);
-          if(ch)usedCount++;
-          boxes.push({field:bName,checked:ch});
-        }
-      }
-      if(boxes.length===0){
-        for(var bj=0;bj<Math.min(total,slotOrder.length);bj++){
-          var fb='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bj];
-          if(getField(fb)){
-            var ch2=gb(fb);
-            if(ch2)usedCount++;
-            boxes.push({field:fb,checked:ch2});
+  var slotPrefixes=[];
+  var seenSlotPre={};
+  var rawSS=gv('Template.extras.SSfront');
+  if(rawSS){
+    var ssParts=rawSS.split(',');
+    for(var ssi=ssParts.length-1;ssi>=0;ssi--){
+      var sp=ssParts[ssi].trim();
+      if(sp && !seenSlotPre[sp]){seenSlotPre[sp]=true;slotPrefixes.push(sp);}
+    }
+  }
+  slotPrefixes.push('');
+  function collectVisibleSlotBoxes(lvl){
+    var slotRoots=['SpellSlots.Checkboxes.lvl'+lvl+'.','SpellSlots2.Checkboxes.lvl'+lvl+'.'];
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var found=[];
+      var used=0;
+      for(var ri=0;ri<slotRoots.length;ri++){
+        var needle=pre+slotRoots[ri];
+        for(var ni=0;ni<__host.names.length;ni++){
+          var fname=__host.names[ni];
+          if(fname.indexOf(needle)===0){
+            var bf=getField(fname);
+            if(bf && bf.display!==display.hidden && bf.display!==display.noView){
+              var ch=gb(fname);
+              if(ch)used++;
+              found.push({field:fname,checked:ch});
+            }
           }
         }
       }
-      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:usedCount,boxes:boxes});
+      if(found.length>0)return {boxes:found,used:used};
+    }
+    return {boxes:[],used:0};
+  }
+  function slotTotalFor(lvl){
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var t=parseInt(gv(pre+'SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
+      if(t>0)return t;
+    }
+    return 0;
+  }
+  for(var lvl=1;lvl<=9;lvl++){
+    var vis=collectVisibleSlotBoxes(lvl);
+    var total=slotTotalFor(lvl)||vis.boxes.length;
+    if(total>0 && vis.boxes.length>0){
+      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:vis.used,boxes:vis.boxes});
     }
   }
-  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||0;
-  if(pactTotal>0){
-    var pBoxes=[];
-    var pUsed=0;
-    for(var pi=0;pi<slotOrder.length;pi++){
-      var pb='SpellSlots.Checkboxes.lvl0.'+slotOrder[pi];
-      var pf=getField(pb);
-      if(pf && pf.display!==display.hidden && pf.display!==display.noView){
-        var pc=gb(pb);
-        if(pc)pUsed++;
-        pBoxes.push({field:pb,checked:pc});
-      }
-    }
-    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pUsed,boxes:pBoxes});
+  var pactVis=collectVisibleSlotBoxes(0);
+  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||pactVis.boxes.length;
+  if(pactTotal>0 && pactVis.boxes.length>0){
+    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pactVis.used,boxes:pactVis.boxes});
   }
   var notesSpec=[
     ['Class Features','Class Features'],
@@ -197,18 +209,18 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
   if(rawComp){
     var parts=rawComp.split(',');
     for(var ci=0;ci<parts.length;ci++){
-      var p=parts[ci];
-      if(!seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
+      var p=parts[ci].trim();
+      if(p && !seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
     }
   }
-  if(!seenComp[''] && (getField('Comp.Use.Name')||getField('Comp.Use.Attack.1.Weapon Selection'))){
+  if(!seenComp[''] && (gv('Comp.Desc.Name')||gv('Comp.Race')||gv('Comp.Use.Name')||gv('Comp.Use.Attack.1.Weapon Selection'))){
     seenComp['']=true;
     compPrefixes.unshift('');
   }
   var companions=[];
   for(var cpi=0;cpi<compPrefixes.length;cpi++){
     var cp=compPrefixes[cpi];
-    var cName=gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
+    var cName=gv(cp+'Comp.Desc.Name')||gv(cp+'Comp.Race')||gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
     var cAc=gv(cp+'Comp.Use.AC');
     var cHpCur=gv(cp+'Comp.Use.HP.Current');
     var cHpMax=gv(cp+'Comp.Use.HP.Max');
@@ -220,7 +232,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
       if(cw||cth||cdmg){
         cAttacks.push({
-          key:'comp:'+cpi+':'+cai,
+          key:'comp:'+companions.length+':'+cai,
           index:cai,
           name:cw||('Attack '+cai),
           toHit:cth,
@@ -232,15 +244,17 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       }
     }
     if(cName||cAc||cHpMax||cAttacks.length>0){
+      var cIdx=companions.length;
       companions.push({
-        id:'comp:'+cpi,
+        id:'comp:'+cIdx,
         prefix:cp,
-        name:cName||('Companion '+(cpi+1)),
+        name:cName||('Companion '+(cIdx+1)),
         ac:cAc,
         hpCurrent:cHpCur,
         hpMax:cHpMax,
         hpTemp:cHpTemp,
         hpField:cp+'Comp.Use.HP.Current',
+        hpMaxField:cp+'Comp.Use.HP.Max',
         hpTempField:cp+'Comp.Use.HP.Temp',
         attacks:cAttacks
       });
@@ -258,7 +272,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     },
     vitals:{
       ac:gv('AC'),
-      init:gd('Init'),
+      init:gd('Initiative bonus')||gd('Init'),
       speed:gv('Speed'),
       proficiency:gd('Proficiency Bonus'),
       hpCurrent:gv('HP Current'),

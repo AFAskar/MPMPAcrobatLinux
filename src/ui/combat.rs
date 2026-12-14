@@ -1,19 +1,34 @@
 use crate::combat::{
     default_roll_die, parse_formula, parse_optional_adjustment, parse_signed_int,
     reroll_strike_with_rng, roll_action_with_rng, roll_all_with_rng, roll_check_with_rng, signed,
-    ActionRollResult, AttackRollKind, CombatCondition, CombatDashboardState, CombatSheetSnapshot,
-    ConditionRollEffect, CritMode, DamageCondition, ExtraDamageSource, RollMode, SheetAttack,
-    StrikeRollResult, DAMAGE_TYPES,
+    ActionRollResult, AttackRollKind, CheckKind, CombatCondition, CombatDashboardState,
+    CombatSheetSnapshot, ConditionRollEffect, CritMode, DamageCondition, ExtraDamageSource,
+    RollMode, SheetAttack, StrikeRollResult, DAMAGE_TYPES,
 };
 use crate::ui::theme::{self, Palette};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 
 #[derive(Clone, Debug)]
 pub enum SheetMutation {
-    EditField { field: String, value: String },
-    ActivateField { field: String },
-    InvokeMenu { name: String },
-    CopyText { text: String },
+    AdjustNumericField {
+        field: String,
+        delta: i32,
+        min: i32,
+        max_field: Option<String>,
+    },
+    CopyField {
+        from_field: String,
+        to_field: String,
+    },
+    ActivateField {
+        field: String,
+    },
+    RunCommand {
+        action: &'static str,
+    },
+    CopyText {
+        text: String,
+    },
 }
 
 fn card_frame(p: &Palette) -> egui::Frame {
@@ -116,13 +131,13 @@ pub fn draw_combat_dashboard(
                     state.history_open = !state.history_open;
                 }
                 if ui.button("Long Rest").clicked() {
-                    mutations.push(SheetMutation::InvokeMenu {
-                        name: "LongRestButton".into(),
+                    mutations.push(SheetMutation::RunCommand {
+                        action: "long_rest",
                     });
                 }
                 if ui.button("Short Rest").clicked() {
-                    mutations.push(SheetMutation::InvokeMenu {
-                        name: "ShortRestButton".into(),
+                    mutations.push(SheetMutation::RunCommand {
+                        action: "short_rest",
                     });
                 }
             });
@@ -157,6 +172,7 @@ pub fn draw_combat_dashboard(
                     "Initiative",
                     bonus,
                     RollMode::Normal,
+                    CheckKind::Initiative,
                     &mut default_roll_die,
                 );
             }
@@ -234,18 +250,18 @@ pub fn draw_combat_dashboard(
                     format!("{delta}")
                 };
                 if ui.small_button(lbl).clicked() {
-                    let next = (hp_cur + delta).max(0);
-                    let clamped = if hp_max > 0 { next.min(hp_max) } else { next };
-                    mutations.push(SheetMutation::EditField {
+                    mutations.push(SheetMutation::AdjustNumericField {
                         field: "HP Current".into(),
-                        value: clamped.to_string(),
+                        delta,
+                        min: 0,
+                        max_field: Some("HP Max".into()),
                     });
                 }
             }
             if hp_max > 0 && ui.small_button("Full").clicked() {
-                mutations.push(SheetMutation::EditField {
-                    field: "HP Current".into(),
-                    value: hp_max.to_string(),
+                mutations.push(SheetMutation::CopyField {
+                    from_field: "HP Max".into(),
+                    to_field: "HP Current".into(),
                 });
             }
         });
@@ -365,8 +381,6 @@ pub fn draw_combat_dashboard(
                             vital_chip(ui, p, "AC", comp.ac.trim(), false);
                         }
                         if !comp.hp_current.trim().is_empty() || !comp.hp_max.trim().is_empty() {
-                            let chp = parse_signed_int(&comp.hp_current).unwrap_or(0);
-                            let cmax = parse_signed_int(&comp.hp_max).unwrap_or(0);
                             vital_chip(
                                 ui,
                                 p,
@@ -381,11 +395,11 @@ pub fn draw_combat_dashboard(
                                     format!("{delta}")
                                 };
                                 if ui.small_button(lbl).clicked() {
-                                    let next = (chp + delta).max(0);
-                                    let clamped = if cmax > 0 { next.min(cmax) } else { next };
-                                    mutations.push(SheetMutation::EditField {
+                                    mutations.push(SheetMutation::AdjustNumericField {
                                         field: comp.hp_field.clone(),
-                                        value: clamped.to_string(),
+                                        delta,
+                                        min: 0,
+                                        max_field: Some(format!("{}Comp.Use.HP.Max", comp.prefix)),
                                     });
                                 }
                             }
@@ -456,6 +470,7 @@ pub fn draw_combat_dashboard(
                                                 &format!("{} Check", ab.label),
                                                 b,
                                                 RollMode::Normal,
+                                                CheckKind::AbilityCheck,
                                                 &mut default_roll_die,
                                             );
                                         }
@@ -475,6 +490,7 @@ pub fn draw_combat_dashboard(
                                                 &format!("{} Save", ab.label),
                                                 b,
                                                 RollMode::Normal,
+                                                CheckKind::SavingThrow,
                                                 &mut default_roll_die,
                                             );
                                         }
@@ -516,16 +532,20 @@ pub fn draw_combat_dashboard(
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(lbl).strong().color(p.accent));
                                     if ui.small_button("−").clicked() {
-                                        mutations.push(SheetMutation::EditField {
+                                        mutations.push(SheetMutation::AdjustNumericField {
                                             field: field.into(),
-                                            value: (cur - 1).max(0).to_string(),
+                                            delta: -1,
+                                            min: 0,
+                                            max_field: None,
                                         });
                                     }
                                     ui.label(RichText::new(cur.to_string()).strong());
                                     if ui.small_button("+").clicked() {
-                                        mutations.push(SheetMutation::EditField {
+                                        mutations.push(SheetMutation::AdjustNumericField {
                                             field: field.into(),
-                                            value: (cur + 1).to_string(),
+                                            delta: 1,
+                                            min: 0,
+                                            max_field: None,
                                         });
                                     }
                                 });
@@ -762,6 +782,9 @@ fn draw_strike_card(
                     AttackRollKind::Direct => {
                         theme::status_pill(ui, "Direct Damage", p.text_secondary, p.panel_bg);
                     }
+                    AttackRollKind::Unsupported { raw } => {
+                        theme::status_pill(ui, &format!("Unsupported ({raw})"), p.warn, p.warn_bg);
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -783,6 +806,10 @@ fn draw_strike_card(
                 });
             });
 
+            if let Some(warn) = &st.warning {
+                ui.add_space(4.0);
+                ui.label(RichText::new(warn).small().color(p.warn));
+            }
             if st.hit && !st.damage_rows.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -957,7 +984,9 @@ fn draw_conditions_card(ui: &mut egui::Ui, p: &Palette, state: &mut CombatDashbo
                             if to_hit_ok && dmg_ok {
                                 let id = format!("custom_{}", state.next_id);
                                 state.next_id += 1;
-                                let ac_mod = parse_signed_int(&state.draft_cond_ac).unwrap_or(0);
+                                let ac_mod = parse_signed_int(&state.draft_cond_ac)
+                                    .unwrap_or(0)
+                                    .clamp(-100, 100);
                                 state.conditions.push(CombatCondition {
                                     id,
                                     name,
@@ -969,6 +998,9 @@ fn draw_conditions_card(ui: &mut egui::Ui, p: &Palette, state: &mut CombatDashbo
                                     damage_crit: CritMode::NoDouble,
                                     ac_mod,
                                     note: String::new(),
+                                    actor_scope: "pc".into(),
+                                    applies_to_saves: false,
+                                    applies_to_checks: false,
                                 });
                                 state.draft_cond_name.clear();
                                 state.draft_cond_to_hit.clear();
@@ -1151,9 +1183,11 @@ fn draw_resources_and_slots_card(
                                 ui.label(RichText::new(sub).small().color(p.text_muted));
                             });
                             if ui.small_button("−").clicked() {
-                                mutations.push(SheetMutation::EditField {
+                                mutations.push(SheetMutation::AdjustNumericField {
                                     field: r.used_field.clone(),
-                                    value: (used - 1).max(0).to_string(),
+                                    delta: -1,
+                                    min: 0,
+                                    max_field: None,
                                 });
                             }
                             if ui
@@ -1163,11 +1197,11 @@ fn draw_resources_and_slots_card(
                                 )
                                 .clicked()
                             {
-                                let next = used + 1;
-                                let clamped = if max > 0 { next.min(max) } else { next };
-                                mutations.push(SheetMutation::EditField {
+                                mutations.push(SheetMutation::AdjustNumericField {
                                     field: r.used_field.clone(),
-                                    value: clamped.to_string(),
+                                    delta: 1,
+                                    min: 0,
+                                    max_field: Some(format!("Limited Feature Max Usages {}", r.id)),
                                 });
                             }
                         });

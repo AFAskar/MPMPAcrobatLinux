@@ -187,91 +187,139 @@ pub fn parse_signed_int(raw: &str) -> Option<i32> {
 }
 
 /// Extract a rollable primary damage formula from an MPMB sheet damage cell.
-/// Handles strings like `"2d6 + 5"`, `"1d8+4 / 1d10+4"`, or `"2d6+5 slashing"`.
-pub fn extract_sheet_damage_formula(raw: &str) -> Option<String> {
+/// Extract a rollable primary damage formula from an MPMB sheet damage cell.
+/// Accepts pure formulas (`"2d6 + 5"`), versatile pairs (`"1d8+4 / 1d10+4"`),
+/// or a formula followed solely by a known damage type (`"2d6+5 slashing"`).
+/// Returns `Err` for ambiguous/unsupported expressions like `"2d6+PB"` or `"2d6 damage"`.
+pub fn extract_sheet_damage_formula(raw: &str) -> Result<Option<String>, String> {
     let first_segment = raw.split('/').next().unwrap_or(raw).trim();
-    if first_segment.is_empty() {
-        return None;
+    if first_segment.is_empty()
+        || first_segment == "—"
+        || first_segment == "-"
+        || first_segment.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
     }
     if parse_formula(first_segment).is_ok() {
-        return Some(first_segment.to_string());
+        return Ok(Some(first_segment.to_string()));
     }
-    // Try keeping only leading dice/number/sign/whitespace prefix
     let norm = normalize_minus(first_segment);
-    let mut end = 0;
-    for (idx, ch) in norm.char_indices() {
-        if ch.is_ascii_digit()
-            || ch == 'd'
-            || ch == 'D'
-            || ch == '+'
-            || ch == '-'
-            || ch.is_whitespace()
-        {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
+    // Allow trailing known damage type token (e.g. "2d6+5 slashing") only when
+    // the remainder is separated by whitespace and is a recognized damage type.
+    if let Some((prefix, last_tok)) = norm.trim().rsplit_once(char::is_whitespace) {
+        let last_lower = last_tok.trim().to_ascii_lowercase();
+        if DAMAGE_TYPES.contains(&last_lower.as_str()) {
+            let candidate = prefix.trim();
+            if !candidate.is_empty() && parse_formula(candidate).is_ok() {
+                return Ok(Some(candidate.to_string()));
+            }
         }
     }
-    let candidate = norm[..end].trim().trim_end_matches(['+', '-']).trim();
-    if !candidate.is_empty() && parse_formula(candidate).is_ok() {
-        return Some(candidate.to_string());
-    }
-    None
+    Err(format!(
+        "Unsupported damage formula '{first_segment}'; edit the sheet or roll manually."
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AttackRollKind {
-    AttackRoll { bonus: i32 },
-    Save { ability: Option<String>, dc: i32 },
+    AttackRoll {
+        bonus: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_formula: Option<String>,
+    },
+    Save {
+        ability: Option<String>,
+        dc: i32,
+    },
     Direct,
+    Unsupported {
+        raw: String,
+    },
 }
 
 pub fn parse_to_hit(raw: &str) -> AttackRollKind {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed == "—"
+        || trimmed == "-"
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("direct")
+    {
         return AttackRollKind::Direct;
     }
     if let Some(bonus) = parse_signed_int(trimmed) {
-        return AttackRollKind::AttackRoll { bonus };
+        return AttackRollKind::AttackRoll {
+            bonus,
+            extra_formula: None,
+        };
+    }
+    // Pure dice/modifier formula like "+5 + 1d4"
+    if parse_formula(trimmed).is_ok() {
+        return AttackRollKind::AttackRoll {
+            bonus: 0,
+            extra_formula: Some(trimmed.to_string()),
+        };
     }
     let upper = trimmed.to_ascii_uppercase();
-    // Look for "DC 15" or "DEX DC 15" or "WIS 14"
+    let tokens: Vec<&str> = upper.split_whitespace().collect();
     let abilities = ["STR", "DEX", "CON", "INT", "WIS", "CHA"];
-    let found_ability = abilities
-        .iter()
-        .find(|ab| {
-            upper
-                .split_whitespace()
-                .any(|tok| tok == **ab || tok.starts_with(&format!("{ab}:")))
-        })
-        .map(|s| (*s).to_string());
-    let has_dc = upper.contains("DC");
-    if has_dc || found_ability.is_some() {
-        // Extract first integer
-        let mut digits = String::new();
-        for ch in upper.chars() {
-            if ch.is_ascii_digit() {
-                digits.push(ch);
-            } else if !digits.is_empty() {
-                break;
+    // Strict save format: "DC 15", "DEX DC 15", "DC15", "DEX 15", "WIS: 14"
+    let parse_dc_num = |s: &str| -> Option<i32> {
+        let s = s.trim_matches(|c: char| !c.is_ascii_digit());
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<i32>().ok().filter(|&n| (1..=60).contains(&n))
+    };
+    if tokens.len() == 1 {
+        if let Some(rest) = tokens[0].strip_prefix("DC") {
+            if let Some(dc) = parse_dc_num(rest) {
+                return AttackRollKind::Save { ability: None, dc };
             }
         }
-        if let Ok(dc) = digits.parse::<i32>() {
-            if (1..=60).contains(&dc) {
+    } else if tokens.len() == 2 {
+        if tokens[0] == "DC" {
+            if let Some(dc) = parse_dc_num(tokens[1]) {
+                return AttackRollKind::Save { ability: None, dc };
+            }
+        }
+        let ab0 = tokens[0].trim_end_matches(':');
+        if abilities.contains(&ab0) {
+            if let Some(rest) = tokens[1].strip_prefix("DC") {
+                if let Some(dc) = parse_dc_num(rest) {
+                    return AttackRollKind::Save {
+                        ability: Some(ab0.to_string()),
+                        dc,
+                    };
+                }
+            }
+            if let Some(dc) = parse_dc_num(tokens[1]) {
                 return AttackRollKind::Save {
-                    ability: found_ability,
+                    ability: Some(ab0.to_string()),
+                    dc,
+                };
+            }
+        }
+    } else if tokens.len() == 3 {
+        let ab0 = tokens[0].trim_end_matches(':');
+        if abilities.contains(&ab0) && tokens[1] == "DC" {
+            if let Some(dc) = parse_dc_num(tokens[2]) {
+                return AttackRollKind::Save {
+                    ability: Some(ab0.to_string()),
                     dc,
                 };
             }
         }
     }
-    AttackRollKind::Direct
+    AttackRollKind::Unsupported {
+        raw: trimmed.to_string(),
+    }
 }
 
 pub fn signed(n: i32) -> String {
     if n < 0 {
-        format!("-{}", n.abs())
+        format!("-{}", i64::from(n).unsigned_abs())
     } else {
         format!("+{n}")
     }
@@ -308,8 +356,22 @@ impl SheetAttack {
         parse_to_hit(&self.to_hit)
     }
 
-    pub fn parsed_damage_formula(&self) -> Option<String> {
+    pub fn parsed_damage_formula(&self) -> Result<Option<String>, String> {
         extract_sheet_damage_formula(&self.damage)
+    }
+
+    pub fn actor_id(&self) -> &str {
+        if self.key.starts_with("pc:") {
+            "pc"
+        } else if let Some(rest) = self.key.strip_prefix("comp:") {
+            if let Some(pos) = rest.find(':') {
+                &self.key[..(5 + pos)]
+            } else {
+                &self.key
+            }
+        } else {
+            "pc"
+        }
     }
 
     pub fn normalized_damage_type(&self) -> String {
@@ -429,7 +491,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
   }
   var attacks=[];
   for(var ai=1;ai<=5;ai++){
-    var wName=gv('BlueText.Attack.'+ai)||gv('Attack.'+ai+'.Weapon Selection');
+    var wName=gv('Attack.'+ai+'.Weapon Selection')||gv('Attack.'+ai+'.Weapon');
     var toHit=gv('Attack.'+ai+'.To Hit');
     var dmg=gv('Attack.'+ai+'.Damage');
     if(wName||toHit||dmg){
@@ -451,18 +513,18 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
   if(rawComp){
     var parts=rawComp.split(',');
     for(var ci=0;ci<parts.length;ci++){
-      var p=parts[ci];
-      if(!seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
+      var p=parts[ci].trim();
+      if(p && !seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
     }
   }
-  if(!seenComp[''] && (getField('Comp.Use.Name')||getField('Comp.Use.Attack.1.Weapon Selection'))){
+  if(!seenComp[''] && (gv('Comp.Desc.Name')||gv('Comp.Race')||gv('Comp.Use.Name')||gv('Comp.Use.Attack.1.Weapon Selection'))){
     seenComp['']=true;
     compPrefixes.unshift('');
   }
   var companions=[];
   for(var cpi=0;cpi<compPrefixes.length;cpi++){
     var cp=compPrefixes[cpi];
-    var cName=gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
+    var cName=gv(cp+'Comp.Desc.Name')||gv(cp+'Comp.Race')||gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
     var cAc=gv(cp+'Comp.Use.AC');
     var cHpCur=gv(cp+'Comp.Use.HP.Current');
     var cHpMax=gv(cp+'Comp.Use.HP.Max');
@@ -474,7 +536,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
       var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
       if(cw||cth||cdmg){
         cAttacks.push({
-          key:'comp:'+cpi+':'+cai,
+          key:'comp:'+companions.length+':'+cai,
           index:cai,
           name:cw||('Attack '+cai),
           toHit:cth,
@@ -486,10 +548,11 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
       }
     }
     if(cName||cAc||cHpMax||cAttacks.length>0){
+      var cIdx=companions.length;
       companions.push({
-        id:'comp:'+cpi,
+        id:'comp:'+cIdx,
         prefix:cp,
-        name:cName||('Companion '+(cpi+1)),
+        name:cName||('Companion '+(cIdx+1)),
         ac:cAc,
         hpCurrent:cHpCur,
         hpMax:cHpMax,
@@ -523,55 +586,67 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
     }
   }
   var spellSlots=[];
-  var slotOrder=['mid','top1','top2.1','top2.2','bottom1','bottom2.1','bottom2.2'];
-  for(var lvl=1;lvl<=9;lvl++){
-    var total=parseInt(gv('SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
-    if(total>0){
-      var boxes=[];
-      var usedCount=0;
-      for(var bi=0;bi<slotOrder.length;bi++){
-        var bName='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bi];
-        var bf=getField(bName);
-        if(bf && bf.display!==display.hidden && bf.display!==display.noView){
-          var ch=gb(bName);
-          if(ch)usedCount++;
-          boxes.push({field:bName,checked:ch});
-        }
-      }
-      if(boxes.length===0){
-        for(var bj=0;bj<Math.min(total,slotOrder.length);bj++){
-          var fb='SpellSlots.Checkboxes.lvl'+lvl+'.'+slotOrder[bj];
-          if(getField(fb)){
-            var ch2=gb(fb);
-            if(ch2)usedCount++;
-            boxes.push({field:fb,checked:ch2});
+  var slotPrefixes=[];
+  var seenSlotPre={};
+  var rawSS=gv('Template.extras.SSfront');
+  if(rawSS){
+    var ssParts=rawSS.split(',');
+    for(var ssi=ssParts.length-1;ssi>=0;ssi--){
+      var sp=ssParts[ssi].trim();
+      if(sp && !seenSlotPre[sp]){seenSlotPre[sp]=true;slotPrefixes.push(sp);}
+    }
+  }
+  slotPrefixes.push('');
+  function collectVisibleSlotBoxes(lvl){
+    var slotRoots=['SpellSlots.Checkboxes.lvl'+lvl+'.','SpellSlots2.Checkboxes.lvl'+lvl+'.'];
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var found=[];
+      var used=0;
+      for(var ri=0;ri<slotRoots.length;ri++){
+        var needle=pre+slotRoots[ri];
+        for(var ni=0;ni<__host.names.length;ni++){
+          var fname=__host.names[ni];
+          if(fname.indexOf(needle)===0){
+            var bf=getField(fname);
+            if(bf && bf.display!==display.hidden && bf.display!==display.noView){
+              var ch=gb(fname);
+              if(ch)used++;
+              found.push({field:fname,checked:ch});
+            }
           }
         }
       }
-      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:usedCount,boxes:boxes});
+      if(found.length>0)return {boxes:found,used:used,prefix:pre};
+    }
+    return {boxes:[],used:0,prefix:slotPrefixes[0]||''};
+  }
+  function slotTotalFor(lvl){
+    for(var pi=0;pi<slotPrefixes.length;pi++){
+      var pre=slotPrefixes[pi];
+      var t=parseInt(gv(pre+'SpellSlots.CheckboxesSet.lvl'+lvl),10)||0;
+      if(t>0)return t;
+    }
+    return 0;
+  }
+  for(var lvl=1;lvl<=9;lvl++){
+    var vis=collectVisibleSlotBoxes(lvl);
+    var total=slotTotalFor(lvl)||vis.boxes.length;
+    if(total>0 && vis.boxes.length>0){
+      spellSlots.push({level:lvl,label:'Level '+lvl,total:total,used:vis.used,boxes:vis.boxes});
     }
   }
-  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||0;
-  if(pactTotal>0){
-    var pBoxes=[];
-    var pUsed=0;
-    for(var pi=0;pi<slotOrder.length;pi++){
-      var pb='SpellSlots.Checkboxes.lvl0.'+slotOrder[pi];
-      var pf=getField(pb);
-      if(pf && pf.display!==display.hidden && pf.display!==display.noView){
-        var pc=gb(pb);
-        if(pc)pUsed++;
-        pBoxes.push({field:pb,checked:pc});
-      }
-    }
-    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pUsed,boxes:pBoxes});
+  var pactVis=collectVisibleSlotBoxes(0);
+  var pactTotal=parseInt(gv('Pact Magic Slots'),10)||pactVis.boxes.length;
+  if(pactTotal>0 && pactVis.boxes.length>0){
+    spellSlots.unshift({level:0,label:'Pact Magic',total:pactTotal,used:pactVis.used,boxes:pactVis.boxes});
   }
   return {
     name:gv('PC Name'),
     classAndLevels:gv('Class and Levels'),
     level:gv('Character Level'),
     ac:gv('AC'),
-    init:gd('Init'),
+    init:gd('Initiative bonus')||gd('Init'),
     speed:gv('Speed'),
     proficiency:gd('Proficiency Bonus'),
     hpCurrent:gv('HP Current'),
@@ -669,7 +744,7 @@ impl CritMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::DoubleDice => "Double dice",
-            Self::DoubleResult => "Double result",
+            Self::DoubleResult => "Double dice result",
             Self::NoDouble => "Do not double",
         }
     }
@@ -772,6 +847,23 @@ pub struct CombatCondition {
     pub damage_crit: CritMode,
     pub ac_mod: i32,
     pub note: String,
+    /// Actor scope: `"pc"` (default), `"all"`, or a companion id like `"comp:0"`.
+    #[serde(default = "default_actor_scope")]
+    pub actor_scope: String,
+    #[serde(default)]
+    pub applies_to_saves: bool,
+    #[serde(default)]
+    pub applies_to_checks: bool,
+}
+
+fn default_actor_scope() -> String {
+    "pc".to_string()
+}
+
+impl CombatCondition {
+    pub fn matches_actor(&self, actor_id: &str) -> bool {
+        self.actor_scope.is_empty() || self.actor_scope == "all" || self.actor_scope == actor_id
+    }
 }
 
 pub fn default_conditions() -> Vec<CombatCondition> {
@@ -786,7 +878,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Advantage on melee STR attacks; attacks against you have advantage.".into(),
+            note: "Advantage on melee STR attacks (PC only).".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "raging".into(),
@@ -798,7 +893,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Bonus melee damage while raging (adjust value for level).".into(),
+            note: "Bonus melee damage while raging (PC only).".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "bless".into(),
@@ -810,7 +908,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Add 1d4 to attack rolls and saving throws.".into(),
+            note: "Add 1d4 to PC attack rolls and saving throws.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: true,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "blinded".into(),
@@ -822,7 +923,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Attack rolls have disadvantage.".into(),
+            note: "PC attack rolls have disadvantage.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "frightened".into(),
@@ -834,7 +938,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Disadvantage on attack rolls while source of fear is in sight.".into(),
+            note: "PC disadvantage on attack rolls and ability checks while source of fear is in sight.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: true,
         },
         CombatCondition {
             id: "poisoned".into(),
@@ -846,7 +953,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Disadvantage on attack rolls and ability checks.".into(),
+            note: "PC disadvantage on attack rolls and ability checks.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: true,
         },
         CombatCondition {
             id: "prone".into(),
@@ -858,7 +968,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Disadvantage on attack rolls.".into(),
+            note: "PC attack rolls have disadvantage.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "restrained".into(),
@@ -870,7 +983,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Attack rolls have disadvantage; speed 0.".into(),
+            note: "PC attack rolls have disadvantage; speed 0.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
         CombatCondition {
             id: "invisible".into(),
@@ -882,7 +998,10 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Advantage on attack rolls against targets that cannot see you.".into(),
+            note: "PC advantage on attack rolls against targets that cannot see you.".into(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
         },
     ]
 }
@@ -928,6 +1047,8 @@ pub struct StrikeRollResult {
     pub excluded_sources: Vec<String>,
     pub total_damage: i32,
     pub by_type: BTreeMap<String, i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1019,9 +1140,8 @@ impl CombatDashboardState {
     pub fn active_ac_delta(&self) -> i32 {
         self.conditions
             .iter()
-            .filter(|c| c.active)
-            .map(|c| c.ac_mod)
-            .sum()
+            .filter(|c| c.active && c.matches_actor("pc"))
+            .fold(0i32, |acc, c| acc.saturating_add(c.ac_mod.clamp(-100, 100)))
     }
 
     pub fn effective_ac(&self, base_ac_raw: &str) -> (String, i32) {
@@ -1037,7 +1157,7 @@ impl CombatDashboardState {
             );
         }
         if let Some(base) = parse_signed_int(base_ac_raw) {
-            ((base + delta).to_string(), delta)
+            (base.saturating_add(delta).to_string(), delta)
         } else {
             (format!("{} ({})", base_ac_raw.trim(), signed(delta)), delta)
         }
@@ -1068,9 +1188,10 @@ impl CombatDashboardState {
     pub fn turn_totals(&self) -> TurnTotals {
         let mut totals = TurnTotals::default();
         for res in self.current_turn.values() {
-            totals.total_damage += res.total_damage;
+            totals.total_damage = totals.total_damage.saturating_add(res.total_damage);
             for (k, v) in &res.by_type {
-                *totals.by_type.entry(k.clone()).or_insert(0) += v;
+                let entry = totals.by_type.entry(k.clone()).or_insert(0);
+                *entry = entry.saturating_add(*v);
             }
             for st in &res.strikes {
                 let chip_val = match &st.roll_kind {
@@ -1088,6 +1209,7 @@ impl CombatDashboardState {
                         format!("{ab} DC {dc} · {}", st.total_damage)
                     }
                     AttackRollKind::Direct => format!("{} dmg", st.total_damage),
+                    AttackRollKind::Unsupported { raw } => format!("Unsupported ({raw})"),
                 };
                 totals
                     .strike_chips
@@ -1149,7 +1271,7 @@ pub fn format_strike_line(actor_name: &str, st: &StrikeRollResult) -> String {
                 "{actor_name} — {}: d20 [{dice_str}] -> {} {} = {}{tag}",
                 st.label,
                 st.kept_d20,
-                signed(st.base_bonus + st.adjustment_total),
+                signed(st.base_bonus.saturating_add(st.adjustment_total)),
                 st.attack_total
             )
         }
@@ -1158,6 +1280,9 @@ pub fn format_strike_line(actor_name: &str, st: &StrikeRollResult) -> String {
             format!("{actor_name} — {} ({ab} DC {dc})", st.label)
         }
         AttackRollKind::Direct => format!("{actor_name} — {}", st.label),
+        AttackRollKind::Unsupported { raw } => {
+            format!("{actor_name} — {} [Unsupported to-hit: {raw}]", st.label)
+        }
     };
     if !st.hit {
         return head;
@@ -1202,14 +1327,14 @@ fn roll_terms<F: FnMut(u32) -> u32>(
                 for _ in 0..effective_count {
                     let r = rng(sides);
                     rolls.push(r);
-                    sum += r as i32;
+                    sum = sum.saturating_add(r as i32);
                 }
                 let subtotal = if is_crit && crit_mode == CritMode::DoubleResult {
-                    sign * sum * 2
+                    sign.saturating_mul(sum).saturating_mul(2)
                 } else {
-                    sign * sum
+                    sign.saturating_mul(sum)
                 };
-                total += subtotal;
+                total = total.saturating_add(subtotal);
                 rolled.push(RolledTerm {
                     sign,
                     sides: Some(sides),
@@ -1219,8 +1344,8 @@ fn roll_terms<F: FnMut(u32) -> u32>(
                 });
             }
             FormulaTerm::Flat { sign, value } => {
-                let subtotal = sign * value;
-                total += subtotal;
+                let subtotal = sign.saturating_mul(value);
+                total = total.saturating_add(subtotal);
                 rolled.push(RolledTerm {
                     sign,
                     sides: None,
@@ -1284,6 +1409,13 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
     rng: &mut F,
 ) -> Result<StrikeRollResult, String> {
     let roll_kind = attack.roll_kind();
+    let actor_id = attack.actor_id();
+    let scoped_conditions: Vec<CombatCondition> = conditions
+        .iter()
+        .filter(|c| c.active && c.matches_actor(actor_id))
+        .cloned()
+        .collect();
+    let mut warnings: Vec<String> = Vec::new();
 
     let (
         d20_rolls,
@@ -1297,8 +1429,11 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
         critical,
         hit,
     ) = match &roll_kind {
-        AttackRollKind::AttackRoll { bonus } => {
-            let (dice_count, keep_high) = resolve_d20_pool(prefs.roll_mode, conditions);
+        AttackRollKind::AttackRoll {
+            bonus,
+            extra_formula,
+        } => {
+            let (dice_count, keep_high) = resolve_d20_pool(prefs.roll_mode, &scoped_conditions);
             let mut rolls = Vec::with_capacity(dice_count as usize);
             for _ in 0..dice_count {
                 rolls.push(rng(20));
@@ -1311,20 +1446,25 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
             }
             let kept = rolls[best_idx];
 
-            // Combine to-hit adjustments from prefs + active conditions
+            // Combine to-hit adjustments from sheet formula + prefs + actor-scoped conditions
             let mut adj_terms_parsed = Vec::new();
+            if let Some(ef) = extra_formula {
+                adj_terms_parsed.extend(parse_formula(ef)?);
+            }
             if !prefs.to_hit_adjustment.trim().is_empty() {
                 adj_terms_parsed.extend(parse_optional_adjustment(&prefs.to_hit_adjustment)?);
             }
-            for c in conditions
+            for c in scoped_conditions
                 .iter()
-                .filter(|c| c.active && !c.to_hit_adjustment.trim().is_empty())
+                .filter(|c| !c.to_hit_adjustment.trim().is_empty())
             {
                 adj_terms_parsed.extend(parse_optional_adjustment(&c.to_hit_adjustment)?);
             }
             let (adj_rolled, adj_total) =
                 roll_terms(&adj_terms_parsed, CritMode::NoDouble, false, rng);
-            let total = kept as i32 + *bonus + adj_total;
+            let total = (kept as i32)
+                .saturating_add(*bonus)
+                .saturating_add(adj_total);
             let nat1 = kept == 1;
             let crit = !nat1 && kept >= prefs.crit_threshold.clamp(15, 20) as u32;
             (
@@ -1332,6 +1472,12 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
             )
         }
         AttackRollKind::Save { .. } | AttackRollKind::Direct => {
+            (Vec::new(), 0, 0, 0, Vec::new(), 0, 0, false, false, true)
+        }
+        AttackRollKind::Unsupported { raw } => {
+            warnings.push(format!(
+                "Unsupported to-hit expression '{raw}'; resolve attack roll manually."
+            ));
             (Vec::new(), 0, 0, 0, Vec::new(), 0, 0, false, false, true)
         }
     };
@@ -1342,11 +1488,13 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
     let primary_type = attack.normalized_damage_type();
 
     if hit {
-        if let Some(dmg_formula) = attack.parsed_damage_formula() {
-            if let Ok(terms) = parse_formula(&dmg_formula) {
+        match attack.parsed_damage_formula() {
+            Ok(Some(dmg_formula)) => {
+                let terms = parse_formula(&dmg_formula)?;
                 let (rolled_terms, total) = roll_terms(&terms, prefs.crit_mode, critical, rng);
                 let total = total.max(0);
-                *by_type.entry(primary_type.clone()).or_insert(0) += total;
+                let entry = by_type.entry(primary_type.clone()).or_insert(0);
+                *entry = entry.saturating_add(total);
                 damage_rows.push(RolledDamageSource {
                     name: attack.name.clone(),
                     damage_type: primary_type.clone(),
@@ -1355,15 +1503,17 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
                     total,
                 });
             }
+            Ok(None) => {}
+            Err(w) => warnings.push(w),
         }
 
         let is_attack_roll = matches!(roll_kind, AttackRollKind::AttackRoll { .. });
 
-        // Extra user-defined damage sources
-        for src in extra_sources
-            .iter()
-            .filter(|s| s.enabled && (s.attack_scope.is_empty() || s.attack_scope == attack.key))
-        {
+        // Extra user-defined damage sources (scoped to PC unless explicitly targeting a companion key)
+        for src in extra_sources.iter().filter(|s| {
+            s.enabled
+                && ((s.attack_scope.is_empty() && actor_id == "pc") || s.attack_scope == attack.key)
+        }) {
             let triggered = match src.condition {
                 DamageCondition::Always => true,
                 DamageCondition::Crit => is_attack_roll && critical,
@@ -1382,7 +1532,8 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
             } else {
                 src.damage_type.to_ascii_lowercase()
             };
-            *by_type.entry(dtype.clone()).or_insert(0) += total;
+            let entry = by_type.entry(dtype.clone()).or_insert(0);
+            *entry = entry.saturating_add(total);
             damage_rows.push(RolledDamageSource {
                 name: src.name.clone(),
                 damage_type: dtype,
@@ -1392,11 +1543,11 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
             });
         }
 
-        // Active condition bonus damage (e.g. Raging +2)
+        // Active actor-scoped condition bonus damage (e.g. Raging +2 on PC attacks)
         if is_attack_roll {
-            for cond in conditions
+            for cond in scoped_conditions
                 .iter()
-                .filter(|c| c.active && !c.damage_formula.trim().is_empty())
+                .filter(|c| !c.damage_formula.trim().is_empty())
             {
                 let terms = parse_formula(&cond.damage_formula)?;
                 let (rolled_terms, total) = roll_terms(&terms, cond.damage_crit, critical, rng);
@@ -1405,7 +1556,8 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
                 } else {
                     cond.damage_type.to_ascii_lowercase()
                 };
-                *by_type.entry(dtype.clone()).or_insert(0) += total;
+                let entry = by_type.entry(dtype.clone()).or_insert(0);
+                *entry = entry.saturating_add(total);
                 damage_rows.push(RolledDamageSource {
                     name: cond.name.clone(),
                     damage_type: dtype,
@@ -1417,7 +1569,18 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
         }
     }
 
-    let total_damage: i32 = damage_rows.iter().map(|r| r.total).sum::<i32>().max(0);
+    // Clamp each damage type net total >= 0 so typed totals always reconcile with total_damage.
+    for v in by_type.values_mut() {
+        if *v < 0 {
+            *v = 0;
+        }
+    }
+    let total_damage: i32 = by_type.values().fold(0i32, |acc, &v| acc.saturating_add(v));
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
 
     Ok(StrikeRollResult {
         label: strike_label,
@@ -1436,6 +1599,7 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
         excluded_sources,
         total_damage,
         by_type,
+        warning,
     })
 }
 
@@ -1618,20 +1782,36 @@ pub fn roll_all_with_rng<F: FnMut(u32) -> u32>(
     Ok(keys.len())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckKind {
+    AbilityCheck,
+    SavingThrow,
+    Initiative,
+}
+
 pub fn roll_check_with_rng<F: FnMut(u32) -> u32>(
     state: &mut CombatDashboardState,
     label: &str,
     bonus: i32,
     mode: RollMode,
+    kind: CheckKind,
     rng: &mut F,
 ) -> (Vec<u32>, u32, i32) {
-    let (count, keep_high) = match mode {
-        RollMode::Normal => (1, true),
-        RollMode::Advantage => (2, true),
-        RollMode::Disadvantage => (2, false),
-        RollMode::SuperAdvantage => (3, true),
-    };
-    let mut rolls = Vec::with_capacity(count);
+    let applicable: Vec<CombatCondition> = state
+        .conditions
+        .iter()
+        .filter(|c| {
+            c.active
+                && c.matches_actor("pc")
+                && match kind {
+                    CheckKind::SavingThrow => c.applies_to_saves,
+                    CheckKind::AbilityCheck | CheckKind::Initiative => c.applies_to_checks,
+                }
+        })
+        .cloned()
+        .collect();
+    let (count, keep_high) = resolve_d20_pool(mode, &applicable);
+    let mut rolls = Vec::with_capacity(count as usize);
     for _ in 0..count {
         rolls.push(rng(20));
     }
@@ -1640,16 +1820,35 @@ pub fn roll_check_with_rng<F: FnMut(u32) -> u32>(
     } else {
         *rolls.iter().min().unwrap()
     };
-    let total = kept as i32 + bonus;
+    let mut adj_total = 0i32;
+    for c in &applicable {
+        if let Ok(terms) = parse_optional_adjustment(&c.to_hit_adjustment) {
+            if !terms.is_empty() {
+                let (_, t) = roll_terms(&terms, CritMode::NoDouble, false, rng);
+                adj_total = adj_total.saturating_add(t);
+            }
+        }
+    }
+    let total = (kept as i32)
+        .saturating_add(bonus)
+        .saturating_add(adj_total);
     let dice_str = rolls
         .iter()
         .map(|d| d.to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let breakdown = format!(
-        "{label}: d20 [{dice_str}] -> {kept} {} = {total}",
-        signed(bonus)
-    );
+    let breakdown = if adj_total != 0 {
+        format!(
+            "{label}: d20 [{dice_str}] -> {kept} {} {} = {total}",
+            signed(bonus),
+            signed(adj_total)
+        )
+    } else {
+        format!(
+            "{label}: d20 [{dice_str}] -> {kept} {} = {total}",
+            signed(bonus)
+        )
+    };
     state.push_history(label.to_string(), format!("{total}"), breakdown);
     (rolls, kept, total)
 }
@@ -1698,9 +1897,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_to_hit_distinguishes_attack_save_and_direct() {
-        assert_eq!(parse_to_hit("+9"), AttackRollKind::AttackRoll { bonus: 9 });
-        assert_eq!(parse_to_hit("−2"), AttackRollKind::AttackRoll { bonus: -2 });
+    fn parse_to_hit_distinguishes_attack_save_direct_and_unsupported() {
+        assert_eq!(
+            parse_to_hit("+9"),
+            AttackRollKind::AttackRoll {
+                bonus: 9,
+                extra_formula: None
+            }
+        );
+        assert_eq!(
+            parse_to_hit("−2"),
+            AttackRollKind::AttackRoll {
+                bonus: -2,
+                extra_formula: None
+            }
+        );
+        assert_eq!(
+            parse_to_hit("+5 + 1d4"),
+            AttackRollKind::AttackRoll {
+                bonus: 0,
+                extra_formula: Some("+5 + 1d4".into()),
+            }
+        );
         assert_eq!(
             parse_to_hit("Dex DC 15"),
             AttackRollKind::Save {
@@ -1716,19 +1934,146 @@ mod tests {
             }
         );
         assert_eq!(parse_to_hit("Auto"), AttackRollKind::Direct);
+        assert!(matches!(
+            parse_to_hit("+7 (DC 15)"),
+            AttackRollKind::Unsupported { .. }
+        ));
     }
 
     #[test]
-    fn extract_sheet_damage_handles_versatile_and_suffixes() {
+    fn extract_sheet_damage_handles_versatile_suffixes_and_rejects_ambiguous() {
         assert_eq!(
             extract_sheet_damage_formula("1d8 + 4 / 1d10 + 4"),
-            Some("1d8 + 4".into())
+            Ok(Some("1d8 + 4".into()))
         );
         assert_eq!(
             extract_sheet_damage_formula("2d6+5 slashing"),
-            Some("2d6+5".into())
+            Ok(Some("2d6+5".into()))
         );
-        assert_eq!(extract_sheet_damage_formula("—"), None);
+        assert_eq!(extract_sheet_damage_formula("—"), Ok(None));
+        assert!(extract_sheet_damage_formula("2d6+PB").is_err());
+        assert!(extract_sheet_damage_formula("2d6 damage").is_err());
+    }
+
+    #[test]
+    fn conditions_scope_to_pc_and_apply_to_saves_and_checks() {
+        let comp_attack = SheetAttack {
+            key: "comp:0:1".into(),
+            index: 1,
+            name: "Bite".into(),
+            to_hit: "+6".into(),
+            damage: "1d8 + 3".into(),
+            damage_type: "Piercing".into(),
+            range: "5 ft".into(),
+            description: String::new(),
+        };
+        let mut conds = default_conditions();
+        conds[0].active = true; // Reckless (PC only)
+        conds[1].active = true; // Raging (+2 PC only)
+        let mut rng = seq_rng(vec![12, 5]);
+        let res = roll_strike_with_rng(
+            &comp_attack,
+            "Bite".into(),
+            &AttackRollPrefs::default(),
+            &[],
+            &conds,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            res.d20_rolls.len(),
+            1,
+            "PC Reckless must not affect companion"
+        );
+        assert_eq!(
+            res.total_damage, 8,
+            "PC Raging must not add damage to companion"
+        );
+
+        // Bless applies +1d4 to PC saving throws, Poisoned applies disadvantage to PC checks
+        let mut state = CombatDashboardState::default();
+        state.conditions[2].active = true; // Bless (+1d4 saves)
+        let mut rng_save = seq_rng(vec![10, 3]);
+        let (_, _, save_total) = roll_check_with_rng(
+            &mut state,
+            "WIS Save",
+            2,
+            RollMode::Normal,
+            CheckKind::SavingThrow,
+            &mut rng_save,
+        );
+        assert_eq!(save_total, 15);
+
+        state.conditions[5].active = true; // Poisoned (disadvantage checks)
+        let mut rng_chk = seq_rng(vec![18, 4]);
+        let (rolls, kept, chk_total) = roll_check_with_rng(
+            &mut state,
+            "STR Check",
+            3,
+            RollMode::Normal,
+            CheckKind::AbilityCheck,
+            &mut rng_chk,
+        );
+        assert_eq!(rolls, vec![18, 4]);
+        assert_eq!(kept, 4);
+        assert_eq!(chk_total, 7);
+    }
+
+    #[test]
+    fn negative_damage_reconciles_and_checked_arithmetic_never_panics() {
+        assert_eq!(signed(i32::MIN), "-2147483648");
+        let mut state = CombatDashboardState::default();
+        state.conditions.push(CombatCondition {
+            id: "big".into(),
+            name: "Huge AC".into(),
+            active: true,
+            effect: ConditionRollEffect::None,
+            to_hit_adjustment: String::new(),
+            damage_formula: String::new(),
+            damage_type: "primary".into(),
+            damage_crit: CritMode::NoDouble,
+            ac_mod: i32::MAX,
+            note: String::new(),
+            actor_scope: "pc".into(),
+            applies_to_saves: false,
+            applies_to_checks: false,
+        });
+        let (eff, delta) = state.effective_ac("16");
+        assert_eq!(delta, 100);
+        assert_eq!(eff, "116");
+
+        let attack = SheetAttack {
+            key: "pc:1".into(),
+            index: 1,
+            name: "Torch".into(),
+            to_hit: "+4".into(),
+            damage: "1d4".into(),
+            damage_type: "Fire".into(),
+            range: "5 ft".into(),
+            description: String::new(),
+        };
+        let penalty = vec![ExtraDamageSource {
+            id: "pen".into(),
+            name: "Fire Penalty".into(),
+            enabled: true,
+            formula: "-5".into(),
+            damage_type: "fire".into(),
+            crit_mode: CritMode::NoDouble,
+            condition: DamageCondition::Always,
+            attack_scope: String::new(),
+        }];
+        let mut rng = seq_rng(vec![15, 2]);
+        let res = roll_strike_with_rng(
+            &attack,
+            "Torch".into(),
+            &AttackRollPrefs::default(),
+            &penalty,
+            &[],
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(res.total_damage, 0);
+        assert_eq!(res.by_type.get("fire"), Some(&0));
     }
 
     #[test]
@@ -1870,7 +2215,7 @@ mod tests {
             ("PC Name", "Kaelen"),
             ("Class and Levels", "Barbarian 5"),
             ("AC", "16"),
-            ("Init", "+2"),
+            ("Initiative bonus", "+5"),
             ("HP Current", "48"),
             ("HP Max", "55"),
             ("Attack.1.Weapon Selection", "Greataxe"),
@@ -1879,15 +2224,17 @@ mod tests {
             ("Attack.1.Damage Type", "Slashing"),
             ("Spell save DC 1", "14"),
             ("Gold Pieces", "250"),
-            ("Template.extras.AScomp", "P1.AScomp."),
-            ("P1.AScomp.Comp.Use.Name", "Red Hound"),
-            ("P1.AScomp.Comp.Use.AC", "17"),
-            ("P1.AScomp.Comp.Use.HP.Current", "120"),
-            ("P1.AScomp.Comp.Use.HP.Max", "120"),
-            ("P1.AScomp.Comp.Use.Attack.1.Weapon Selection", "Claw"),
-            ("P1.AScomp.Comp.Use.Attack.1.To Hit", "+10"),
-            ("P1.AScomp.Comp.Use.Attack.1.Damage", "2d10 + 6"),
-            ("P1.AScomp.Comp.Use.Attack.1.Damage Type", "Slashing"),
+            ("Template.extras.AScomp", ",P4.AScomp."),
+            ("P4.AScomp.Comp.Desc.Name", "Red Hound"),
+            ("P4.AScomp.Comp.Use.AC", "17"),
+            ("P4.AScomp.Comp.Use.HP.Current", "120"),
+            ("P4.AScomp.Comp.Use.HP.Max", "120"),
+            ("P4.AScomp.Comp.Use.Attack.1.Weapon Selection", "Claw"),
+            ("P4.AScomp.Comp.Use.Attack.1.To Hit", "+10"),
+            ("P4.AScomp.Comp.Use.Attack.1.Damage", "2d10 + 6"),
+            ("P4.AScomp.Comp.Use.Attack.1.Damage Type", "Slashing"),
+            ("Template.extras.SSfront", ",P2.SSfront."),
+            ("P2.SSfront.SpellSlots.CheckboxesSet.lvl1", "2"),
         ];
         let mut field_refs = Vec::new();
         for (name, val) in text_fields {
@@ -1898,6 +2245,27 @@ mod tests {
             });
             field_refs.push(fid.into());
         }
+        let hidden_slot = doc.add_object(dictionary! {
+            "FT" => "Btn",
+            "T" => Object::String(b"SpellSlots.Checkboxes.lvl1.mid".to_vec(), StringFormat::Literal),
+            "V" => Object::Name(b"Off".to_vec()),
+            "F" => 2,
+        });
+        let vis_slot_1 = doc.add_object(dictionary! {
+            "FT" => "Btn",
+            "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.top1".to_vec(), StringFormat::Literal),
+            "V" => Object::Name(b"Yes".to_vec()),
+            "F" => 4,
+        });
+        let vis_slot_2 = doc.add_object(dictionary! {
+            "FT" => "Btn",
+            "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.bottom1".to_vec(), StringFormat::Literal),
+            "V" => Object::Name(b"Off".to_vec()),
+            "F" => 4,
+        });
+        field_refs.push(hidden_slot.into());
+        field_refs.push(vis_slot_1.into());
+        field_refs.push(vis_slot_2.into());
         let acro_id = doc.add_object(dictionary! { "Fields" => field_refs });
         let catalog_id = doc.add_object(dictionary! {
             "Type" => "Catalog",
@@ -1916,14 +2284,23 @@ mod tests {
         let snap = CombatSheetSnapshot::fetch(&rt);
         assert_eq!(snap.name, "Kaelen");
         assert_eq!(snap.ac, "16");
+        assert_eq!(snap.init, "+5");
         assert_eq!(snap.hp_current, "48");
         assert_eq!(snap.spellcasting.dc1, "14");
         assert_eq!(snap.currency.gp, "250");
         assert_eq!(snap.attacks.len(), 1);
         assert_eq!(snap.attacks[0].name, "Greataxe");
         assert_eq!(snap.companions.len(), 1);
+        assert_eq!(snap.companions[0].id, "comp:0");
         assert_eq!(snap.companions[0].name, "Red Hound");
         assert_eq!(snap.companions[0].attacks.len(), 1);
         assert_eq!(snap.companions[0].attacks[0].name, "Claw");
+        assert_eq!(snap.spell_slots.len(), 1);
+        assert_eq!(snap.spell_slots[0].used, 1);
+        assert_eq!(snap.spell_slots[0].boxes.len(), 2);
+        assert!(snap.spell_slots[0]
+            .boxes
+            .iter()
+            .all(|b| b.field.starts_with("P2.SSfront.")));
     }
 }
