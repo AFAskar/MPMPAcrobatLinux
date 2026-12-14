@@ -1,14 +1,5 @@
 # Engineering & Agent Guidelines
 
-## Pull request completion
-
-Unless the user explicitly requests local-only work, a request to change this repository includes pushing the tested feature branch and opening or updating a PR against the default branch. Do not stop at local commits or wait for a separate request to open the PR.
-
-1. Follow the global review workflow, including local checks and the required independent Astra approval before pushing. Never push directly to the default branch.
-2. Push the reviewed commits, open or update the PR, and verify that its head SHA matches local HEAD. Report the PR link.
-3. Monitor CI and reviews on the latest head. Address actionable findings and resolve the corresponding threads. Check for an existing CodeRabbit review before requesting one.
-4. Before handoff, verify the latest checks, approvals and unresolved threads. If blocked, report the specific blocker and remaining steps. Merge only when the user explicitly requests it and all gates pass.
-
 ## Core Constraints
 
 - **Desktop priority:** Design and test first on Fedora KDE Plasma with window decorations disabled. Keep essential window actions accessible in the app. Windows and other platforms are secondary.
