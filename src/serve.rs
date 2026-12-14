@@ -92,7 +92,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     }
   }
   var attacks=[];
-  for(var ai=1;ai<=5;ai++){
+  for(var ai=1;ai<=6;ai++){
     var wName=gv('Attack.'+ai+'.Weapon Selection')||gv('Attack.'+ai+'.Weapon');
     var toHit=gv('Attack.'+ai+'.To Hit');
     var dmg=gv('Attack.'+ai+'.Damage');
@@ -9600,6 +9600,66 @@ mod tests {
         )
         .await;
         assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // A4 sheets support 6 attack rows: verify row 6 is extracted by /api/session/state
+        {
+            use lopdf::{dictionary, Document, Object, StringFormat};
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let mut field_refs = Vec::new();
+            for (name, val) in [
+                ("Attack.5.Weapon Selection", "Handaxe"),
+                ("Attack.5.To Hit", "+6"),
+                ("Attack.5.Damage", "1d6 + 3"),
+                ("Attack.6.Weapon Selection", "Javelin"),
+                ("Attack.6.To Hit", "+6"),
+                ("Attack.6.Damage", "1d6 + 3"),
+                ("Attack.6.Range", "Melee, 30/120 ft"),
+                ("Attack.6.Mod", "1"),
+            ] {
+                let fid = doc.add_object(dictionary! {
+                    "FT" => "Tx",
+                    "T" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
+                    "V" => Object::String(val.as_bytes().to_vec(), StringFormat::Literal),
+                });
+                field_refs.push(fid.into());
+            }
+            let acro_id = doc.add_object(dictionary! { "Fields" => field_refs });
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+                "AcroForm" => acro_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc.save(base.join("a4.pdf")).unwrap();
+        }
+        let (st_save, _) = post_json(&app, "/api/session/save", json!({})).await;
+        assert_eq!(st_save, StatusCode::OK);
+        let (st_open_a4, _) =
+            post_json(&app, "/api/session/open", json!({ "path": "a4.pdf" })).await;
+        assert_eq!(st_open_a4, StatusCode::OK);
+        let (st_a4_state, a4_state) = get_json(&app, "/api/session/state").await;
+        assert_eq!(st_a4_state, StatusCode::OK);
+        let a4_attacks = a4_state["attacks"].as_array().unwrap();
+        assert_eq!(a4_attacks.len(), 2, "expected rows 5 and 6: {a4_attacks:?}");
+        assert_eq!(a4_attacks[0]["index"], 5);
+        assert_eq!(a4_attacks[0]["name"], "Handaxe");
+        assert_eq!(a4_attacks[1]["index"], 6);
+        assert_eq!(a4_attacks[1]["name"], "Javelin");
+        assert_eq!(a4_attacks[1]["ability"], "1");
 
         let _ = std::fs::remove_dir_all(&base);
     }

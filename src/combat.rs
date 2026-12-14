@@ -551,7 +551,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
     });
   }
   var attacks=[];
-  for(var ai=1;ai<=5;ai++){
+  for(var ai=1;ai<=6;ai++){
     var wName=gv('Attack.'+ai+'.Weapon Selection')||gv('Attack.'+ai+'.Weapon');
     var toHit=gv('Attack.'+ai+'.To Hit');
     var dmg=gv('Attack.'+ai+'.Damage');
@@ -2535,6 +2535,12 @@ mod tests {
             ("Attack.1.To Hit", "+7"),
             ("Attack.1.Damage", "1d12 + 4"),
             ("Attack.1.Damage Type", "Slashing"),
+            ("Attack.6.Weapon Selection", "Javelin"),
+            ("Attack.6.To Hit", "+7"),
+            ("Attack.6.Damage", "1d6 + 4"),
+            ("Attack.6.Damage Type", "Piercing"),
+            ("Attack.6.Range", "Melee, 30/120 ft"),
+            ("Attack.6.Mod", "1"),
             ("Spell save DC 1", "14"),
             ("Gold Pieces", "250"),
             ("Template.extras.AScomp", ",P4.AScomp."),
@@ -2634,8 +2640,11 @@ mod tests {
         assert_eq!(snap.hp_current, "48");
         assert_eq!(snap.spellcasting.dc1, "14");
         assert_eq!(snap.currency.gp, "250");
-        assert_eq!(snap.attacks.len(), 1);
+        assert_eq!(snap.attacks.len(), 2);
         assert_eq!(snap.attacks[0].name, "Greataxe");
+        assert_eq!(snap.attacks[1].index, 6);
+        assert_eq!(snap.attacks[1].name, "Javelin");
+        assert_eq!(snap.attacks[1].ability, "1");
         assert_eq!(snap.companions.len(), 1);
         assert_eq!(snap.companions[0].id, "comp:P4.AScomp.");
         assert_eq!(snap.companions[0].name, "Red Hound");
