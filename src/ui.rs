@@ -420,7 +420,7 @@ fn run_launcher_window() -> Result<Option<(PathBuf, ThemeMode)>> {
             theme::card_frame(p)
                 .fill(if hovering { p.accent_soft } else { p.card_bg })
                 .stroke(egui::Stroke::new(
-                    1.,
+                    1.0_f32,
                     if hovering { p.accent } else { p.card_stroke },
                 ))
                 .show(ui, |ui| {
