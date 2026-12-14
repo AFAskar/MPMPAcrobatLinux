@@ -17,8 +17,8 @@
 
   function defaultConditions() {
     return [
-      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Advantage on PC melee attacks.' },
-      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Bonus melee damage while raging (PC melee attacks).' },
+      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Advantage on PC STR melee attacks.' },
+      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Bonus melee STR damage (disable if MPMB sheet already adds Rage to the weapon damage field).' },
       { id: 'bless', name: 'Bless', active: false, effect: 'none', toHit: '+1d4', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: true, appliesToChecks: false, meleeOnly: false, note: 'Add 1d4 to PC attack rolls and saving throws.' },
       { id: 'blinded', name: 'Blinded', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: false, note: 'PC attack rolls have disadvantage.' },
       { id: 'frightened', name: 'Frightened', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, meleeOnly: false, note: 'PC disadvantage on attack rolls and ability checks.' },
@@ -358,6 +358,23 @@
 
   // --- Sheet Attack Lookup ---
 
+  function attackSignature(a) {
+    return `${a.name}|${a.toHit}|${a.damage}|${a.damageType}|${a.range}|${a.ability || ''}`;
+  }
+
+  function pruneStaleTurnResults(sheet) {
+    if (!sheet || !sheet.open) {
+      currentTurn.clear();
+      return;
+    }
+    for (const [key, res] of Array.from(currentTurn.entries())) {
+      const found = findAttack(sheet, key);
+      if (!found || attackSignature(found.attack) !== res.attackSignature) {
+        currentTurn.delete(key);
+      }
+    }
+  }
+
   function normalizedAttacks(sheet) {
     const actors = [];
     const pcName = (sheet.character?.name || '').trim() || 'Character';
@@ -375,6 +392,7 @@
         damageType: (a.damageType || '').trim().toLowerCase() || 'untyped',
         range: a.range || '',
         description: a.description || '',
+        ability: a.ability || '',
       })),
     });
     for (const comp of sheet.companions || []) {
@@ -393,6 +411,7 @@
           damageType: (a.damageType || '').trim().toLowerCase() || 'untyped',
           range: a.range || '',
           description: a.description || '',
+          ability: a.ability || '',
         })),
       });
     }
@@ -460,20 +479,28 @@
 
   function isMeleeAttack(attack) {
     const r = String(attack?.range ?? '').trim().toLowerCase();
-    if (!r || r === 'melee' || r === 'touch' || r === '5 ft' || r === '5 ft.') return true;
-    if (r.includes('melee') || r.includes('reach') || r.includes('touch')) return true;
-    if (r.includes('/')) return false;
+    if (!r || r.includes('ranged') || r.includes('touch') || r.includes('/')) return false;
+    if (r.includes('melee') || r.includes('reach')) return true;
     const m = r.match(/\d+/);
-    if (m) return parseInt(m[0], 10) <= 15;
-    return true;
+    if (m) {
+      const dist = parseInt(m[0], 10);
+      return dist > 0 && dist <= 15;
+    }
+    return false;
+  }
+
+  function isStrMeleeAttack(attack) {
+    if (!isMeleeAttack(attack)) return false;
+    const ab = String(attack?.ability ?? '').trim().toLowerCase();
+    return !ab || ab === '0' || ab === '1' || ab.startsWith('str') || ab === 'auto';
   }
 
   function rollStrike(attack, label, prefs, extraSources, conditions) {
     const rollKind = parseToHit(attack.toHit);
     const actorId = attack.actorId || 'pc';
-    const melee = isMeleeAttack(attack);
+    const strMelee = isStrMeleeAttack(attack);
     const scopedConditions = conditions.filter(
-      (c) => c && c.active && conditionMatchesActor(c, actorId) && (!c.meleeOnly || melee)
+      (c) => c && c.active && conditionMatchesActor(c, actorId) && (!c.meleeOnly || strMelee)
     );
     const warnings = [];
 
@@ -628,9 +655,10 @@
     } else {
       head = `${actorName} — ${st.label}`;
     }
-    if (!st.hit) return head;
+    const warnPart = st.warning ? ` [WARNING: ${st.warning}]` : '';
+    if (!st.hit) return `${head}${warnPart}`;
     const parts = st.damageRows.map((r) => `${r.name}: ${r.total} ${r.damageType}`);
-    return parts.length ? `${head} → ${st.totalDamage} dmg (${parts.join('; ')})` : head;
+    return parts.length ? `${head} → ${st.totalDamage} dmg (${parts.join('; ')})${warnPart}` : `${head}${warnPart}`;
   }
 
   function pushHistory(label, headline, breakdown) {
@@ -643,38 +671,44 @@
     let totalDamage = 0;
     const byType = {};
     const chips = [];
+    const warnings = [];
     for (const res of currentTurn.values()) {
       totalDamage += res.totalDamage;
       for (const [k, v] of Object.entries(res.byType)) {
         byType[k] = (byType[k] || 0) + v;
       }
+      for (const w of res.warnings || []) {
+        if (!warnings.includes(w)) warnings.push(w);
+      }
       for (const st of res.strikes) {
-        let summary = `${st.totalDamage} dmg`;
+        const wTag = st.warning ? ' ⚠' : '';
+        let summary = `${st.totalDamage} dmg${wTag}`;
         if (st.rollKind.kind === 'attack') {
           summary = st.naturalOne
             ? `${st.attackTotal} (Nat 1)`
             : st.critical
-              ? `${st.attackTotal} CRIT · ${st.totalDamage}`
-              : `${st.attackTotal} · ${st.totalDamage}`;
+              ? `${st.attackTotal} CRIT · ${st.totalDamage}${wTag}`
+              : `${st.attackTotal} · ${st.totalDamage}${wTag}`;
         } else if (st.rollKind.kind === 'save') {
-          summary = `${st.rollKind.ability || 'Save'} DC ${st.rollKind.dc} · ${st.totalDamage}`;
+          summary = `${st.rollKind.ability || 'Save'} DC ${st.rollKind.dc} · ${st.totalDamage}${wTag}`;
         } else if (st.rollKind.kind === 'unsupported') {
           summary = `Unsupported (${st.rollKind.raw})`;
         }
         chips.push({ name: st.label, summary, critical: st.critical, miss: !st.hit });
       }
     }
-    return { totalDamage, byType, chips };
+    return { totalDamage, byType, chips, warnings };
   }
 
   function formatTurnBreakdown() {
     if (currentTurn.size === 0) return '';
     const t = turnTotals();
     const typeStr = Object.entries(t.byType).map(([k, v]) => `${v} ${k}`).join(', ');
+    const incTag = t.warnings.length ? ' [INCOMPLETE — see warnings]' : '';
     const lines = [
       typeStr
-        ? `Combat Turn — Total damage: ${t.totalDamage} (${typeStr})`
-        : `Combat Turn — Total damage: ${t.totalDamage}`,
+        ? `Combat Turn — Total damage: ${t.totalDamage} (${typeStr})${incTag}`
+        : `Combat Turn — Total damage: ${t.totalDamage}${incTag}`,
     ];
     for (const res of currentTurn.values()) {
       for (const st of res.strikes) lines.push(formatStrikeLine(res.actorName, st));
@@ -685,6 +719,7 @@
   function rollAction(key) {
     if (!currentSheet) return;
     try {
+      pruneStaleTurnResults(currentSheet);
       const found = findAttack(currentSheet, key);
       if (!found) return;
       const { actor, attack } = found;
@@ -693,18 +728,29 @@
       const strikes = [];
       let totalDamage = 0;
       const byType = {};
+      const warnings = [];
       for (let i = 0; i < count; i++) {
         const lbl = count > 1 ? `${attack.name} #${i + 1}` : attack.name;
         const st = rollStrike(attack, lbl, prefs, overlay.extraSources, overlay.conditions);
         strikes.push(st);
         totalDamage += st.totalDamage;
         for (const [k, v] of Object.entries(st.byType)) byType[k] = (byType[k] || 0) + v;
+        if (st.warning && !warnings.includes(st.warning)) warnings.push(st.warning);
       }
-      const res = { key, actorName: actor.name, actionName: attack.name, strikes, totalDamage, byType };
+      const res = {
+        key,
+        attackSignature: attackSignature(attack),
+        actorName: actor.name,
+        actionName: attack.name,
+        strikes,
+        totalDamage,
+        byType,
+        warnings,
+      };
       currentTurn.set(key, res);
       pushHistory(
         `${actor.name} — ${attack.name}`,
-        `${totalDamage} dmg`,
+        warnings.length ? `${totalDamage} dmg (incomplete)` : `${totalDamage} dmg`,
         strikes.map((s) => formatStrikeLine(actor.name, s)).join('\n')
       );
       lastError = '';
@@ -718,19 +764,33 @@
   function rerollStrike(key, idx) {
     if (!currentSheet) return;
     try {
+      pruneStaleTurnResults(currentSheet);
       const found = findAttack(currentSheet, key);
       const existing = currentTurn.get(key);
-      if (!found || !existing || !existing.strikes[idx]) return;
+      if (!found || !existing || !existing.strikes[idx]) {
+        lastError = 'Attack changed on sheet — roll again.';
+        render(currentSheet);
+        return;
+      }
       const { actor, attack } = found;
       const prefs = prefsFor(key);
-      const st = rollStrike(attack, existing.strikes[idx].label, prefs, overlay.extraSources, overlay.conditions);
+      const lbl = existing.strikes.length > 1 ? `${attack.name} #${idx + 1}` : attack.name;
+      const st = rollStrike(attack, lbl, prefs, overlay.extraSources, overlay.conditions);
+      existing.attackSignature = attackSignature(attack);
+      existing.actionName = attack.name;
       existing.strikes[idx] = st;
       existing.totalDamage = existing.strikes.reduce((s, x) => s + x.totalDamage, 0);
       existing.byType = {};
+      existing.warnings = [];
       for (const s of existing.strikes) {
         for (const [k, v] of Object.entries(s.byType)) existing.byType[k] = (existing.byType[k] || 0) + v;
+        if (s.warning && !existing.warnings.includes(s.warning)) existing.warnings.push(s.warning);
       }
-      pushHistory(`Reroll: ${st.label}`, `${st.totalDamage} dmg`, formatStrikeLine(actor.name, st));
+      pushHistory(
+        `Reroll: ${st.label}`,
+        st.warning ? `${st.totalDamage} dmg (incomplete)` : `${st.totalDamage} dmg`,
+        formatStrikeLine(actor.name, st)
+      );
       lastError = '';
       render(currentSheet);
     } catch (e) {
@@ -757,25 +817,33 @@
           const strikes = [];
           let totalDamage = 0;
           const byType = {};
+          const warnings = [];
           for (let i = 0; i < count; i++) {
             const lbl = count > 1 ? `${attack.name} #${i + 1}` : attack.name;
             const st = rollStrike(attack, lbl, prefs, overlay.extraSources, overlay.conditions);
             strikes.push(st);
             totalDamage += st.totalDamage;
             for (const [k, v] of Object.entries(st.byType)) byType[k] = (byType[k] || 0) + v;
+            if (st.warning && !warnings.includes(st.warning)) warnings.push(st.warning);
           }
           currentTurn.set(attack.key, {
             key: attack.key,
+            attackSignature: attackSignature(attack),
             actorName: actor.name,
             actionName: attack.name,
             strikes,
             totalDamage,
             byType,
+            warnings,
           });
         }
       }
       const t = turnTotals();
-      pushHistory('Roll All', `${t.totalDamage} total dmg`, formatTurnBreakdown());
+      pushHistory(
+        'Roll All',
+        t.warnings.length ? `${t.totalDamage} total dmg (incomplete)` : `${t.totalDamage} total dmg`,
+        formatTurnBreakdown()
+      );
       lastError = '';
       render(currentSheet);
     } catch (e) {
@@ -965,6 +1033,10 @@
     top.append(main, types, clearBtn);
     box.append(top);
 
+    if (t.warnings.length) {
+      box.append(el('div', 'cb-error', `⚠ Incomplete total: ${t.warnings.join(' ')}`));
+    }
+
     if (t.chips.length) {
       const chipsRow = el('div', 'cb-totals-chips');
       for (const ch of t.chips) {
@@ -1064,21 +1136,20 @@
 
       if (actor.isCompanion && actor.companion) {
         const comp = actor.companion;
-        const compId = comp.id;
+        const hpField = comp.hpField;
+        const hpMaxField = comp.hpMaxField || `${comp.prefix || ''}Comp.Use.HP.Max`;
         const hpWrap = el('div', 'seg-group');
         hpWrap.append(el('span', 'status-badge', `HP ${comp.hpCurrent || '—'}/${comp.hpMax || '—'}`));
         for (const delta of [-5, -1, 1, 5]) {
           const b = el('button', `btn small ${delta < 0 ? 'danger' : 'success'}`, delta > 0 ? `+${delta}` : String(delta));
           b.type = 'button';
           b.onclick = () => {
-            bridge?.enqueueSheetEdit?.((latest) => {
-              const latestComp = (latest.companions || []).find((c) => c.id === compId);
-              if (!latestComp) return null;
-              const cur = parseSignedInt(latestComp.hpCurrent) ?? 0;
-              const max = parseSignedInt(latestComp.hpMax) ?? 0;
-              const next = Math.max(0, cur + delta);
-              const clamped = max > 0 ? Math.min(max, next) : next;
-              return { field: latestComp.hpField, value: String(clamped) };
+            bridge?.adjustField?.({
+              field: hpField,
+              delta,
+              min: 0,
+              maxField: hpMaxField,
+              blankDefaultFromField: hpMaxField,
             });
           };
           hpWrap.append(b);
@@ -1293,20 +1364,19 @@
         const ctrls = el('div', 'seg-group');
         const minus = el('button', 'btn small', '−');
         minus.type = 'button';
-        minus.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
-          const latestR = (latest.resources || []).find((x) => x.usedField === usedField);
-          const curUsed = parseSignedInt(latestR ? latestR.used : r.used) ?? 0;
-          return { field: usedField, value: String(Math.max(0, curUsed - 1)) };
+        minus.onclick = () => bridge?.adjustField?.({
+          field: usedField,
+          delta: -1,
+          min: 0,
         });
         const plus = el('button', 'btn small accent', '+ Use');
         plus.type = 'button';
         plus.disabled = maxNum > 0 && usedNum >= maxNum;
-        plus.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
-          const latestR = (latest.resources || []).find((x) => x.usedField === usedField);
-          const curUsed = parseSignedInt(latestR ? latestR.used : r.used) ?? 0;
-          const curMax = parseSignedInt(latestR ? latestR.max : r.max) ?? 0;
-          const next = curUsed + 1;
-          return { field: usedField, value: String(curMax > 0 ? Math.min(curMax, next) : next) };
+        plus.onclick = () => bridge?.adjustField?.({
+          field: usedField,
+          delta: 1,
+          min: 0,
+          maxField: `Limited Feature Max Usages ${r.id}`,
         });
         ctrls.append(minus, plus);
         row.append(info, ctrls);
@@ -1321,7 +1391,7 @@
           const pip = el('button', `slot-pip${b.checked ? ' used' : ''}`, String(i + 1));
           pip.type = 'button';
           pip.title = b.field;
-          pip.onclick = () => bridge?.activateField?.(b.field);
+          pip.onclick = () => bridge?.activateField?.(b.field, b.widgetIndex ?? 0);
           pips.append(pip);
         });
         row.append(info, pips);
@@ -1368,17 +1438,11 @@
         const ctrls = el('div', 'seg-group');
         const m = el('button', 'btn small', '−');
         m.type = 'button';
-        m.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
-          const latestVal = parseSignedInt(latest.currency?.[key]) ?? 0;
-          return { field, value: String(Math.max(0, latestVal - 1)) };
-        });
+        m.onclick = () => bridge?.adjustField?.({ field, delta: -1, min: 0 });
         const n = el('strong', 'cb-coin-val', String(curNum));
         const p = el('button', 'btn small', '+');
         p.type = 'button';
-        p.onclick = () => bridge?.enqueueSheetEdit?.((latest) => {
-          const latestVal = parseSignedInt(latest.currency?.[key]) ?? 0;
-          return { field, value: String(latestVal + 1) };
-        });
+        p.onclick = () => bridge?.adjustField?.({ field, delta: 1, min: 0 });
         ctrls.append(m, n, p);
         cell.append(ctrls);
         currRoot.append(cell);
@@ -1398,6 +1462,7 @@
       return;
     }
     syncOverlayForSheet(sheet);
+    pruneStaleTurnResults(sheet);
     empty.classList.add('hidden');
     content.classList.remove('hidden');
 
@@ -1436,20 +1501,19 @@
     document.querySelectorAll('[data-cb-hp-delta]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const delta = parseInt(btn.dataset.cbHpDelta, 10) || 0;
-        bridge?.enqueueSheetEdit?.((latest) => {
-          const cur = parseSignedInt(latest.vitals?.hpCurrent);
-          const max = parseSignedInt(latest.vitals?.hpMax);
-          const base = cur !== null ? cur : (max !== null ? max : 0);
-          const next = Math.max(0, base + delta);
-          const clamped = max !== null && max > 0 ? Math.min(max, next) : next;
-          return { field: 'HP Current', value: String(clamped) };
+        bridge?.adjustField?.({
+          field: 'HP Current',
+          delta,
+          min: 0,
+          maxField: 'HP Max',
+          blankDefaultFromField: 'HP Max',
         });
       });
     });
     $('cb-hp-full')?.addEventListener('click', () => {
-      bridge?.enqueueSheetEdit?.((latest) => {
-        const max = (latest.vitals?.hpMax || '').trim();
-        return max ? { field: 'HP Current', value: max } : null;
+      bridge?.adjustField?.({
+        field: 'HP Current',
+        copyFromField: 'HP Max',
       });
     });
 

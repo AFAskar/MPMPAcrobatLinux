@@ -371,6 +371,8 @@ pub struct SheetAttack {
     pub damage_type: String,
     pub range: String,
     pub description: String,
+    #[serde(default)]
+    pub ability: String,
 }
 
 impl SheetAttack {
@@ -380,6 +382,13 @@ impl SheetAttack {
 
     pub fn parsed_damage_formula(&self) -> Result<Option<String>, String> {
         extract_sheet_damage_formula(&self.damage)
+    }
+
+    pub fn signature(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.name, self.to_hit, self.damage, self.damage_type, self.range, self.ability
+        )
     }
 
     pub fn actor_id(&self) -> &str {
@@ -392,17 +401,12 @@ impl SheetAttack {
 
     pub fn is_melee(&self) -> bool {
         let r = self.range.trim().to_ascii_lowercase();
-        if r.is_empty() || r == "melee" || r == "touch" || r == "5 ft" || r == "5 ft." {
-            return true;
-        }
-        if r.contains("melee") || r.contains("reach") || r.contains("touch") {
-            return true;
-        }
-        // Ranged notation like "150/600", "80/320 ft", "60 ft", "120 ft"
-        if r.contains('/') {
+        if r.is_empty() || r.contains("ranged") || r.contains("touch") || r.contains('/') {
             return false;
         }
-        // Check for a numeric distance > 15 ft without melee/reach keywords
+        if r.contains("melee") || r.contains("reach") {
+            return true;
+        }
         let mut num = String::new();
         for ch in r.chars() {
             if ch.is_ascii_digit() {
@@ -412,9 +416,18 @@ impl SheetAttack {
             }
         }
         if let Ok(dist) = num.parse::<u32>() {
-            return dist <= 15;
+            return dist > 0 && dist <= 15;
         }
-        true
+        false
+    }
+
+    pub fn is_str_melee(&self) -> bool {
+        if !self.is_melee() {
+            return false;
+        }
+        let ab = self.ability.trim().to_ascii_lowercase();
+        // MPMB Attack.N.Mod uses 1=Str, 2=Dex, 3=Con, 4=Int, 5=Wis, 6=Cha (or empty/0/auto)
+        ab.is_empty() || ab == "0" || ab == "1" || ab.starts_with("str") || ab == "auto"
     }
 
     pub fn normalized_damage_type(&self) -> String {
@@ -442,6 +455,8 @@ pub struct SheetResource {
 #[serde(rename_all = "camelCase")]
 pub struct SheetSlotBox {
     pub field: String,
+    #[serde(default)]
+    pub widget_index: usize,
     pub checked: bool,
 }
 
@@ -546,7 +561,8 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
         damage:dmg,
         damageType:gv('Attack.'+ai+'.Damage Type'),
         range:gv('Attack.'+ai+'.Range'),
-        description:gv('Attack.'+ai+'.Description')
+        description:gv('Attack.'+ai+'.Description'),
+        ability:gv('Attack.'+ai+'.Mod')
       });
     }
   }
@@ -587,7 +603,8 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
           damage:cdmg,
           damageType:gv(cp+'Comp.Use.Attack.'+cai+'.Damage Type'),
           range:gv(cp+'Comp.Use.Attack.'+cai+'.Range'),
-          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description')
+          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description'),
+          ability:gv(cp+'Comp.Use.Attack.'+cai+'.Mod')
         });
       }
     }
@@ -652,11 +669,19 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
         for(var ni=0;ni<__host.names.length;ni++){
           var fname=__host.names[ni];
           if(fname.indexOf(needle)===0){
-            var bf=getField(fname);
-            if(bf && bf.display!==display.hidden && bf.display!==display.noView){
-              var ch=gb(fname);
-              if(ch)used++;
-              found.push({field:fname,checked:ch});
+            var bf=__host.fields[fname];
+            if(!bf)continue;
+            var ch=gb(fname);
+            var addedForField=false;
+            if(bf._widgets && bf._widgets.length>0){
+              for(var wi=0;wi<bf._widgets.length;wi++){
+                var w=bf._widgets[wi];
+                if(typeof w.page!=='number' || w.page<0)continue;
+                var wf=w.flags===undefined?4:w.flags;
+                if((wf&2) || (wf&32))continue;
+                found.push({field:fname,widgetIndex:wi,checked:ch});
+                if(ch && !addedForField){used++;addedForField=true;}
+              }
             }
           }
         }
@@ -924,7 +949,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Advantage on PC melee attacks.".into(),
+            note: "Advantage on PC STR melee attacks.".into(),
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
@@ -940,7 +965,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Bonus melee damage while raging (PC melee attacks).".into(),
+            note: "Bonus melee STR damage (disable if MPMB sheet already adds Rage to the weapon's damage field).".into(),
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
@@ -1110,11 +1135,15 @@ pub struct StrikeRollResult {
 #[serde(rename_all = "camelCase")]
 pub struct ActionRollResult {
     pub attack_key: String,
+    #[serde(default)]
+    pub attack_signature: String,
     pub actor_name: String,
     pub action_name: String,
     pub strikes: Vec<StrikeRollResult>,
     pub total_damage: i32,
     pub by_type: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1132,6 +1161,7 @@ pub struct TurnTotals {
     pub total_damage: i32,
     pub by_type: BTreeMap<String, i32>,
     pub strike_chips: Vec<(String, String, bool, bool)>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1240,6 +1270,14 @@ impl CombatDashboardState {
         }
     }
 
+    pub fn prune_stale_turn_results(&mut self, snapshot: &CombatSheetSnapshot) {
+        self.current_turn.retain(|key, res| {
+            snapshot
+                .find_attack(key)
+                .is_some_and(|(_, atk)| atk.signature() == res.attack_signature)
+        });
+    }
+
     pub fn turn_totals(&self) -> TurnTotals {
         let mut totals = TurnTotals::default();
         for res in self.current_turn.values() {
@@ -1248,22 +1286,31 @@ impl CombatDashboardState {
                 let entry = totals.by_type.entry(k.clone()).or_insert(0);
                 *entry = entry.saturating_add(*v);
             }
+            for w in &res.warnings {
+                if !totals.warnings.contains(w) {
+                    totals.warnings.push(w.clone());
+                }
+            }
             for st in &res.strikes {
+                let warn_suffix = if st.warning.is_some() { " ⚠" } else { "" };
                 let chip_val = match &st.roll_kind {
                     AttackRollKind::AttackRoll { .. } => {
                         if st.natural_one {
                             format!("{} (Nat 1)", st.attack_total)
                         } else if st.critical {
-                            format!("{} CRIT · {}", st.attack_total, st.total_damage)
+                            format!(
+                                "{} CRIT · {}{warn_suffix}",
+                                st.attack_total, st.total_damage
+                            )
                         } else {
-                            format!("{} · {}", st.attack_total, st.total_damage)
+                            format!("{} · {}{warn_suffix}", st.attack_total, st.total_damage)
                         }
                     }
                     AttackRollKind::Save { ability, dc } => {
                         let ab = ability.as_deref().unwrap_or("Save");
-                        format!("{ab} DC {dc} · {}", st.total_damage)
+                        format!("{ab} DC {dc} · {}{warn_suffix}", st.total_damage)
                     }
-                    AttackRollKind::Direct => format!("{} dmg", st.total_damage),
+                    AttackRollKind::Direct => format!("{} dmg{warn_suffix}", st.total_damage),
                     AttackRollKind::Unsupported { raw } => format!("Unsupported ({raw})"),
                 };
                 totals
@@ -1286,14 +1333,19 @@ impl CombatDashboardState {
             .map(|(k, v)| format!("{v} {k}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let incomplete_tag = if totals.warnings.is_empty() {
+            ""
+        } else {
+            " [INCOMPLETE — see warnings]"
+        };
         if types_str.is_empty() {
             lines.push(format!(
-                "Combat Turn — Total damage: {}",
+                "Combat Turn — Total damage: {}{incomplete_tag}",
                 totals.total_damage
             ));
         } else {
             lines.push(format!(
-                "Combat Turn — Total damage: {} ({types_str})",
+                "Combat Turn — Total damage: {} ({types_str}){incomplete_tag}",
                 totals.total_damage
             ));
         }
@@ -1339,8 +1391,12 @@ pub fn format_strike_line(actor_name: &str, st: &StrikeRollResult) -> String {
             format!("{actor_name} — {} [Unsupported to-hit: {raw}]", st.label)
         }
     };
+    let warn_suffix = match &st.warning {
+        Some(w) => format!(" [WARNING: {w}]"),
+        None => String::new(),
+    };
     if !st.hit {
-        return head;
+        return format!("{head}{warn_suffix}");
     }
     let dmg_parts: Vec<String> = st
         .damage_rows
@@ -1348,10 +1404,10 @@ pub fn format_strike_line(actor_name: &str, st: &StrikeRollResult) -> String {
         .map(|r| format!("{}: {} {}", r.name, r.total, r.damage_type))
         .collect();
     if dmg_parts.is_empty() {
-        head
+        format!("{head}{warn_suffix}")
     } else {
         format!(
-            "{head} -> {} dmg ({})",
+            "{head} -> {} dmg ({}){warn_suffix}",
             st.total_damage,
             dmg_parts.join("; ")
         )
@@ -1465,10 +1521,10 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
 ) -> Result<StrikeRollResult, String> {
     let roll_kind = attack.roll_kind();
     let actor_id = attack.actor_id();
-    let is_melee = attack.is_melee();
+    let is_str_melee = attack.is_str_melee();
     let scoped_conditions: Vec<CombatCondition> = conditions
         .iter()
-        .filter(|c| c.active && c.matches_actor(actor_id) && (!c.melee_only || is_melee))
+        .filter(|c| c.active && c.matches_actor(actor_id) && (!c.melee_only || is_str_melee))
         .cloned()
         .collect();
     let mut warnings: Vec<String> = Vec::new();
@@ -1666,6 +1722,7 @@ pub fn roll_action_with_rng<F: FnMut(u32) -> u32>(
     attack_key: &str,
     rng: &mut F,
 ) -> Result<ActionRollResult, String> {
+    state.prune_stale_turn_results(snapshot);
     let (actor_name, attack) = snapshot
         .find_attack(attack_key)
         .ok_or_else(|| format!("Attack '{attack_key}' not found on sheet."))?;
@@ -1677,6 +1734,7 @@ pub fn roll_action_with_rng<F: FnMut(u32) -> u32>(
     let mut strikes = Vec::with_capacity(count as usize);
     let mut total_damage = 0i32;
     let mut by_type: BTreeMap<String, i32> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     for i in 0..count {
         let label = if count > 1 {
@@ -1692,20 +1750,28 @@ pub fn roll_action_with_rng<F: FnMut(u32) -> u32>(
             &state.conditions,
             rng,
         )?;
-        total_damage += strike.total_damage;
+        total_damage = total_damage.saturating_add(strike.total_damage);
         for (k, v) in &strike.by_type {
-            *by_type.entry(k.clone()).or_insert(0) += v;
+            let entry = by_type.entry(k.clone()).or_insert(0);
+            *entry = entry.saturating_add(*v);
+        }
+        if let Some(w) = &strike.warning {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
         }
         strikes.push(strike);
     }
 
     let result = ActionRollResult {
         attack_key: attack_key.to_string(),
+        attack_signature: attack.signature(),
         actor_name: actor_name.clone(),
         action_name: attack.name.clone(),
         strikes,
         total_damage,
         by_type,
+        warnings,
     };
     state
         .current_turn
@@ -1716,9 +1782,14 @@ pub fn roll_action_with_rng<F: FnMut(u32) -> u32>(
         .map(|s| format_strike_line(&actor_name, s))
         .collect::<Vec<_>>()
         .join("\n");
+    let headline = if result.warnings.is_empty() {
+        format!("{} dmg", result.total_damage)
+    } else {
+        format!("{} dmg (incomplete)", result.total_damage)
+    };
     state.push_history(
         format!("{actor_name} — {}", attack.name),
-        format!("{} dmg", result.total_damage),
+        headline,
         breakdown,
     );
     state.last_error = None;
@@ -1732,6 +1803,7 @@ pub fn reroll_strike_with_rng<F: FnMut(u32) -> u32>(
     strike_idx: usize,
     rng: &mut F,
 ) -> Result<ActionRollResult, String> {
+    state.prune_stale_turn_results(snapshot);
     let (actor_name, attack) = snapshot
         .find_attack(attack_key)
         .ok_or_else(|| format!("Attack '{attack_key}' not found on sheet."))?;
@@ -1741,12 +1813,16 @@ pub fn reroll_strike_with_rng<F: FnMut(u32) -> u32>(
     let existing = state
         .current_turn
         .get(attack_key)
-        .ok_or_else(|| "Roll this action first.".to_string())?
+        .ok_or_else(|| "Roll this action first (attack changed on sheet).".to_string())?
         .clone();
     if strike_idx >= existing.strikes.len() {
         return Err("Strike index out of range.".into());
     }
-    let label = existing.strikes[strike_idx].label.clone();
+    let label = if existing.strikes.len() > 1 {
+        format!("{} #{}", attack.name, strike_idx + 1)
+    } else {
+        attack.name.clone()
+    };
     let next_strike = roll_strike_with_rng(
         &attack,
         label,
@@ -1756,21 +1832,41 @@ pub fn reroll_strike_with_rng<F: FnMut(u32) -> u32>(
         rng,
     )?;
     let mut updated = existing;
+    updated.attack_signature = attack.signature();
+    updated.action_name = attack.name.clone();
     updated.strikes[strike_idx] = next_strike;
-    updated.total_damage = updated.strikes.iter().map(|s| s.total_damage).sum();
+    updated.total_damage = updated
+        .strikes
+        .iter()
+        .fold(0i32, |acc, s| acc.saturating_add(s.total_damage));
     updated.by_type.clear();
+    updated.warnings.clear();
     for st in &updated.strikes {
         for (k, v) in &st.by_type {
-            *updated.by_type.entry(k.clone()).or_insert(0) += v;
+            let entry = updated.by_type.entry(k.clone()).or_insert(0);
+            *entry = entry.saturating_add(*v);
+        }
+        if let Some(w) = &st.warning {
+            if !updated.warnings.contains(w) {
+                updated.warnings.push(w.clone());
+            }
         }
     }
     state
         .current_turn
         .insert(attack_key.to_string(), updated.clone());
     let line = format_strike_line(&actor_name, &updated.strikes[strike_idx]);
+    let headline = if updated.strikes[strike_idx].warning.is_some() {
+        format!(
+            "{} dmg (incomplete)",
+            updated.strikes[strike_idx].total_damage
+        )
+    } else {
+        format!("{} dmg", updated.strikes[strike_idx].total_damage)
+    };
     state.push_history(
         format!("Reroll: {}", updated.strikes[strike_idx].label),
-        format!("{} dmg", updated.strikes[strike_idx].total_damage),
+        headline,
         line,
     );
     state.last_error = None;
@@ -1796,6 +1892,7 @@ pub fn roll_all_with_rng<F: FnMut(u32) -> u32>(
         let mut strikes = Vec::with_capacity(count as usize);
         let mut total_damage = 0i32;
         let mut by_type: BTreeMap<String, i32> = BTreeMap::new();
+        let mut warnings: Vec<String> = Vec::new();
         for i in 0..count {
             let label = if count > 1 {
                 format!("{} #{}", attack.name, i + 1)
@@ -1810,9 +1907,15 @@ pub fn roll_all_with_rng<F: FnMut(u32) -> u32>(
                 &state.conditions,
                 rng,
             )?;
-            total_damage += strike.total_damage;
+            total_damage = total_damage.saturating_add(strike.total_damage);
             for (k, v) in &strike.by_type {
-                *by_type.entry(k.clone()).or_insert(0) += v;
+                let entry = by_type.entry(k.clone()).or_insert(0);
+                *entry = entry.saturating_add(*v);
+            }
+            if let Some(w) = &strike.warning {
+                if !warnings.contains(w) {
+                    warnings.push(w.clone());
+                }
             }
             strikes.push(strike);
         }
@@ -1820,21 +1923,24 @@ pub fn roll_all_with_rng<F: FnMut(u32) -> u32>(
             key.clone(),
             ActionRollResult {
                 attack_key: key.clone(),
+                attack_signature: attack.signature(),
                 actor_name,
                 action_name: attack.name,
                 strikes,
                 total_damage,
                 by_type,
+                warnings,
             },
         );
     }
     let totals = state.turn_totals();
     let breakdown = state.format_turn_breakdown();
-    state.push_history(
-        "Roll All".into(),
-        format!("{} total dmg", totals.total_damage),
-        breakdown,
-    );
+    let headline = if totals.warnings.is_empty() {
+        format!("{} total dmg", totals.total_damage)
+    } else {
+        format!("{} total dmg (incomplete)", totals.total_damage)
+    };
+    state.push_history("Roll All".into(), headline, breakdown);
     state.last_error = None;
     Ok(keys.len())
 }
@@ -2032,6 +2138,7 @@ mod tests {
             damage_type: "Piercing".into(),
             range: "5 ft".into(),
             description: String::new(),
+            ability: "1".into(),
         };
         let mut conds = default_conditions();
         conds[0].active = true; // Reckless (PC only)
@@ -2056,29 +2163,38 @@ mod tests {
             "PC Raging must not add damage to companion"
         );
 
-        // Ranged PC attack must NOT receive melee-only Reckless or Raging
-        let ranged_pc = SheetAttack {
-            key: "pc:2".into(),
-            index: 2,
-            name: "Longbow".into(),
-            to_hit: "+8".into(),
-            damage: "1d8 + 4".into(),
-            damage_type: "Piercing".into(),
-            range: "150/600".into(),
-            description: String::new(),
-        };
-        let mut rng_ranged = seq_rng(vec![14, 6]);
-        let ranged_res = roll_strike_with_rng(
-            &ranged_pc,
-            "Longbow".into(),
-            &AttackRollPrefs::default(),
-            &[],
-            &conds,
-            &mut rng_ranged,
-        )
-        .unwrap();
-        assert_eq!(ranged_res.d20_rolls.len(), 1);
-        assert_eq!(ranged_res.total_damage, 10);
+        // DEX melee attack, Ranged, Touch, and empty-range attacks must NOT receive STR-melee Reckless/Raging
+        for (name, range, ability) in [
+            ("Rapier", "5 ft", "2"),
+            ("Longbow", "150/600", "2"),
+            ("Sling", "Ranged", "2"),
+            ("Shocking Grasp", "Touch", "4"),
+            ("Mystery", "", "1"),
+        ] {
+            let atk = SheetAttack {
+                key: "pc:2".into(),
+                index: 2,
+                name: name.into(),
+                to_hit: "+8".into(),
+                damage: "1d8 + 4".into(),
+                damage_type: "Piercing".into(),
+                range: range.into(),
+                description: String::new(),
+                ability: ability.into(),
+            };
+            let mut rng_non_str = seq_rng(vec![14, 6]);
+            let r = roll_strike_with_rng(
+                &atk,
+                name.into(),
+                &AttackRollPrefs::default(),
+                &[],
+                &conds,
+                &mut rng_non_str,
+            )
+            .unwrap();
+            assert_eq!(r.d20_rolls.len(), 1, "{name} must not get Reckless");
+            assert_eq!(r.total_damage, 10, "{name} must not get Raging");
+        }
 
         // Save-based action must NOT receive global attack-roll extra sources (like Hex)
         let save_action = SheetAttack {
@@ -2090,6 +2206,7 @@ mod tests {
             damage_type: "Radiant".into(),
             range: "60 ft".into(),
             description: String::new(),
+            ability: "5".into(),
         };
         let hex = vec![ExtraDamageSource {
             id: "hex".into(),
@@ -2176,6 +2293,7 @@ mod tests {
             damage_type: "Fire".into(),
             range: "5 ft".into(),
             description: String::new(),
+            ability: "1".into(),
         };
         let penalty = vec![ExtraDamageSource {
             id: "pen".into(),
@@ -2221,6 +2339,7 @@ mod tests {
             damage_type: "Slashing".into(),
             range: "Melee".into(),
             description: String::new(),
+            ability: "1".into(),
         };
         let prefs = AttackRollPrefs::default();
         let extras = vec![ExtraDamageSource {
@@ -2266,6 +2385,7 @@ mod tests {
             damage_type: "Slashing".into(),
             range: "Melee".into(),
             description: String::new(),
+            ability: "1".into(),
         };
         let mut rng = seq_rng(vec![1]);
         let res = roll_strike_with_rng(
@@ -2296,6 +2416,7 @@ mod tests {
                 damage_type: "Piercing".into(),
                 range: "150/600".into(),
                 description: String::new(),
+                ability: "2".into(),
             }],
             ..Default::default()
         };
@@ -2313,6 +2434,38 @@ mod tests {
         reroll_strike_with_rng(&snapshot, &mut state, "pc:1", 0, &mut rng2).unwrap();
         assert_eq!(state.turn_totals().total_damage, 22);
         assert!(state.format_turn_breakdown().contains("Total damage: 22"));
+
+        // Replacing attack on sheet invalidates stale turn result on reroll
+        let mut replaced_snap = snapshot.clone();
+        replaced_snap.attacks[0].name = "Battleaxe".into();
+        replaced_snap.attacks[0].damage = "1d8 + 5".into();
+        let mut rng3 = seq_rng(vec![15, 7]);
+        assert!(reroll_strike_with_rng(&replaced_snap, &mut state, "pc:1", 0, &mut rng3).is_err());
+        assert!(state.current_turn.is_empty());
+
+        // Unsupported damage formula propagates warning into breakdown & history headline
+        let bad_snap = CombatSheetSnapshot {
+            name: "Kara".into(),
+            attacks: vec![SheetAttack {
+                key: "pc:1".into(),
+                index: 1,
+                name: "Scaling Strike".into(),
+                to_hit: "+6".into(),
+                damage: "2d6/level".into(),
+                damage_type: "Slashing".into(),
+                range: "Melee".into(),
+                description: String::new(),
+                ability: "1".into(),
+            }],
+            ..Default::default()
+        };
+        let mut bad_state = CombatDashboardState::default();
+        bad_state.conditions[1].active = true; // Raging
+        let mut rng4 = seq_rng(vec![15]);
+        roll_action_with_rng(&bad_snap, &mut bad_state, "pc:1", &mut rng4).unwrap();
+        assert!(bad_state.format_turn_breakdown().contains("[INCOMPLETE"));
+        assert!(bad_state.format_turn_breakdown().contains("[WARNING:"));
+        assert!(bad_state.history[0].headline.contains("incomplete"));
     }
 
     #[test]
@@ -2370,25 +2523,46 @@ mod tests {
             });
             field_refs.push(fid.into());
         }
+        let mut page_annots = Vec::new();
         let hidden_slot = doc.add_object(dictionary! {
             "FT" => "Btn",
             "T" => Object::String(b"SpellSlots.Checkboxes.lvl1.mid".to_vec(), StringFormat::Literal),
             "V" => Object::Name(b"Off".to_vec()),
             "F" => 2,
         });
+        // Inactive template checkbox (not on any active page -> widget page == -1) checked Yes
+        let inactive_tmpl_slot = doc.add_object(dictionary! {
+            "FT" => "Btn",
+            "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.mid".to_vec(), StringFormat::Literal),
+            "V" => Object::Name(b"Yes".to_vec()),
+            "F" => 4,
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        });
         let vis_slot_1 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
             "FT" => "Btn",
             "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.top1".to_vec(), StringFormat::Literal),
             "V" => Object::Name(b"Yes".to_vec()),
             "F" => 4,
+            "Rect" => vec![10.into(), 10.into(), 20.into(), 20.into()],
         });
         let vis_slot_2 = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
             "FT" => "Btn",
             "T" => Object::String(b"P2.SSfront.SpellSlots.Checkboxes.lvl1.bottom1".to_vec(), StringFormat::Literal),
             "V" => Object::Name(b"Off".to_vec()),
             "F" => 4,
+            "Rect" => vec![20.into(), 10.into(), 30.into(), 20.into()],
         });
+        page_annots.push(vis_slot_1.into());
+        page_annots.push(vis_slot_2.into());
+        if let Ok(Object::Dictionary(ref mut pdict)) = doc.get_object_mut(page_id) {
+            pdict.set("Annots", Object::Array(page_annots));
+        }
         field_refs.push(hidden_slot.into());
+        field_refs.push(inactive_tmpl_slot.into());
         field_refs.push(vis_slot_1.into());
         field_refs.push(vis_slot_2.into());
         let acro_id = doc.add_object(dictionary! { "Fields" => field_refs });

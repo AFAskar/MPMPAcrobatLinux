@@ -891,7 +891,7 @@
         pip.className = `slot-pip ${box.checked ? 'used' : ''}`;
         pip.textContent = String(idx + 1);
         pip.title = box.field;
-        pip.addEventListener('click', () => activateField(box.field, 0));
+        pip.addEventListener('click', () => activateField(box.field, box.widgetIndex ?? 0));
         pips.appendChild(pip);
       });
       row.appendChild(left);
@@ -1366,6 +1366,20 @@
       const res = await api('/api/session/edit', {
         method: 'POST',
         json: Object.assign({ field, value, mode }, targetPayload(target)),
+      });
+      await handleActionResponse(res);
+      return true;
+    } catch (err) {
+      showBanner(err.message, 'err');
+      return false;
+    }
+  }
+
+  async function adjustField(payload, target = null) {
+    try {
+      const res = await api('/api/session/adjust', {
+        method: 'POST',
+        json: Object.assign({}, payload, targetPayload(target)),
       });
       await handleActionResponse(res);
       return true;
@@ -2872,34 +2886,16 @@
     }[c]));
   }
 
-  let combatDeltaQueueEpoch = 0;
   window.CombatDashboard?.init({
-    enqueueSheetEdit: (computeFn) => {
+    adjustField: (payload) => {
       const target = currentSessionRef();
       if (!target) return;
-      const myEpoch = combatDeltaQueueEpoch;
-      enqueueStep(target, async (ref) => {
-        if (myEpoch !== combatDeltaQueueEpoch) return;
-        if (!appState.sheet || !appState.sheet.open) return;
-        const next = computeFn(appState.sheet);
-        if (!next || !next.field) return;
-        const ok = await editField(next.field, String(next.value), 'user', ref);
-        if (!ok) {
-          try {
-            const refreshed = await refreshSession();
-            if (!refreshed || refreshed.ok === false) {
-              combatDeltaQueueEpoch += 1;
-            }
-          } catch (_) {
-            combatDeltaQueueEpoch += 1;
-          }
-        }
-      });
+      enqueueStep(target, (ref) => adjustField(payload, ref));
     },
-    activateField: (field) => {
+    activateField: (field, widgetIndex = 0) => {
       const target = currentSessionRef();
       if (!target) return;
-      enqueueStep(target, (ref) => activateField(field, 0, false, false, ref));
+      enqueueStep(target, (ref) => activateField(field, widgetIndex, false, false, ref));
     },
     runCommand: (action) => {
       const target = currentSessionRef();

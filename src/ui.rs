@@ -1735,21 +1735,33 @@ impl Reader {
                     delta,
                     min,
                     max_field,
+                    blank_default_from_field,
                 } => {
                     let r = self.commit_pending_edit().and_then(|_| {
-                        let read_int = |rt: &Runtime, name: &str| -> Option<i32> {
-                            let q = serde_json::to_string(name).ok()?;
-                            let val = rt
-                                .eval(&format!(
-                                    "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
-                                ))
-                                .ok()?;
-                            crate::combat::parse_signed_int(val.as_str().unwrap_or(""))
+                        let read_raw = |rt: &Runtime, name: &str| -> Result<String> {
+                            let q = serde_json::to_string(name)?;
+                            let val = rt.eval(&format!(
+                                "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                            ))?;
+                            Ok(val.as_str().unwrap_or("").trim().to_string())
                         };
-                        let cur = read_int(&self.rt, &field).unwrap_or(0);
+                        let raw = read_raw(&self.rt, &field)?;
+                        let cur = if raw.is_empty() {
+                            if let Some(df) = &blank_default_from_field {
+                                let draw = read_raw(&self.rt, df)?;
+                                crate::combat::parse_signed_int(&draw).unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        } else {
+                            crate::combat::parse_signed_int(&raw).ok_or_else(|| {
+                                anyhow::anyhow!("Field '{field}' has non-numeric value '{raw}'")
+                            })?
+                        };
                         let mut next = cur.saturating_add(delta).max(min);
                         if let Some(mf) = &max_field {
-                            if let Some(max_val) = read_int(&self.rt, mf) {
+                            let mraw = read_raw(&self.rt, mf)?;
+                            if let Some(max_val) = crate::combat::parse_signed_int(&mraw) {
                                 if max_val > 0 {
                                     next = next.min(max_val);
                                 }
@@ -1779,11 +1791,14 @@ impl Reader {
                     self.result(r);
                     self.combat_snapshot_rev = None;
                 }
-                combat::SheetMutation::ActivateField { field } => {
+                combat::SheetMutation::ActivateField {
+                    field,
+                    widget_index,
+                } => {
                     let r = self.commit_pending_edit().and_then(|_| {
                         self.rt
                             .eval(&format!(
-                                "__host.activate({},0,{{}})",
+                                "__host.activate({},{widget_index},{{}})",
                                 serde_json::to_string(&field).unwrap()
                             ))
                             .map(|_| ())

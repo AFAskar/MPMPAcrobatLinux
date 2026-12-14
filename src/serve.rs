@@ -104,7 +104,8 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
         damage:dmg,
         damageType:gv('Attack.'+ai+'.Damage Type'),
         range:gv('Attack.'+ai+'.Range'),
-        description:gv('Attack.'+ai+'.Description')
+        description:gv('Attack.'+ai+'.Description'),
+        ability:gv('Attack.'+ai+'.Mod')
       });
     }
   }
@@ -153,11 +154,19 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
         for(var ni=0;ni<__host.names.length;ni++){
           var fname=__host.names[ni];
           if(fname.indexOf(needle)===0){
-            var bf=getField(fname);
-            if(bf && bf.display!==display.hidden && bf.display!==display.noView){
-              var ch=gb(fname);
-              if(ch)used++;
-              found.push({field:fname,checked:ch});
+            var bf=__host.fields[fname];
+            if(!bf)continue;
+            var ch=gb(fname);
+            var addedForField=false;
+            if(bf._widgets && bf._widgets.length>0){
+              for(var wi=0;wi<bf._widgets.length;wi++){
+                var w=bf._widgets[wi];
+                if(typeof w.page!=='number' || w.page<0)continue;
+                var wf=w.flags===undefined?4:w.flags;
+                if((wf&2) || (wf&32))continue;
+                found.push({field:fname,widgetIndex:wi,checked:ch});
+                if(ch && !addedForField){used++;addedForField=true;}
+              }
             }
           }
         }
@@ -240,7 +249,8 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
           damage:cdmg,
           damageType:gv(cp+'Comp.Use.Attack.'+cai+'.Damage Type'),
           range:gv(cp+'Comp.Use.Attack.'+cai+'.Range'),
-          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description')
+          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description'),
+          ability:gv(cp+'Comp.Use.Attack.'+cai+'.Mod')
         });
       }
     }
@@ -647,6 +657,19 @@ enum WorkerCommand {
         expected_sheet: Option<String>,
         expected_session: Option<String>,
     },
+    Adjust {
+        job_id: u64,
+        gate: JobGate,
+        done: watch::Sender<Option<JobOutcome>>,
+        field: String,
+        delta: Option<i32>,
+        min: i32,
+        max_field: Option<String>,
+        blank_default_from_field: Option<String>,
+        copy_from_field: Option<String>,
+        expected_sheet: Option<String>,
+        expected_session: Option<String>,
+    },
     Activate {
         job_id: u64,
         gate: JobGate,
@@ -1010,6 +1033,34 @@ impl SheetWorker {
                         expected_session.as_deref(),
                     )?;
                     w.edit_field(&field, &value, &mode)
+                });
+            }
+            WorkerCommand::Adjust {
+                job_id,
+                gate,
+                done,
+                field,
+                delta,
+                min,
+                max_field,
+                blank_default_from_field,
+                copy_from_field,
+                expected_sheet,
+                expected_session,
+            } => {
+                self.run_job(job_id, gate, done, |w| {
+                    w.verify_expected_target(
+                        expected_sheet.as_deref(),
+                        expected_session.as_deref(),
+                    )?;
+                    w.adjust_field(
+                        &field,
+                        delta,
+                        min,
+                        max_field.as_deref(),
+                        blank_default_from_field.as_deref(),
+                        copy_from_field.as_deref(),
+                    )
                 });
             }
             WorkerCommand::Activate {
@@ -1905,6 +1956,60 @@ impl SheetWorker {
         self.finish_mutation(eval_result)
     }
 
+    fn adjust_field(
+        &mut self,
+        field: &str,
+        delta: Option<i32>,
+        min: i32,
+        max_field: Option<&str>,
+        blank_default_from_field: Option<&str>,
+        copy_from_field: Option<&str>,
+    ) -> Result<Value> {
+        let eval_result = {
+            let sh = self.active.as_ref().context("no sheet is open")?;
+            let read_raw = |name: &str| -> Result<String> {
+                let q = serde_json::to_string(name)?;
+                let val = sh.rt.eval(&format!(
+                    "(function(){{var f=getField({q});return f?String(f.valueAsString||''):'';}})()"
+                ))?;
+                Ok(val.as_str().unwrap_or("").trim().to_string())
+            };
+            let next_str = if let Some(src) = copy_from_field {
+                let s = read_raw(src)?;
+                if s.is_empty() {
+                    bail!("source field '{src}' is empty");
+                }
+                s
+            } else {
+                let d = delta.context("delta or copyFromField is required")?;
+                let raw = read_raw(field)?;
+                let cur = if raw.is_empty() {
+                    if let Some(df) = blank_default_from_field {
+                        let draw = read_raw(df)?;
+                        crate::combat::parse_signed_int(&draw).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    crate::combat::parse_signed_int(&raw)
+                        .ok_or_else(|| anyhow!("field '{field}' has non-numeric value '{raw}'"))?
+                };
+                let mut next = cur.saturating_add(d).max(min);
+                if let Some(mf) = max_field {
+                    let mraw = read_raw(mf)?;
+                    if let Some(max_val) = crate::combat::parse_signed_int(&mraw) {
+                        if max_val > 0 {
+                            next = next.min(max_val);
+                        }
+                    }
+                }
+                next.to_string()
+            };
+            sh.rt.user_edit(field, &json!(next_str))
+        };
+        self.finish_mutation(eval_result)
+    }
+
     fn activate_field(
         &mut self,
         field: &str,
@@ -2705,6 +2810,26 @@ struct PageWidgetsQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdjustRequest {
+    field: String,
+    #[serde(default)]
+    delta: Option<i32>,
+    #[serde(default)]
+    min: i32,
+    #[serde(default)]
+    max_field: Option<String>,
+    #[serde(default)]
+    blank_default_from_field: Option<String>,
+    #[serde(default)]
+    copy_from_field: Option<String>,
+    #[serde(default)]
+    sheet: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct EditRequest {
     field: String,
     value: Value,
@@ -2819,6 +2944,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/session/state", get(handle_session_state))
         .route("/api/session/field", get(handle_get_field))
         .route("/api/session/edit", post(handle_edit_field))
+        .route("/api/session/adjust", post(handle_adjust_field))
         .route("/api/session/activate", post(handle_activate_field))
         .route("/api/session/menu", post(handle_invoke_menu))
         .route("/api/session/command", post(handle_run_command))
@@ -3341,6 +3467,31 @@ async fn handle_edit_field(
             field: req.field,
             value: req.value,
             mode: req.mode,
+            expected_sheet: req.sheet,
+            expected_session: req.session,
+        })
+        .await
+}
+
+async fn handle_adjust_field(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdjustRequest>,
+) -> Response {
+    if !state.check_auth(&headers, None) {
+        return err_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    state
+        .dispatch_job(|job_id, gate, done| WorkerCommand::Adjust {
+            job_id,
+            gate,
+            done,
+            field: req.field,
+            delta: req.delta,
+            min: req.min,
+            max_field: req.max_field,
+            blank_default_from_field: req.blank_default_from_field,
+            copy_from_field: req.copy_from_field,
             expected_sheet: req.sheet,
             expected_session: req.session,
         })
@@ -9412,6 +9563,30 @@ mod tests {
         assert!(state.get("spellcasting").is_some());
         assert!(state.get("currency").is_some());
         assert!(state.get("companions").and_then(|v| v.as_array()).is_some());
+
+        // Atomic /api/session/adjust: sequential deltas never lose updates, and non-numeric fields fail cleanly
+        let (st_adj1, b1) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "Str", "delta": 2, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_adj1, StatusCode::OK, "first adjust failed: {b1}");
+        let (st_adj2, b2) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "Str", "delta": -1, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_adj2, StatusCode::OK, "second adjust failed: {b2}");
+        // PC Name is non-numeric ("Hero") -> must reject instead of clobbering with 0
+        let (st_bad, _) = post_json(
+            &app,
+            "/api/session/adjust",
+            json!({ "field": "PC Name", "delta": -1, "min": 0 }),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&base);
     }

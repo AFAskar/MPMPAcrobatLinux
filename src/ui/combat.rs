@@ -15,6 +15,7 @@ pub enum SheetMutation {
         delta: i32,
         min: i32,
         max_field: Option<String>,
+        blank_default_from_field: Option<String>,
     },
     CopyField {
         from_field: String,
@@ -22,6 +23,7 @@ pub enum SheetMutation {
     },
     ActivateField {
         field: String,
+        widget_index: usize,
     },
     RunCommand {
         action: &'static str,
@@ -70,6 +72,8 @@ pub fn draw_combat_dashboard(
     state: &mut CombatDashboardState,
     mutations: &mut Vec<SheetMutation>,
 ) {
+    state.prune_stale_turn_results(snapshot);
+
     // Keyboard shortcuts when no text field has focus
     if !ctx.wants_keyboard_input() {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
@@ -201,6 +205,7 @@ pub fn draw_combat_dashboard(
             {
                 mutations.push(SheetMutation::ActivateField {
                     field: "Inspiration".into(),
+                    widget_index: 0,
                 });
             }
 
@@ -255,6 +260,7 @@ pub fn draw_combat_dashboard(
                         delta,
                         min: 0,
                         max_field: Some("HP Max".into()),
+                        blank_default_from_field: Some("HP Max".into()),
                     });
                 }
             }
@@ -303,6 +309,14 @@ pub fn draw_combat_dashboard(
                     }
                 });
             });
+            if !totals.warnings.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("⚠ Incomplete total: {}", totals.warnings.join(" ")))
+                        .small()
+                        .color(p.warn),
+                );
+            }
             if !totals.strike_chips.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -400,6 +414,10 @@ pub fn draw_combat_dashboard(
                                         delta,
                                         min: 0,
                                         max_field: Some(format!("{}Comp.Use.HP.Max", comp.prefix)),
+                                        blank_default_from_field: Some(format!(
+                                            "{}Comp.Use.HP.Max",
+                                            comp.prefix
+                                        )),
                                     });
                                 }
                             }
@@ -537,6 +555,7 @@ pub fn draw_combat_dashboard(
                                             delta: -1,
                                             min: 0,
                                             max_field: None,
+                                            blank_default_from_field: None,
                                         });
                                     }
                                     ui.label(RichText::new(cur.to_string()).strong());
@@ -546,6 +565,7 @@ pub fn draw_combat_dashboard(
                                             delta: 1,
                                             min: 0,
                                             max_field: None,
+                                            blank_default_from_field: None,
                                         });
                                     }
                                 });
@@ -1189,6 +1209,7 @@ fn draw_resources_and_slots_card(
                                     delta: -1,
                                     min: 0,
                                     max_field: None,
+                                    blank_default_from_field: None,
                                 });
                             }
                             if ui
@@ -1203,6 +1224,7 @@ fn draw_resources_and_slots_card(
                                     delta: 1,
                                     min: 0,
                                     max_field: Some(format!("Limited Feature Max Usages {}", r.id)),
+                                    blank_default_from_field: None,
                                 });
                             }
                         });
@@ -1242,6 +1264,7 @@ fn draw_resources_and_slots_card(
                                 {
                                     mutations.push(SheetMutation::ActivateField {
                                         field: b.field.clone(),
+                                        widget_index: b.widget_index,
                                     });
                                 }
                             }
