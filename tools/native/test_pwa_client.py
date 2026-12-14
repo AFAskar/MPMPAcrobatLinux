@@ -18,7 +18,7 @@ PWA_HARNESS = textwrap.dedent(
 
     const source = fs.readFileSync(process.argv[process.argv.length - 1], 'utf8').replace(
       '  // Boot\n  updateConnDot();\n  connectWs();\n  refreshAll();',
-      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets, loadPdfPage, showBanner };'
+      '  globalThis.harness = { appState, applySessionState, openFieldEditorByName, enqueueStep, currentSessionRef, editField, activateField, openSheet, openNewCharModal, closeNewCharModal, createCharacterFromTemplate, handlePdfUpload, doGitPull, refreshSession, connectWs, openAcrobatInteraction, closeAcrobatModal, submitInteraction, handleActionResponse, renderSheets, loadPdfPage, showBanner, renderTopbar, renderGit, switchTab };'
     );
 
     const elements = new Map();
@@ -191,6 +191,39 @@ PWA_HARNESS = textwrap.dedent(
     }
 
     (async () => {
+      const { renderTopbar, renderGit, switchTab } = context.harness;
+      renderTopbar();
+      assert.ok(element('main-scroll').classList.contains('no-character'));
+      assert.ok(element('btn-top-sync').classList.contains('hidden'));
+      element('main-scroll').scrollTop = 250;
+      switchTab('play');
+      assert.equal(element('main-scroll').scrollTop, 0);
+      const initialGit = appState.git;
+      for (const enabled of [false, true, false]) {
+        appState.git = { enabled };
+        renderGit();
+        for (const id of ['git-commit-msg', 'btn-git-sync', 'btn-git-pull']) {
+          assert.equal(element(id).classList.contains('hidden'), !enabled);
+        }
+      }
+      appState.git = initialGit;
+      element('btn-zoom-out').listeners.click();
+      assert.equal(element('btn-zoom-out').disabled, true);
+      for (let i = 0; i < 7; i++) element('btn-zoom-in').listeners.click();
+      assert.equal(element('btn-zoom-in').disabled, true);
+      assert.match(element('zoom-label').ariaLabel, /250%$/);
+      element('pdf-viewport').scrollLeft = 80;
+      element('zoom-label').listeners.click();
+      assert.equal(element('pdf-stage').style.width, '100%');
+      assert.match(element('zoom-label').ariaLabel, /100%$/);
+      assert.equal(element('pdf-viewport').scrollLeft, 0);
+      assert.equal(element('btn-zoom-in').disabled, false);
+      element('pdf-viewport').scrollTop = 210;
+      appState.page = 2;
+      element('btn-prev-page').listeners.click();
+      assert.equal(appState.page, 1);
+      assert.equal(element('pdf-viewport').scrollTop, 0);
+      appState.page = 0;
       const alpha1 = {
         open: true,
         path: 'Alpha.pdf',
@@ -225,11 +258,13 @@ PWA_HARNESS = textwrap.dedent(
 
       // 1. Editor opened on Alpha must not submit edit for Beta after live sheet switch.
       applySessionState(alpha1);
+      assert.match(element('btn-hp-edit').ariaLabel, /10$/);
       await openFieldEditorByName('HP Current');
       assert.ok(fieldCalls[0].includes('sheet=Alpha.pdf'));
       assert.ok(fieldCalls[0].includes('session=srv-1-s1'));
       element('fm-input').value = '7';
       applySessionState(beta1);
+      assert.match(element('btn-hp-edit').ariaLabel, /20$/);
       assert.equal(appState.selectedField, null);
       await element('fm-save').listeners.click();
       assert.deepEqual(edits, []);

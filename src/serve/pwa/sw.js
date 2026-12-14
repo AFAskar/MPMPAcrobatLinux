@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'mpmb-pwa-shell-v5';
+const CACHE_SHELL = 'mpmb-pwa-shell-v6';
 const CACHE_API_PREFIX = 'mpmb-pwa-api-v5-';
 const MAX_CACHED_PAGE_ENTRIES = 30;
 const SHELL_ASSETS = ['/', '/style.css', '/app.js', '/combat.js', '/manifest.webmanifest', '/icon.svg'];
@@ -14,7 +14,8 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_SHELL && !k.startsWith(CACHE_API_PREFIX))
+          .filter((k) => (k.startsWith('mpmb-pwa-shell-') && k !== CACHE_SHELL) ||
+            (k.startsWith('mpmb-pwa-api-') && !k.startsWith(CACHE_API_PREFIX)))
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
