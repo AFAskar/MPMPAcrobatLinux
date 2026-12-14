@@ -741,6 +741,15 @@ struct Reader {
     combat_snapshot: CombatSheetSnapshot,
     combat_snapshot_rev: Option<u64>,
 }
+fn search_requested(ctx: &egui::Context, blocked: bool, reveal_editor: &mut bool) -> bool {
+    if blocked || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        return false;
+    }
+    // Search owns both focus and scrolling, even after a canvas click last frame.
+    *reveal_editor = false;
+    true
+}
+
 fn field_search(ui: &mut egui::Ui, filter: &mut String, search: bool) {
     ui.horizontal(|ui| {
         let response = ui.add(
@@ -1442,10 +1451,12 @@ impl Reader {
         });
     }
 
-    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
-        let search = !self.save_modal_open
-            && !self.confirm_close
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette, modal_at_start: bool) {
+        let search = search_requested(
+            ctx,
+            modal_at_start || self.save_modal_open,
+            &mut self.reveal_editor,
+        );
         if search {
             self.sidebar_open = true;
             self.sidebar_tab = SidebarTab::Fields;
@@ -2233,6 +2244,8 @@ impl eframe::App for Reader {
             Palette::for_mode(self.theme_mode)
         };
 
+        // Dismissal must not pass shortcuts through to the reader in this frame.
+        let modal_at_start = self.confirm_close || self.save_modal_open;
         if self.confirm_close {
             let modal = egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
                 ui.set_width(448.0);
@@ -2358,12 +2371,12 @@ impl eframe::App for Reader {
             .unwrap_or(self.page as i64)
             .clamp(0, (page_count - 1).max(0) as i64) as i32;
 
-        if !self.confirm_close && !self.save_modal_open {
+        if !modal_at_start {
             self.handle_shortcuts(ctx, page_count);
         }
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
-        self.draw_sidebar(ctx, &palette);
+        self.draw_sidebar(ctx, &palette, modal_at_start);
         if self.combat_open {
             self.draw_combat_panel(ctx, &palette);
         } else {
@@ -3041,6 +3054,56 @@ pub fn alert(value: &Value) -> Result<Value> {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+
+    #[test]
+    fn search_after_modal_dismissal_supersedes_pending_editor_focus() {
+        let ctx = egui::Context::default();
+        let mut reveal = true;
+        let mut filter = String::new();
+        let mut editor = SidebarEditor::new("HP Current");
+        let mut confirm = true;
+        for frame in 0..4 {
+            let search_key = draft_key(egui::Key::F, egui::Modifiers::COMMAND);
+            let events = match frame {
+                0 => vec![],
+                1 => vec![
+                    draft_key(egui::Key::Escape, egui::Modifiers::NONE),
+                    search_key,
+                ],
+                2 => vec![search_key],
+                _ => vec![egui::Event::Text("HP".into())],
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let blocked = confirm;
+                    if confirm
+                        && egui::Modal::new("confirm".into())
+                            .show(ctx, |ui| {
+                                ui.label("Close?");
+                            })
+                            .should_close()
+                    {
+                        confirm = false;
+                    }
+                    let search = search_requested(ctx, blocked, &mut reveal);
+                    assert_eq!(search, frame == 2);
+                    assert_eq!(reveal, frame < 2);
+                    if !blocked {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            field_search(ui, &mut filter, search);
+                            editor.draw_text(ui, reveal);
+                        });
+                    }
+                },
+            );
+        }
+        assert_eq!(filter, "HP");
+        assert!(!editor.dirty);
+    }
 
     #[test]
     fn search_with_clear_button_does_not_expand_a_tiled_sidebar() {
