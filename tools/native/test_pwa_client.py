@@ -128,6 +128,7 @@ PWA_HARNESS = textwrap.dedent(
         documentElement: element('root'),
         querySelector() { return null; },
         querySelectorAll(sel) {
+          if (sel === '[data-open-library]') return [element('sheet-shortcut'), element('tools-shortcut')];
           if (sel === '.tab-panel') {
             return [element('tab-play'), element('tab-sheet'), element('tab-tools'), element('tab-library')];
           }
@@ -4132,6 +4133,21 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('nc-name').value, 'LostReplyHero');
       closeNewCharModal(false);
 
+      fetchHandler = async () => jsonResp({ sheets: [] });
+      appState.sheet = null;
+      for (const tab of ['sheet', 'tools']) {
+        switchTab(tab);
+        const shortcut = element(tab + '-shortcut');
+        shortcut.focus();
+        shortcut.listeners.click();
+        await flushMicrotasks();
+        assert.ok(element('tab-library').classList.contains('active'));
+        assert.equal(context.document.activeElement, element('btn-new-char'));
+      }
+      switchTab('play');
+      element('btn-empty-new-char').listeners.click();
+      assert.ok(element('tab-library').classList.contains('active'));
+      assert.equal(context.document.activeElement, element('template-upload'));
       console.log('PWA_CLIENT_REGRESSIONS_OK');
     })().catch((err) => {
       console.error(err);
@@ -4142,6 +4158,30 @@ PWA_HARNESS = textwrap.dedent(
 
 
 class PwaClientRegressionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_offline_shell_ignores_unrelated_cache(self):
+        script = r"""
+        const assert = require('node:assert/strict');
+        const handlers = {};
+        const context = {
+          URL,
+          self: { addEventListener(type, handler) { handlers[type] = handler; } },
+          fetch: async () => { throw new Error('offline'); },
+          caches: {
+            match: async () => 'unrelated app',
+            open: async name => ({ match: async req => [name, req.url] }),
+          },
+        };
+        const source = require('node:fs').readFileSync(process.argv[2], 'utf8');
+        const shell = require('node:vm').runInNewContext(source + '\nCACHE_SHELL', context);
+        const request = { method: 'GET', url: 'https://example.test/app.js' };
+        let response;
+        handlers.fetch({ request, respondWith(p) { response = p; } });
+        Promise.resolve(response).then(result => assert.deepEqual(result, [shell, request.url]));
+        """
+        subprocess.run(["node", "--unhandled-rejections=strict", "-", str(SW_JS)],
+                       input=script, text=True, check=True)
+
     def test_pwa_js_syntax_and_state_machine_regressions(self):
         node = shutil.which("node")
         if not node:

@@ -337,11 +337,16 @@
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+  function openLibrary() {
+    switchTab('library');
+    $('btn-new-char').focus();
+  }
+
   document.querySelectorAll('[data-open-library]').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab('library'));
+    btn.addEventListener('click', openLibrary);
   });
   $('btn-upload-character').addEventListener('click', () => $('file-upload').click());
-  $('btn-go-library').addEventListener('click', () => switchTab('library'));
+  $('btn-go-library').addEventListener('click', openLibrary);
   $('btn-empty-new-char').addEventListener('click', () => openNewCharModal());
   $('btn-new-char').addEventListener('click', () => openNewCharModal());
 
@@ -2397,6 +2402,7 @@
     if (!tpls.length) {
       showBanner('No templates yet — upload a blank MPMB PDF under Sheet Templates first', 'warn', 5000);
       switchTab('library');
+      $('template-upload').focus();
       return;
     }
     newCharModalInstanceSeq += 1;
@@ -2930,7 +2936,7 @@
     },
     showBanner: (msg, kind) => showBanner(msg, kind),
     isActiveTab: () => $('tab-combat')?.classList.contains('active') === true,
-    openLibrary: () => switchTab('library'),
+    openLibrary,
   });
 
   // Boot

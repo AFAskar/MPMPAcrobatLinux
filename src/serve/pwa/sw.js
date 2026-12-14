@@ -58,7 +58,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Cache-first with network update for shell assets.
+  // Network-first with fallback to this version of the app shell.
   if (SHELL_ASSETS.includes(url.pathname)) {
     event.respondWith(
       fetch(req)
@@ -71,7 +71,7 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req))
+        .catch(() => caches.open(CACHE_SHELL).then((cache) => cache.match(req)))
     );
     return;
   }
