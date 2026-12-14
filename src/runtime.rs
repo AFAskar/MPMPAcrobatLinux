@@ -1795,6 +1795,84 @@ mod tests {
         }
     }
     #[test]
+    fn persistable_non_value_mutations_increment_host_revision() {
+        host(
+            r#"var f=getField('A'),ch=getField('Choice'),r0=__host.revision;
+          bookmarkRoot.createChild({cName:'Intro',cExpr:''});
+          var r1=__host.revision;
+          bookmarkRoot.children[0].name='Intro';
+          var r1Noop=__host.revision;
+          bookmarkRoot.children[0].name='Chapter 1';
+          var r2=__host.revision;
+          bookmarkRoot.children[0].remove();
+          var r3=__host.revision;
+          ch.clearItems();
+          var r3Noop=__host.revision;
+          ch.setItems(['One','Two']);
+          var r4=__host.revision;
+          ch.setItems(['One','Two']);
+          var r4Noop=__host.revision;
+          ch.insertItemAt('Three','3',2);
+          var r5=__host.revision;
+          ch.deleteItemAt(1);
+          var r6=__host.revision;
+          ch.clearItems();
+          var r7=__host.revision;
+          f.userName='Hero Tooltip';
+          var r8=__host.revision;
+          f.userName='Hero Tooltip';
+          var r8Noop=__host.revision;
+          f.submitName='HeroSubmit';
+          var r9=__host.revision;
+          f.multiline=true;
+          var r10=__host.revision;
+          f.multiline=true;
+          var r10Noop=__host.revision;
+          getField('C').calcOrderIndex=0;
+          var r11=__host.revision;
+          getField('C').calcOrderIndex=0;
+          var r11Noop=__host.revision;
+          f.richText=true;
+          var r12=__host.revision;
+          var st=f.defaultStyle;st.underline=true;st.fontWeight=600;f.defaultStyle=st;
+          var r13=__host.revision;
+          f.defaultStyle=st;
+          var r13Noop=__host.revision;
+          r1>r0&&r1Noop===r1&&r2>r1&&r3>r2&&r3Noop===r3&&r4>r3&&r4Noop===r4&&r5>r4&&r6>r5&&r7>r6&&r8>r7&&r8Noop===r8&&r9>r8&&r10>r9&&r10Noop===r10&&r11>r10&&r11Noop===r11&&r12>r11&&r13>r12&&r13Noop===r13"#,
+        );
+    }
+    #[test]
+    fn nested_validation_assignment_increments_host_revision() {
+        host(
+            r#"var f=getField('A');
+          f.setAction('Format',"event.value='Shown '+event.value;");
+          f.value='Before';
+          var primed=JSON.parse(__host.snapshot()).A.formatted==='Shown Before';
+          f.setAction('Validate',"event.target.value=event.value;");
+          var r0=__host.revision;
+          f.value='Hero';
+          var r1=__host.revision;
+          f.value='Hero';
+          var r1Noop=__host.revision;
+          f.setAction('Validate',"event.target.value='Replaced';event.rc=false;");
+          var r2=__host.revision;
+          f.value='Ignored';
+          var r3=__host.revision;
+          var snap=JSON.parse(__host.snapshot()).A;
+          f.richText=true;
+          f.setAction('Validate',"");
+          f.value='stored';
+          var rRichBefore=__host.revision;
+          var primedRich=JSON.parse(__host.snapshot()).A.formatted==='Shown stored';
+          f.setAction('Validate',"event.target.value='stored';event.rc=false;");
+          var rRichAfterAction=__host.revision;
+          f.value='attempted';
+          var rRichUnchanged=__host.revision;
+          var snapRich=JSON.parse(__host.snapshot()).A;
+          primed&&f.valueAsString==='stored'&&snap.value==='Replaced'&&snap.formatted==='Shown Replaced'&&r1>r0&&r1Noop===r1&&r3>r2&&primedRich&&rRichBefore>=r3&&rRichUnchanged===rRichAfterAction&&snapRich.formatted==='Shown stored'"#,
+        );
+    }
+    #[test]
     fn calculated_cross_field_string_assignment_runs_target_format() {
         host(
             r#"var seen=[];
