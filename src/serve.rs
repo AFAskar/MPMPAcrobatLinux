@@ -220,6 +220,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
   var companions=[];
   for(var cpi=0;cpi<compPrefixes.length;cpi++){
     var cp=compPrefixes[cpi];
+    var compId=cp?('comp:'+cp):'comp:base';
     var cName=gv(cp+'Comp.Desc.Name')||gv(cp+'Comp.Race')||gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
     var cAc=gv(cp+'Comp.Use.AC');
     var cHpCur=gv(cp+'Comp.Use.HP.Current');
@@ -232,7 +233,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
       if(cw||cth||cdmg){
         cAttacks.push({
-          key:'comp:'+companions.length+':'+cai,
+          key:compId+':'+cai,
           index:cai,
           name:cw||('Attack '+cai),
           toHit:cth,
@@ -246,7 +247,7 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     if(cName||cAc||cHpMax||cAttacks.length>0){
       var cIdx=companions.length;
       companions.push({
-        id:'comp:'+cIdx,
+        id:compId,
         prefix:cp,
         name:cName||('Companion '+(cIdx+1)),
         ac:cAc,

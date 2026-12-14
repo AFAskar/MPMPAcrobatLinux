@@ -187,36 +187,59 @@ pub fn parse_signed_int(raw: &str) -> Option<i32> {
 }
 
 /// Extract a rollable primary damage formula from an MPMB sheet damage cell.
-/// Extract a rollable primary damage formula from an MPMB sheet damage cell.
-/// Accepts pure formulas (`"2d6 + 5"`), versatile pairs (`"1d8+4 / 1d10+4"`),
-/// or a formula followed solely by a known damage type (`"2d6+5 slashing"`).
-/// Returns `Err` for ambiguous/unsupported expressions like `"2d6+PB"` or `"2d6 damage"`.
-pub fn extract_sheet_damage_formula(raw: &str) -> Result<Option<String>, String> {
-    let first_segment = raw.split('/').next().unwrap_or(raw).trim();
-    if first_segment.is_empty()
-        || first_segment == "—"
-        || first_segment == "-"
-        || first_segment.eq_ignore_ascii_case("none")
-    {
-        return Ok(None);
+fn parse_single_damage_segment(seg: &str) -> Option<String> {
+    let seg = seg.trim();
+    if seg.is_empty() {
+        return None;
     }
-    if parse_formula(first_segment).is_ok() {
-        return Ok(Some(first_segment.to_string()));
+    if parse_formula(seg).is_ok() {
+        return Some(seg.to_string());
     }
-    let norm = normalize_minus(first_segment);
-    // Allow trailing known damage type token (e.g. "2d6+5 slashing") only when
-    // the remainder is separated by whitespace and is a recognized damage type.
+    let norm = normalize_minus(seg);
     if let Some((prefix, last_tok)) = norm.trim().rsplit_once(char::is_whitespace) {
         let last_lower = last_tok.trim().to_ascii_lowercase();
         if DAMAGE_TYPES.contains(&last_lower.as_str()) {
             let candidate = prefix.trim();
             if !candidate.is_empty() && parse_formula(candidate).is_ok() {
-                return Ok(Some(candidate.to_string()));
+                return Some(candidate.to_string());
             }
         }
     }
+    None
+}
+
+/// Extract a rollable primary damage formula from an MPMB sheet damage cell.
+/// Accepts pure formulas (`"2d6 + 5"`), versatile pairs (`"1d8+4 / 1d10+4"` where both sides are valid formulas),
+/// or a formula followed solely by a known damage type (`"2d6+5 slashing"`).
+/// Returns `Err` for ambiguous/unsupported expressions like `"2d6+PB"`, `"2d6 damage"`, or `"2d6/level"`.
+pub fn extract_sheet_damage_formula(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "—"
+        || trimmed == "-"
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return Ok(None);
+    }
+    if trimmed.contains('/') {
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() == 2 {
+            if let (Some(primary), Some(_secondary)) = (
+                parse_single_damage_segment(parts[0]),
+                parse_single_damage_segment(parts[1]),
+            ) {
+                return Ok(Some(primary));
+            }
+        }
+        return Err(format!(
+            "Unsupported damage formula '{trimmed}'; edit the sheet or roll manually."
+        ));
+    }
+    if let Some(formula) = parse_single_damage_segment(trimmed) {
+        return Ok(Some(formula));
+    }
     Err(format!(
-        "Unsupported damage formula '{first_segment}'; edit the sheet or roll manually."
+        "Unsupported damage formula '{trimmed}'; edit the sheet or roll manually."
     ))
 }
 
@@ -266,7 +289,6 @@ pub fn parse_to_hit(raw: &str) -> AttackRollKind {
     let abilities = ["STR", "DEX", "CON", "INT", "WIS", "CHA"];
     // Strict save format: "DC 15", "DEX DC 15", "DC15", "DEX 15", "WIS: 14"
     let parse_dc_num = |s: &str| -> Option<i32> {
-        let s = s.trim_matches(|c: char| !c.is_ascii_digit());
         if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
@@ -361,17 +383,38 @@ impl SheetAttack {
     }
 
     pub fn actor_id(&self) -> &str {
-        if self.key.starts_with("pc:") {
-            "pc"
-        } else if let Some(rest) = self.key.strip_prefix("comp:") {
-            if let Some(pos) = rest.find(':') {
-                &self.key[..(5 + pos)]
-            } else {
-                &self.key
-            }
+        if let Some((prefix, _)) = self.key.rsplit_once(':') {
+            prefix
         } else {
             "pc"
         }
+    }
+
+    pub fn is_melee(&self) -> bool {
+        let r = self.range.trim().to_ascii_lowercase();
+        if r.is_empty() || r == "melee" || r == "touch" || r == "5 ft" || r == "5 ft." {
+            return true;
+        }
+        if r.contains("melee") || r.contains("reach") || r.contains("touch") {
+            return true;
+        }
+        // Ranged notation like "150/600", "80/320 ft", "60 ft", "120 ft"
+        if r.contains('/') {
+            return false;
+        }
+        // Check for a numeric distance > 15 ft without melee/reach keywords
+        let mut num = String::new();
+        for ch in r.chars() {
+            if ch.is_ascii_digit() {
+                num.push(ch);
+            } else if !num.is_empty() {
+                break;
+            }
+        }
+        if let Ok(dist) = num.parse::<u32>() {
+            return dist <= 15;
+        }
+        true
     }
 
     pub fn normalized_damage_type(&self) -> String {
@@ -524,6 +567,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
   var companions=[];
   for(var cpi=0;cpi<compPrefixes.length;cpi++){
     var cp=compPrefixes[cpi];
+    var compId=cp?('comp:'+cp):'comp:base';
     var cName=gv(cp+'Comp.Desc.Name')||gv(cp+'Comp.Race')||gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
     var cAc=gv(cp+'Comp.Use.AC');
     var cHpCur=gv(cp+'Comp.Use.HP.Current');
@@ -536,7 +580,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
       var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
       if(cw||cth||cdmg){
         cAttacks.push({
-          key:'comp:'+companions.length+':'+cai,
+          key:compId+':'+cai,
           index:cai,
           name:cw||('Attack '+cai),
           toHit:cth,
@@ -550,7 +594,7 @@ const EXTRACT_COMBAT_SNAPSHOT_JS: &str = r#"(function(){
     if(cName||cAc||cHpMax||cAttacks.length>0){
       var cIdx=companions.length;
       companions.push({
-        id:'comp:'+cIdx,
+        id:compId,
         prefix:cp,
         name:cName||('Companion '+(cIdx+1)),
         ac:cAc,
@@ -854,6 +898,8 @@ pub struct CombatCondition {
     pub applies_to_saves: bool,
     #[serde(default)]
     pub applies_to_checks: bool,
+    #[serde(default)]
+    pub melee_only: bool,
 }
 
 fn default_actor_scope() -> String {
@@ -878,10 +924,11 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Advantage on melee STR attacks (PC only).".into(),
+            note: "Advantage on PC melee attacks.".into(),
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: true,
         },
         CombatCondition {
             id: "raging".into(),
@@ -893,10 +940,11 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             damage_type: "primary".into(),
             damage_crit: CritMode::NoDouble,
             ac_mod: 0,
-            note: "Bonus melee damage while raging (PC only).".into(),
+            note: "Bonus melee damage while raging (PC melee attacks).".into(),
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: true,
         },
         CombatCondition {
             id: "bless".into(),
@@ -912,6 +960,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: true,
             applies_to_checks: false,
+            melee_only: false,
         },
         CombatCondition {
             id: "blinded".into(),
@@ -927,6 +976,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: false,
         },
         CombatCondition {
             id: "frightened".into(),
@@ -942,6 +992,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: true,
+            melee_only: false,
         },
         CombatCondition {
             id: "poisoned".into(),
@@ -957,6 +1008,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: true,
+            melee_only: false,
         },
         CombatCondition {
             id: "prone".into(),
@@ -972,6 +1024,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: false,
         },
         CombatCondition {
             id: "restrained".into(),
@@ -987,6 +1040,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: false,
         },
         CombatCondition {
             id: "invisible".into(),
@@ -1002,6 +1056,7 @@ pub fn default_conditions() -> Vec<CombatCondition> {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: false,
         },
     ]
 }
@@ -1410,9 +1465,10 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
 ) -> Result<StrikeRollResult, String> {
     let roll_kind = attack.roll_kind();
     let actor_id = attack.actor_id();
+    let is_melee = attack.is_melee();
     let scoped_conditions: Vec<CombatCondition> = conditions
         .iter()
-        .filter(|c| c.active && c.matches_actor(actor_id))
+        .filter(|c| c.active && c.matches_actor(actor_id) && (!c.melee_only || is_melee))
         .cloned()
         .collect();
     let mut warnings: Vec<String> = Vec::new();
@@ -1509,10 +1565,11 @@ pub fn roll_strike_with_rng<F: FnMut(u32) -> u32>(
 
         let is_attack_roll = matches!(roll_kind, AttackRollKind::AttackRoll { .. });
 
-        // Extra user-defined damage sources (scoped to PC unless explicitly targeting a companion key)
+        // Extra user-defined damage sources: global sources apply to PC attack rolls only
         for src in extra_sources.iter().filter(|s| {
             s.enabled
-                && ((s.attack_scope.is_empty() && actor_id == "pc") || s.attack_scope == attack.key)
+                && ((s.attack_scope.is_empty() && actor_id == "pc" && is_attack_roll)
+                    || s.attack_scope == attack.key)
         }) {
             let triggered = match src.condition {
                 DamageCondition::Always => true,
@@ -1938,6 +1995,14 @@ mod tests {
             parse_to_hit("+7 (DC 15)"),
             AttackRollKind::Unsupported { .. }
         ));
+        assert!(matches!(
+            parse_to_hit("DC 15+PB"),
+            AttackRollKind::Unsupported { .. }
+        ));
+        assert!(matches!(
+            parse_to_hit("DC -15"),
+            AttackRollKind::Unsupported { .. }
+        ));
     }
 
     #[test]
@@ -1953,6 +2018,7 @@ mod tests {
         assert_eq!(extract_sheet_damage_formula("—"), Ok(None));
         assert!(extract_sheet_damage_formula("2d6+PB").is_err());
         assert!(extract_sheet_damage_formula("2d6 damage").is_err());
+        assert!(extract_sheet_damage_formula("2d6/level").is_err());
     }
 
     #[test]
@@ -1989,6 +2055,64 @@ mod tests {
             res.total_damage, 8,
             "PC Raging must not add damage to companion"
         );
+
+        // Ranged PC attack must NOT receive melee-only Reckless or Raging
+        let ranged_pc = SheetAttack {
+            key: "pc:2".into(),
+            index: 2,
+            name: "Longbow".into(),
+            to_hit: "+8".into(),
+            damage: "1d8 + 4".into(),
+            damage_type: "Piercing".into(),
+            range: "150/600".into(),
+            description: String::new(),
+        };
+        let mut rng_ranged = seq_rng(vec![14, 6]);
+        let ranged_res = roll_strike_with_rng(
+            &ranged_pc,
+            "Longbow".into(),
+            &AttackRollPrefs::default(),
+            &[],
+            &conds,
+            &mut rng_ranged,
+        )
+        .unwrap();
+        assert_eq!(ranged_res.d20_rolls.len(), 1);
+        assert_eq!(ranged_res.total_damage, 10);
+
+        // Save-based action must NOT receive global attack-roll extra sources (like Hex)
+        let save_action = SheetAttack {
+            key: "pc:3".into(),
+            index: 3,
+            name: "Sacred Flame".into(),
+            to_hit: "DEX DC 15".into(),
+            damage: "2d8".into(),
+            damage_type: "Radiant".into(),
+            range: "60 ft".into(),
+            description: String::new(),
+        };
+        let hex = vec![ExtraDamageSource {
+            id: "hex".into(),
+            name: "Hex".into(),
+            enabled: true,
+            formula: "1d6".into(),
+            damage_type: "necrotic".into(),
+            crit_mode: CritMode::DoubleDice,
+            condition: DamageCondition::Always,
+            attack_scope: String::new(),
+        }];
+        let mut rng_save_act = seq_rng(vec![5, 6]);
+        let save_act_res = roll_strike_with_rng(
+            &save_action,
+            "Sacred Flame".into(),
+            &AttackRollPrefs::default(),
+            &hex,
+            &[],
+            &mut rng_save_act,
+        )
+        .unwrap();
+        assert_eq!(save_act_res.total_damage, 11);
+        assert_eq!(save_act_res.damage_rows.len(), 1);
 
         // Bless applies +1d4 to PC saving throws, Poisoned applies disadvantage to PC checks
         let mut state = CombatDashboardState::default();
@@ -2037,6 +2161,7 @@ mod tests {
             actor_scope: "pc".into(),
             applies_to_saves: false,
             applies_to_checks: false,
+            melee_only: false,
         });
         let (eff, delta) = state.effective_ac("16");
         assert_eq!(delta, 100);
@@ -2291,7 +2416,7 @@ mod tests {
         assert_eq!(snap.attacks.len(), 1);
         assert_eq!(snap.attacks[0].name, "Greataxe");
         assert_eq!(snap.companions.len(), 1);
-        assert_eq!(snap.companions[0].id, "comp:0");
+        assert_eq!(snap.companions[0].id, "comp:P4.AScomp.");
         assert_eq!(snap.companions[0].name, "Red Hound");
         assert_eq!(snap.companions[0].attacks.len(), 1);
         assert_eq!(snap.companions[0].attacks[0].name, "Claw");

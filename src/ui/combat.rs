@@ -34,7 +34,7 @@ pub enum SheetMutation {
 fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card_bg)
-        .stroke(Stroke::new(1.0, p.card_stroke))
+        .stroke(Stroke::new(1.0_f32, p.card_stroke))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
 }
@@ -42,7 +42,7 @@ fn card_frame(p: &Palette) -> egui::Frame {
 fn sub_card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel_bg)
-        .stroke(Stroke::new(1.0, p.card_stroke))
+        .stroke(Stroke::new(1.0_f32, p.card_stroke))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(8))
 }
@@ -561,7 +561,7 @@ fn vital_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, highligh
     egui::Frame::new()
         .fill(if highlight { p.accent_soft } else { p.panel_bg })
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             if highlight { p.accent } else { p.card_stroke },
         ))
         .corner_radius(CornerRadius::same(6))
@@ -732,7 +732,7 @@ fn draw_strike_card(
     };
     egui::Frame::new()
         .fill(p.card_bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
@@ -756,7 +756,7 @@ fn draw_strike_card(
                             };
                             theme::status_pill(ui, &format!("d20:{die}"), fg, bg);
                         }
-                        let total_bonus = st.base_bonus + st.adjustment_total;
+                        let total_bonus = st.base_bonus.saturating_add(st.adjustment_total);
                         ui.label(
                             RichText::new(format!(
                                 "{} {} = {}",
@@ -1001,6 +1001,7 @@ fn draw_conditions_card(ui: &mut egui::Ui, p: &Palette, state: &mut CombatDashbo
                                     actor_scope: "pc".into(),
                                     applies_to_saves: false,
                                     applies_to_checks: false,
+                                    melee_only: false,
                                 });
                                 state.draft_cond_name.clear();
                                 state.draft_cond_to_hit.clear();

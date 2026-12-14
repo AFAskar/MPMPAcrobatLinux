@@ -17,15 +17,15 @@
 
   function defaultConditions() {
     return [
-      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'Advantage on melee STR attacks (PC only).' },
-      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'Bonus melee damage while raging (PC only).' },
-      { id: 'bless', name: 'Bless', active: false, effect: 'none', toHit: '+1d4', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: true, appliesToChecks: false, note: 'Add 1d4 to PC attack rolls and saving throws.' },
-      { id: 'blinded', name: 'Blinded', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage.' },
-      { id: 'frightened', name: 'Frightened', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, note: 'PC disadvantage on attack rolls and ability checks.' },
-      { id: 'poisoned', name: 'Poisoned', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, note: 'PC disadvantage on attack rolls and ability checks.' },
-      { id: 'prone', name: 'Prone', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage.' },
-      { id: 'restrained', name: 'Restrained', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC attack rolls have disadvantage; speed 0.' },
-      { id: 'invisible', name: 'Invisible', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, note: 'PC advantage on attack rolls against targets that cannot see you.' },
+      { id: 'reckless', name: 'Reckless Attack', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Advantage on PC melee attacks.' },
+      { id: 'raging', name: 'Raging', active: false, effect: 'none', toHit: '', damage: '2', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: true, note: 'Bonus melee damage while raging (PC melee attacks).' },
+      { id: 'bless', name: 'Bless', active: false, effect: 'none', toHit: '+1d4', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: true, appliesToChecks: false, meleeOnly: false, note: 'Add 1d4 to PC attack rolls and saving throws.' },
+      { id: 'blinded', name: 'Blinded', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: false, note: 'PC attack rolls have disadvantage.' },
+      { id: 'frightened', name: 'Frightened', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, meleeOnly: false, note: 'PC disadvantage on attack rolls and ability checks.' },
+      { id: 'poisoned', name: 'Poisoned', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: true, meleeOnly: false, note: 'PC disadvantage on attack rolls and ability checks.' },
+      { id: 'prone', name: 'Prone', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: false, note: 'PC attack rolls have disadvantage.' },
+      { id: 'restrained', name: 'Restrained', active: false, effect: 'disadvantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: false, note: 'PC attack rolls have disadvantage; speed 0.' },
+      { id: 'invisible', name: 'Invisible', active: false, effect: 'advantage', toHit: '', damage: '', damageType: 'primary', damageCrit: 'none', ac: 0, actorScope: 'pc', appliesToSaves: false, appliesToChecks: false, meleeOnly: false, note: 'PC advantage on attack rolls against targets that cannot see you.' },
     ];
   }
 
@@ -99,16 +99,14 @@
     return terms;
   }
 
-  function extractSheetDamageFormula(raw) {
-    const seg = String(raw ?? '').split('/')[0].trim();
-    if (!seg || seg === '—' || seg === '-' || seg.toLowerCase() === 'none') {
-      return { ok: true, formula: null };
-    }
+  function parseSingleDamageSegment(seg) {
+    const trimmed = String(seg ?? '').trim();
+    if (!trimmed) return null;
     try {
-      parseFormula(seg);
-      return { ok: true, formula: seg };
+      parseFormula(trimmed);
+      return trimmed;
     } catch (_) {}
-    const norm = normalizeMinus(seg).trim();
+    const norm = normalizeMinus(trimmed).trim();
     const parts = norm.split(/\s+/);
     if (parts.length >= 2) {
       const last = parts[parts.length - 1].toLowerCase();
@@ -117,15 +115,40 @@
         if (candidate) {
           try {
             parseFormula(candidate);
-            return { ok: true, formula: candidate };
+            return candidate;
           } catch (_) {}
         }
       }
     }
+    return null;
+  }
+
+  function extractSheetDamageFormula(raw) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || trimmed === '—' || trimmed === '-' || trimmed.toLowerCase() === 'none') {
+      return { ok: true, formula: null };
+    }
+    if (trimmed.includes('/')) {
+      const parts = trimmed.split('/');
+      if (parts.length === 2) {
+        const primary = parseSingleDamageSegment(parts[0]);
+        const secondary = parseSingleDamageSegment(parts[1]);
+        if (primary && secondary) {
+          return { ok: true, formula: primary };
+        }
+      }
+      return {
+        ok: false,
+        formula: null,
+        warning: `Unsupported damage formula '${trimmed}'; edit the sheet or roll manually.`,
+      };
+    }
+    const single = parseSingleDamageSegment(trimmed);
+    if (single) return { ok: true, formula: single };
     return {
       ok: false,
       formula: null,
-      warning: `Unsupported damage formula '${seg}'; edit the sheet or roll manually.`,
+      warning: `Unsupported damage formula '${trimmed}'; edit the sheet or roll manually.`,
     };
   }
 
@@ -213,6 +236,7 @@
       actorScope: typeof c.actorScope === 'string' && c.actorScope ? c.actorScope.slice(0, 60) : 'pc',
       appliesToSaves: c.appliesToSaves === true,
       appliesToChecks: c.appliesToChecks === true,
+      meleeOnly: c.meleeOnly === true,
       note: typeof c.note === 'string' ? c.note.slice(0, 500) : '',
     };
   }
@@ -267,6 +291,8 @@
     currentTurn.clear();
     lastError = '';
     overlay = freshOverlay();
+    toggleHistory(false);
+    renderHistoryDrawer();
   }
 
   function syncOverlayForSheet(sheet) {
@@ -430,10 +456,23 @@
     return { rolled, total };
   }
 
+  function isMeleeAttack(attack) {
+    const r = String(attack?.range ?? '').trim().toLowerCase();
+    if (!r || r === 'melee' || r === 'touch' || r === '5 ft' || r === '5 ft.') return true;
+    if (r.includes('melee') || r.includes('reach') || r.includes('touch')) return true;
+    if (r.includes('/')) return false;
+    const m = r.match(/\d+/);
+    if (m) return parseInt(m[0], 10) <= 15;
+    return true;
+  }
+
   function rollStrike(attack, label, prefs, extraSources, conditions) {
     const rollKind = parseToHit(attack.toHit);
     const actorId = attack.actorId || 'pc';
-    const scopedConditions = conditions.filter((c) => c && c.active && conditionMatchesActor(c, actorId));
+    const melee = isMeleeAttack(attack);
+    const scopedConditions = conditions.filter(
+      (c) => c && c.active && conditionMatchesActor(c, actorId) && (!c.meleeOnly || melee)
+    );
     const warnings = [];
 
     let d20Rolls = [];
@@ -507,7 +546,7 @@
 
       for (const src of extraSources) {
         if (!src || !src.enabled) continue;
-        if (src.scope ? src.scope !== attack.key : actorId !== 'pc') continue;
+        if (src.scope ? src.scope !== attack.key : (actorId !== 'pc' || !isAttackRoll)) continue;
         let triggered = true;
         if (src.condition === 'crit') triggered = isAttackRoll && critical;
         else if (src.condition === 'noncrit') triggered = !critical;
@@ -1446,6 +1485,7 @@
         actorScope: 'pc',
         appliesToSaves: false,
         appliesToChecks: false,
+        meleeOnly: false,
         note: '',
       });
       $('cb-cond-name').value = '';

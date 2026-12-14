@@ -1368,8 +1368,10 @@
         json: Object.assign({ field, value, mode }, targetPayload(target)),
       });
       await handleActionResponse(res);
+      return true;
     } catch (err) {
       showBanner(err.message, 'err');
+      return false;
     }
   }
 
@@ -2870,15 +2872,25 @@
     }[c]));
   }
 
+  let combatDeltaQueueEpoch = 0;
   window.CombatDashboard?.init({
     enqueueSheetEdit: (computeFn) => {
       const target = currentSessionRef();
       if (!target) return;
-      enqueueStep(target, (ref) => {
+      const myEpoch = combatDeltaQueueEpoch;
+      enqueueStep(target, async (ref) => {
+        if (myEpoch !== combatDeltaQueueEpoch) return;
         if (!appState.sheet || !appState.sheet.open) return;
         const next = computeFn(appState.sheet);
         if (!next || !next.field) return;
-        return editField(next.field, String(next.value), 'user', ref);
+        const ok = await editField(next.field, String(next.value), 'user', ref);
+        if (!ok) {
+          try {
+            await refreshSession();
+          } catch (_) {
+            combatDeltaQueueEpoch += 1;
+          }
+        }
       });
     },
     activateField: (field) => {
