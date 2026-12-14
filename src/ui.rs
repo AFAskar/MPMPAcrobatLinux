@@ -679,9 +679,17 @@ impl SidebarEditor {
         Ok(())
     }
 
-    fn discard(&mut self, rt: &Runtime) -> Result<()> {
+    fn discard(
+        &mut self,
+        rt: &Runtime,
+        status: &mut String,
+        status_is_error: &mut bool,
+    ) -> Result<()> {
+        self.refresh(rt)?;
         self.dirty = false;
-        self.refresh(rt)
+        *status = "Draft discarded".into();
+        *status_is_error = false;
+        Ok(())
     }
 
     fn select(&mut self, rt: &Runtime, name: &str) -> Result<()> {
@@ -814,7 +822,8 @@ impl Reader {
     }
 
     fn discard_editor(&mut self) -> Result<()> {
-        self.editor.discard(&self.rt)?;
+        self.editor
+            .discard(&self.rt, &mut self.status, &mut self.status_is_error)?;
         self.texture = None;
         Ok(())
     }
@@ -3629,7 +3638,10 @@ mod dialog_tests {
             vec![draft_key(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         assert_eq!(action, Some(DraftAction::Discard));
-        editor.discard(&rt).unwrap();
+        let mut status = String::new();
+        let mut failed = false;
+        editor.discard(&rt, &mut status, &mut failed).unwrap();
+        assert!(!failed);
         editor.select(&rt, "Str Mod").unwrap();
         editor.select(&rt, "PC Name").unwrap();
         assert_eq!(editor.value, "");
@@ -3653,9 +3665,12 @@ mod dialog_tests {
         // discarding clears ONLY the pending draft without losing earlier committed edits.
         editor.value = "+9".into();
         editor.dirty = true;
-        assert!(editor.commit_pending(&rt).is_err());
+        status = editor.commit_pending(&rt).unwrap_err().to_string();
+        failed = true;
         assert!(editor.dirty);
-        editor.discard(&rt).unwrap();
+        editor.discard(&rt, &mut status, &mut failed).unwrap();
+        assert!(!failed);
+        assert_eq!(status, "Draft discarded");
         assert!(!editor.dirty);
         assert_eq!(editor.value, "+2");
 
