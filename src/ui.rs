@@ -1,4 +1,5 @@
 mod combat;
+mod header;
 mod state;
 mod theme;
 
@@ -81,14 +82,19 @@ pub fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let mut reader_theme = ThemeMode::from_env();
     let pdf_path = if let Some(first) = args.first() {
         PathBuf::from(first)
     } else {
         match run_launcher_window()? {
-            Some(chosen) => chosen,
+            Some((chosen, mode)) => {
+                reader_theme = mode;
+                chosen
+            }
             None => return Ok(()),
         }
     };
+    set_active_theme(reader_theme);
     let pdf = Arc::new(Pdf::open(&pdf_path)?);
     if args.get(1).map(String::as_str) == Some("--probe") {
         let scenario: Value = serde_json::from_slice(&std::fs::read(
@@ -285,9 +291,10 @@ pub fn main() -> Result<()> {
         menu_images: BTreeMap::new(),
         render_revision: initial_rev,
         cache,
-        theme_mode: ThemeMode::from_env(),
+        theme_mode: reader_theme,
         theme_applied: None,
         sidebar_open: true,
+        reveal_editor: false,
         sidebar_tab: initial_tab,
         field_filter: FieldFilter::All,
         zoom: ZoomState::default(),
@@ -358,9 +365,9 @@ fn default_save_path(source_pdf: &std::path::Path, stamp_ms: u128) -> String {
         .into_owned()
 }
 
-fn run_launcher_window() -> Result<Option<PathBuf>> {
+fn run_launcher_window() -> Result<Option<(PathBuf, ThemeMode)>> {
     struct Launcher {
-        chosen: Arc<Mutex<Option<PathBuf>>>,
+        chosen: Arc<Mutex<Option<(PathBuf, ThemeMode)>>>,
         path_buf: String,
         status: String,
         status_is_error: bool,
@@ -381,133 +388,141 @@ fn run_launcher_window() -> Result<Option<PathBuf>> {
                 ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
             if let Some(path) = dropped {
                 if path.is_file() {
-                    *self.chosen.lock().unwrap() = Some(path);
+                    *self.chosen.lock().unwrap() = Some((path, self.theme_mode));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
                 self.status = format!("Dropped path is not a readable file: {}", path.display());
                 self.status_is_error = true;
             }
+            header::show(ctx, &p, "MPMB Reader", false);
             let frame = egui::Frame::new()
                 .fill(p.canvas_bg)
                 .inner_margin(egui::Margin::same(24));
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new("MPMB Reader")
-                            .size(26.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Native reader for MorePurpleMoreBetter interactive PDF character sheets",
-                        )
-                        .color(p.text_secondary),
-                    );
-                    ui.add_space(18.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.draw_launcher(ui, &p);
                 });
-                theme::card_frame(&p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new("Open a Character Sheet PDF")
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(
-                            "Click Browse, drag and drop a .pdf file onto this window, or enter a local path below.",
-                        )
-                        .small()
-                        .color(p.text_secondary),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.path_buf)
-                                .desired_width(ui.available_width() - 160.0)
-                                .hint_text("/path/to/character-sheet.pdf"),
+            });
+        }
+    }
+    impl Launcher {
+        fn draw_launcher(&mut self, ui: &mut egui::Ui, p: &Palette) {
+            let ctx = ui.ctx().clone();
+            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            let hint = if hovering {
+                "Drop to open"
+            } else {
+                "Drag a trusted MPMB PDF into this window"
+            };
+            let mut browse =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+            theme::card_frame(p)
+                .fill(if hovering { p.accent_soft } else { p.card_bg })
+                .stroke(egui::Stroke::new(
+                    1.,
+                    if hovering { p.accent } else { p.card_stroke },
+                ))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.);
+                        header::mark(ui, 48., p.accent);
+                        ui.label(
+                            egui::RichText::new("Open a character sheet")
+                                .size(23.)
+                                .strong(),
                         );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if ui.button("Browse…").clicked() {
-                            match crate::platform::open_file_dialog(
-                                "Open MPMB Character Sheet",
-                                "PDF documents",
-                                &["*.pdf"],
-                                None,
-                                false,
-                            ) {
-                                Ok(Some(path)) => {
-                                    *self.chosen.lock().unwrap() = Some(path);
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    return;
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    self.status = format!(
-                                        "File picker unavailable ({e:#}). Drag and drop a PDF or enter its path above."
-                                    );
-                                    self.status_is_error = true;
-                                }
-                            }
-                        }
-                        if theme::accent_button(ui, &p, "Open").clicked() || enter {
-                            let trimmed = self.path_buf.trim();
-                            if trimmed.is_empty() {
-                                self.status = "Enter or browse to a local PDF file path.".into();
-                                self.status_is_error = true;
-                            } else {
-                                let candidate = PathBuf::from(trimmed);
-                                if candidate.is_file() {
-                                    *self.chosen.lock().unwrap() = Some(candidate);
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    return;
-                                }
-                                self.status = format!("File not found: {}", candidate.display());
-                                self.status_is_error = true;
-                            }
-                        }
+                        ui.label(egui::RichText::new(hint).color(p.text_secondary));
+                        ui.add_space(6.);
+                        browse |= theme::accent_button(ui, p, "Choose PDF…")
+                            .on_hover_text("Open a local sheet (Ctrl+O)")
+                            .clicked();
+                        ui.add_space(10.);
                     });
-                    if !self.status.is_empty() {
-                        ui.add_space(8.0);
-                        egui::Frame::new()
-                            .fill(if self.status_is_error {
-                                p.err_bg
-                            } else {
-                                p.accent_soft
-                            })
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(&self.status).color(
-                                    if self.status_is_error {
-                                        p.err
-                                    } else {
-                                        p.text_primary
-                                    },
-                                ));
-                            });
-                    }
                 });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .color(p.text_muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = match self.theme_mode {
-                            ThemeMode::Dark => "Light",
-                            ThemeMode::Light => "Dark",
-                        };
-                        if ui.button(label).clicked() {
-                            self.theme_mode = self.theme_mode.toggled();
-                            set_active_theme(self.theme_mode);
+            if browse {
+                match crate::platform::open_file_dialog(
+                    "Open MPMB Character Sheet",
+                    "PDF documents",
+                    &["*.pdf"],
+                    None,
+                    false,
+                ) {
+                    Ok(Some(path)) => {
+                        *self.chosen.lock().unwrap() = Some((path, self.theme_mode));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status = format!(
+                            "File picker unavailable ({e:#}). Drop a PDF or paste its path."
+                        );
+                        self.status_is_error = true;
+                    }
+                }
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_buf)
+                        .desired_width(ui.available_width() - 72.)
+                        .hint_text("Or paste a local PDF path"),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Open").clicked() || enter {
+                    let trimmed = self.path_buf.trim();
+                    if trimmed.is_empty() {
+                        self.status = "Enter or browse to a local PDF file path.".into();
+                        self.status_is_error = true;
+                    } else {
+                        let candidate = PathBuf::from(trimmed);
+                        if candidate.is_file() {
+                            *self.chosen.lock().unwrap() = Some((candidate, self.theme_mode));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
                         }
+                        self.status = format!("File not found: {}", candidate.display());
+                        self.status_is_error = true;
+                    }
+                }
+            });
+            if !self.status.is_empty() {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(if self.status_is_error {
+                        p.err_bg
+                    } else {
+                        p.accent_soft
+                    })
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(&self.status).color(
+                            if self.status_is_error {
+                                p.err
+                            } else {
+                                p.text_primary
+                            },
+                        ));
                     });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .small()
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = match self.theme_mode {
+                        ThemeMode::Dark => "Light mode",
+                        ThemeMode::Light => "Dark mode",
+                    };
+                    if ui.button(label).clicked() {
+                        self.theme_mode = self.theme_mode.toggled();
+                        set_active_theme(self.theme_mode);
+                    }
                 });
             });
         }
@@ -523,8 +538,8 @@ fn run_launcher_window() -> Result<Option<PathBuf>> {
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560., 280.])
-            .with_min_inner_size([460., 240.])
+            .with_inner_size([560., 360.])
+            .with_min_inner_size([420., 320.])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -564,7 +579,42 @@ struct SidebarEditor {
     dirty: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DraftAction {
+    Apply,
+    Discard,
+}
+
 impl SidebarEditor {
+    fn draw_text(&mut self, ui: &mut egui::Ui, reveal: bool) -> Option<DraftAction> {
+        // TextEdit stores its cursor and undo stack under the widget ID.
+        let response = ui.add(
+            egui::TextEdit::multiline(&mut self.value)
+                .id_salt(("field-value", &self.name))
+                .desired_width(f32::INFINITY)
+                .desired_rows(2),
+        );
+        if reveal {
+            response.request_focus();
+        }
+        self.dirty |= response.changed();
+        if !self.dirty || !ui.is_enabled() || ui.memory(|m| m.top_modal_layer().is_some()) {
+            return None;
+        }
+        // Escape clears egui focus at the beginning of the frame.
+        if (response.lost_focus() || response.has_focus())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            return Some(DraftAction::Discard);
+        }
+        if response.has_focus()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+        {
+            return Some(DraftAction::Apply);
+        }
+        None
+    }
+
     fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -651,6 +701,7 @@ struct Reader {
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
     sidebar_open: bool,
+    reveal_editor: bool,
     sidebar_tab: SidebarTab,
     field_filter: FieldFilter,
     zoom: ZoomState,
@@ -682,6 +733,23 @@ struct Reader {
     combat_snapshot: CombatSheetSnapshot,
     combat_snapshot_rev: Option<u64>,
 }
+fn field_search(ui: &mut egui::Ui, filter: &mut String, search: bool) {
+    ui.horizontal(|ui| {
+        let response = ui.add(
+            egui::TextEdit::singleline(filter)
+                .desired_width(ui.available_width() - 44.0)
+                .hint_text("Search fields    Ctrl+F"),
+        );
+        if search {
+            response.request_focus();
+            response.scroll_to_me(None);
+        }
+        if !filter.is_empty() && ui.small_button("×").clicked() {
+            filter.clear();
+        }
+    });
+}
+
 fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Option<String>) {
     if let Some(children) = node["children"].as_array() {
         for (index, child) in children.iter().enumerate() {
@@ -711,10 +779,9 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
                     let component = |index: usize| {
                         (color[index].as_f64().unwrap_or(0.).clamp(0., 1.) * 255.).round() as u8
                     };
-                    text = text.color(egui::Color32::from_rgb(
-                        component(1),
-                        component(2),
-                        component(3),
+                    text = text.color(theme::bookmark_color(
+                        ui.visuals().dark_mode,
+                        egui::Color32::from_rgb(component(1), component(2), component(3)),
                     ));
                 }
                 if ui.link(text).clicked() {
@@ -760,6 +827,7 @@ impl Reader {
     }
 
     fn select_editor(&mut self, name: &str) -> Result<()> {
+        self.commit_pending_edit()?;
         self.editor.select(&self.rt, name)
     }
 
@@ -1001,7 +1069,7 @@ impl Reader {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
             self.zoom.set_fit_width();
         }
-        if !typing {
+        if !typing && !self.combat_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
                 self.go_to_page(self.page + 1, page_count);
             }
@@ -1012,6 +1080,7 @@ impl Reader {
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
+        header::show(ctx, p, &self.doc_title, self.unsaved || self.editor.dirty);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
             .inner_margin(egui::Margin::symmetric(12, 8))
@@ -1020,96 +1089,84 @@ impl Reader {
             .frame(toolbar_frame)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().button_padding.x = 7.;
                     if ui
-                        .selectable_label(self.sidebar_open, "☰ Panel")
+                        .selectable_label(self.sidebar_open, "Sidebar")
                         .on_hover_text("Toggle sidebar (Ctrl+B)")
                         .clicked()
                     {
                         self.sidebar_open = !self.sidebar_open;
                     }
+                    ui.selectable_value(&mut self.combat_open, false, "Sheet")
+                        .on_hover_text("Return to the PDF sheet (Ctrl+D)");
                     if ui
-                        .selectable_label(self.combat_open, "⚔ Combat")
-                        .on_hover_text("Toggle Combat Dashboard (Ctrl+D)")
+                        .selectable_label(self.combat_open, "Combat")
+                        .on_hover_text("Open combat dashboard (Ctrl+D)")
                         .clicked()
                     {
-                        self.combat_open = !self.combat_open;
+                        self.combat_open = true;
                     }
                     ui.separator();
 
-                    // Document title & clean/unsaved pill
-                    let display_title = if self.doc_title.chars().count() > 20 {
-                        let clipped: String = self.doc_title.chars().take(19).collect();
-                        format!("{clipped}…")
-                    } else {
-                        self.doc_title.clone()
-                    };
-                    ui.label(egui::RichText::new(display_title).strong())
-                        .on_hover_text(&self.doc_title);
-                    if self.unsaved || self.editor.dirty {
-                        theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
-                    } else {
-                        theme::status_pill(ui, "Clean", p.ok, p.ok_bg);
-                    }
-
-                    ui.separator();
-
-                    // Page navigation group
-                    if ui
-                        .add_enabled(self.page > 0, egui::Button::new("◀"))
-                        .on_hover_text("Previous page (PageUp)")
-                        .clicked()
-                    {
-                        self.go_to_page(self.page - 1, page_count);
-                    }
-                    let page_edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.page_jump_buf)
-                            .desired_width(32.0)
-                            .horizontal_align(egui::Align::Center),
-                    );
-                    if page_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
-                            self.go_to_page(num - 1, page_count);
+                    if !self.combat_open {
+                        // Page navigation group
+                        if ui
+                            .add_enabled(self.page > 0, egui::Button::new("◀"))
+                            .on_hover_text("Previous page (PageUp)")
+                            .clicked()
+                        {
+                            self.go_to_page(self.page - 1, page_count);
                         }
-                        self.page_jump_buf = (self.page + 1).to_string();
-                    } else if !page_edit.has_focus() {
-                        let current = (self.page + 1).to_string();
-                        if self.page_jump_buf != current {
-                            self.page_jump_buf = current;
+                        let page_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.page_jump_buf)
+                                .desired_width(32.0)
+                                .horizontal_align(egui::Align::Center),
+                        );
+                        if page_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
+                                self.go_to_page(num - 1, page_count);
+                            }
+                            self.page_jump_buf = (self.page + 1).to_string();
+                        } else if !page_edit.has_focus() {
+                            let current = (self.page + 1).to_string();
+                            if self.page_jump_buf != current {
+                                self.page_jump_buf = current;
+                            }
                         }
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("/ {page_count}")).color(p.text_secondary),
-                    );
-                    if ui
-                        .add_enabled(self.page + 1 < page_count, egui::Button::new("▶"))
-                        .on_hover_text("Next page (PageDown)")
-                        .clicked()
-                    {
-                        self.go_to_page(self.page + 1, page_count);
-                    }
+                        ui.label(
+                            egui::RichText::new(format!("/ {page_count}")).color(p.text_secondary),
+                        );
+                        if ui
+                            .add_enabled(self.page + 1 < page_count, egui::Button::new("▶"))
+                            .on_hover_text("Next page (PageDown)")
+                            .clicked()
+                        {
+                            self.go_to_page(self.page + 1, page_count);
+                        }
 
-                    ui.separator();
+                        ui.separator();
 
-                    // Zoom controls
-                    if ui.button("−").on_hover_text("Zoom out (Ctrl+-)").clicked() {
-                        self.zoom.zoom_out();
-                    }
-                    if ui
-                        .button(self.zoom.percent_label())
-                        .on_hover_text("Fit page width (Ctrl+0)")
-                        .clicked()
-                    {
-                        self.zoom.set_fit_width();
-                    }
-                    if ui.button("+").on_hover_text("Zoom in (Ctrl+=)").clicked() {
-                        self.zoom.zoom_in();
-                    }
+                        // Zoom controls
+                        if ui.button("−").on_hover_text("Zoom out (Ctrl+-)").clicked() {
+                            self.zoom.zoom_out();
+                        }
+                        if ui
+                            .button(self.zoom.percent_label())
+                            .on_hover_text("Fit page width (Ctrl+0)")
+                            .clicked()
+                        {
+                            self.zoom.set_fit_width();
+                        }
+                        if ui.button("+").on_hover_text("Zoom in (Ctrl+=)").clicked() {
+                            self.zoom.zoom_in();
+                        }
 
-                    ui.separator();
-
+                        ui.separator();
+                    }
                     // Primary MPMB actions
-                    if theme::accent_button(ui, p, "Classes…")
+                    if ui
+                        .button("Classes…")
                         .on_hover_text("Open original MPMB Class Selection dialog")
                         .clicked()
                     {
@@ -1217,25 +1274,29 @@ impl Reader {
 
                     ui.separator();
 
-                    if ui
-                        .button("Save…")
-                        .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
-                        .clicked()
-                    {
-                        self.save_modal_open = true;
-                    }
-                    let theme_label = match self.theme_mode {
-                        ThemeMode::Dark => "Light",
-                        ThemeMode::Light => "Dark",
-                    };
-                    if ui
-                        .button(theme_label)
-                        .on_hover_text("Switch color theme (Dark / Light)")
-                        .clicked()
-                    {
-                        self.theme_mode = self.theme_mode.toggled();
-                        set_active_theme(self.theme_mode);
-                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            if theme::accent_button(ui, p, "Save copy…")
+                                .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
+                                .clicked()
+                            {
+                                self.save_modal_open = true;
+                            }
+                            let theme_label = match self.theme_mode {
+                                ThemeMode::Dark => "Light mode",
+                                ThemeMode::Light => "Dark mode",
+                            };
+                            if ui
+                                .button(theme_label)
+                                .on_hover_text("Switch color theme (Dark / Light)")
+                                .clicked()
+                            {
+                                self.theme_mode = self.theme_mode.toggled();
+                                set_active_theme(self.theme_mode);
+                            }
+                        },
+                    );
                 });
             });
     }
@@ -1244,14 +1305,10 @@ impl Reader {
         if !self.save_modal_open {
             return;
         }
-        let mut open = self.save_modal_open;
-        egui::Window::new("Save Character Sheet Copy")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        let modal = egui::Modal::new("save-copy".into())
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
+                ui.set_width(448.0);
+                ui.heading("Save a copy");
                 ui.label(
                     egui::RichText::new(
                         "Saves a new interactive PDF preserving all original MPMB scripts. Existing files are never overwritten.",
@@ -1291,7 +1348,7 @@ impl Reader {
                         });
                 }
             });
-        if !open {
+        if modal.should_close() {
             self.save_modal_open = false;
         }
     }
@@ -1305,7 +1362,8 @@ impl Reader {
                 &s.name
             };
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(name).strong().size(15.0));
+                ui.add(egui::Label::new(egui::RichText::new(name).strong().size(16.0)).truncate())
+                    .on_hover_text(name);
                 if !s.level.is_empty() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         theme::badge(ui, &format!("Lv {}", s.level), p.accent, p.accent_soft);
@@ -1376,6 +1434,14 @@ impl Reader {
     }
 
     fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
+        let search = !self.save_modal_open
+            && !self.confirm_close
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        if search {
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Fields;
+            self.bookmarks_pane_applied = true;
+        }
         if !self.sidebar_open {
             return;
         }
@@ -1390,13 +1456,6 @@ impl Reader {
             self.bookmarks_pane_applied = true;
             self.sidebar_tab = SidebarTab::Bookmarks;
         }
-        let page_widget_names: BTreeSet<String> = self
-            .cache
-            .widgets_for_page(&self.rt, self.page, self.render_revision)
-            .iter()
-            .filter_map(|w| w["name"].as_str().map(str::to_owned))
-            .collect();
-
         let side_frame = egui::Frame::new()
             .fill(p.panel_bg)
             .inner_margin(egui::Margin::same(10))
@@ -1407,303 +1466,354 @@ impl Reader {
             .min_width(270.0)
             .max_width(480.0)
             .show(ctx, |ui| {
-                self.draw_character_card(ui, p);
-                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar-content")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().button_padding.x = 6.;
+                        self.draw_character_card(ui, p);
+                        ui.add_space(8.0);
 
-                // Tab bar
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Fields, "Fields");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Bookmarks, "Bookmarks");
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::Diagnostics,
-                        "Diagnostics",
-                    );
-                });
-                ui.separator();
-
-                match self.sidebar_tab {
-                    SidebarTab::Fields => {
+                        // Tab bar
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.filter)
-                                    .desired_width(ui.available_width() - 28.0)
-                                    .hint_text("Search fields…"),
-                            );
-                            if !self.filter.is_empty() && ui.small_button("×").clicked() {
-                                self.filter.clear();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.field_filter, FieldFilter::All, "All");
                             ui.selectable_value(
-                                &mut self.field_filter,
-                                FieldFilter::CurrentPage,
-                                "This page",
+                                &mut self.sidebar_tab,
+                                SidebarTab::Fields,
+                                "Fields",
                             );
                             ui.selectable_value(
-                                &mut self.field_filter,
-                                FieldFilter::Writable,
-                                "Writable",
+                                &mut self.sidebar_tab,
+                                SidebarTab::Bookmarks,
+                                "Bookmarks",
+                            );
+                            ui.selectable_value(
+                                &mut self.sidebar_tab,
+                                SidebarTab::Diagnostics,
+                                "Diagnostics",
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.separator();
 
-                        let filtered = filter_fields(
-                            &self.cache.field_catalog,
-                            &self.filter,
-                            self.field_filter,
-                            &page_widget_names,
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("{} matching fields", filtered.len()))
-                                .small()
-                                .color(p.text_muted),
-                        );
-                        let list_height = (ui.available_height() - 145.0).clamp(56.0, 420.0);
-                        let mut selected = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("field-catalog")
-                            .max_height(list_height)
-                            .show(ui, |ui| {
-                                for entry in &filtered {
-                                    let is_sel = self.editor.name == entry.name;
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(entry.short_type())
-                                                .monospace()
-                                                .small()
-                                                .color(if entry.readonly {
-                                                    p.text_muted
-                                                } else {
-                                                    p.accent
-                                                }),
-                                        );
-                                        let label = if entry.readonly {
-                                            format!("{} [RO]", entry.name)
+                        match self.sidebar_tab {
+                            SidebarTab::Fields => {
+                                field_search(ui, &mut self.filter, search);
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(
+                                        &mut self.field_filter,
+                                        FieldFilter::All,
+                                        "All",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.field_filter,
+                                        FieldFilter::CurrentPage,
+                                        "This page",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.field_filter,
+                                        FieldFilter::Writable,
+                                        "Writable",
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                let page_widget_names: BTreeSet<String> = self
+                                    .cache
+                                    .widgets_for_page(&self.rt, self.page, self.render_revision)
+                                    .iter()
+                                    .filter_map(|w| w["name"].as_str().map(str::to_owned))
+                                    .collect();
+
+                                let filtered = filter_fields(
+                                    &self.cache.field_catalog,
+                                    &self.filter,
+                                    self.field_filter,
+                                    &page_widget_names,
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {}",
+                                        filtered.len(),
+                                        if filtered.len() == 1 {
+                                            "matching field"
                                         } else {
-                                            entry.name.clone()
-                                        };
-                                        if ui.selectable_label(is_sel, label).clicked() {
-                                            selected = Some(entry.name.clone());
+                                            "matching fields"
+                                        }
+                                    ))
+                                    .small()
+                                    .color(p.text_muted),
+                                );
+                                let list_height =
+                                    (ui.available_height() - 184.0).clamp(78.0, 520.0);
+                                let mut selected = None;
+                                let row_height = ui.spacing().interact_size.y.max(
+                                    ui.text_style_height(&egui::TextStyle::Button)
+                                        + 2. * ui.spacing().button_padding.y,
+                                );
+                                egui::ScrollArea::vertical()
+                                    .id_salt("field-catalog")
+                                    .auto_shrink([false, false])
+                                    .max_height(list_height)
+                                    .show_rows(ui, row_height, filtered.len(), |ui, range| {
+                                        for entry in &filtered[range] {
+                                            let is_sel = self.editor.name == entry.name;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(entry.short_type())
+                                                        .monospace()
+                                                        .small()
+                                                        .color(if entry.readonly {
+                                                            p.text_muted
+                                                        } else {
+                                                            p.accent
+                                                        }),
+                                                );
+                                                let label = if entry.readonly {
+                                                    format!("{} [RO]", entry.name)
+                                                } else {
+                                                    entry.name.clone()
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::selectable(is_sel, label)
+                                                            .truncate(),
+                                                    )
+                                                    .on_hover_text(&entry.name)
+                                                    .clicked()
+                                                {
+                                                    selected = Some(entry.name.clone());
+                                                }
+                                            });
                                         }
                                     });
+                                if let Some(name) = selected {
+                                    if let Err(error) = self.select_editor(&name) {
+                                        self.result(Err(error));
+                                    } else {
+                                        self.reveal_editor = true;
+                                    }
                                 }
-                            });
-                        if let Some(name) = selected {
-                            if let Err(error) = self.select_editor(&name) {
-                                self.result(Err(error));
-                            }
-                        }
 
-                        ui.add_space(8.0);
-                        // Field Inspector Card
-                        let mut chosen = None;
-                        let mut commit_clicked = false;
-                        let mut discard_clicked = false;
-                        theme::card_frame(p).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new(&self.editor.name).strong());
-                                theme::badge(
-                                    ui,
-                                    &self.editor.kind,
-                                    p.text_secondary,
-                                    p.ro_badge_bg,
-                                );
-                                if self.editor.readonly {
-                                    theme::badge(ui, "Read-only", p.warn, p.warn_bg);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let editable_here = self.editor.can_edit();
-                            let is_choice =
-                                matches!(self.editor.kind.as_str(), "combobox" | "listbox");
-                            ui.add_enabled_ui(editable_here, |ui| {
-                                if is_choice && !self.editor.items.is_empty() {
-                                    let selected_label = self
-                                        .editor
-                                        .items
-                                        .iter()
-                                        .find(|(exp, _)| *exp == self.editor.value)
-                                        .map(|(_, label)| label.clone())
-                                        .unwrap_or_else(|| self.editor.value.clone());
-                                    egui::ComboBox::from_id_salt((
-                                        "sidebar-choice",
-                                        &self.editor.name,
-                                    ))
-                                    .width(ui.available_width())
-                                    .selected_text(selected_label)
-                                    .show_ui(ui, |ui| {
-                                        for (exp, label) in &self.editor.items {
-                                            let display =
-                                                if label.is_empty() { "(blank)" } else { label };
-                                            if ui
-                                                .selectable_label(
-                                                    self.editor.value == *exp,
-                                                    display,
-                                                )
-                                                .clicked()
+                                ui.add_space(8.0);
+                                // Field Inspector Card
+                                let mut chosen = None;
+                                let mut commit_clicked = false;
+                                let mut discard_clicked = false;
+                                let inspector = theme::card_frame(p).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&self.editor.name).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&self.editor.name);
+                                        theme::badge(
+                                            ui,
+                                            &self.editor.kind,
+                                            p.text_secondary,
+                                            p.ro_badge_bg,
+                                        );
+                                        if self.editor.readonly {
+                                            theme::badge(ui, "Read-only", p.warn, p.warn_bg);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    let editable_here = self.editor.can_edit();
+                                    let is_choice =
+                                        matches!(self.editor.kind.as_str(), "combobox" | "listbox");
+                                    ui.add_enabled_ui(editable_here, |ui| {
+                                        if is_choice && !self.editor.items.is_empty() {
+                                            let selected_label = self
+                                                .editor
+                                                .items
+                                                .iter()
+                                                .find(|(exp, _)| *exp == self.editor.value)
+                                                .map(|(_, label)| label.clone())
+                                                .unwrap_or_else(|| self.editor.value.clone());
+                                            egui::ComboBox::from_id_salt((
+                                                "sidebar-choice",
+                                                &self.editor.name,
+                                            ))
+                                            .width(ui.available_width())
+                                            .selected_text(selected_label)
+                                            .show_ui(
+                                                ui,
+                                                |ui| {
+                                                    for (exp, label) in &self.editor.items {
+                                                        let display = if label.is_empty() {
+                                                            "(blank)"
+                                                        } else {
+                                                            label
+                                                        };
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.editor.value == *exp,
+                                                                display,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            chosen = Some(exp.clone());
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        if !is_choice
+                                            || self.editor.editable
+                                            || self.editor.items.is_empty()
+                                        {
+                                            match self
+                                                .editor
+                                                .draw_text(ui, self.reveal_editor && editable_here)
                                             {
-                                                chosen = Some(exp.clone());
+                                                Some(DraftAction::Apply) => commit_clicked = true,
+                                                Some(DraftAction::Discard) => {
+                                                    discard_clicked = true
+                                                }
+                                                None => {}
                                             }
                                         }
                                     });
-                                }
-                                if !is_choice
-                                    || self.editor.editable
-                                    || self.editor.items.is_empty()
-                                {
-                                    let resp = ui.add(
-                                        egui::TextEdit::multiline(&mut self.editor.value)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(2),
-                                    );
-                                    if resp.changed() {
-                                        self.editor.dirty = true;
-                                        self.unsaved = true;
-                                    }
-                                    if resp.has_focus()
-                                        && self.editor.dirty
-                                        && ui.input_mut(|i| {
-                                            i.consume_key(
-                                                egui::Modifiers::COMMAND,
-                                                egui::Key::Enter,
-                                            )
-                                        })
-                                    {
-                                        commit_clicked = true;
-                                    }
-                                    if resp.has_focus()
-                                        && self.editor.dirty
-                                        && ui.input_mut(|i| {
-                                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                                        })
-                                    {
-                                        discard_clicked = true;
-                                    }
-                                }
-                            });
-                            if editable_here || self.editor.dirty {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if editable_here
-                                        && theme::accent_button(ui, p, "Apply Edit")
-                                            .on_hover_text("Commit edit (Ctrl+Enter)")
-                                            .clicked()
-                                    {
-                                        commit_clicked = true;
-                                    }
-                                    if self.editor.dirty
-                                        && ui
-                                            .button("Discard pending edit")
-                                            .on_hover_text("Revert uncommitted draft (Esc)")
-                                            .clicked()
-                                    {
-                                        discard_clicked = true;
+                                    if editable_here || self.editor.dirty {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if editable_here
+                                                && theme::accent_button(ui, p, "Apply Edit")
+                                                    .on_hover_text("Commit edit (Ctrl+Enter)")
+                                                    .clicked()
+                                            {
+                                                commit_clicked = true;
+                                            }
+                                            if self.editor.dirty
+                                                && ui
+                                                    .button("Discard")
+                                                    .on_hover_text("Revert uncommitted draft (Esc)")
+                                                    .clicked()
+                                            {
+                                                discard_clicked = true;
+                                            }
+                                        });
                                     }
                                 });
+                                if std::mem::take(&mut self.reveal_editor) {
+                                    inspector.response.scroll_to_me(None);
+                                }
+                                if let Some(exp) = chosen {
+                                    self.editor.value = exp.clone();
+                                    let r = self.commit_choice(&exp);
+                                    self.result(r);
+                                }
+                                if commit_clicked {
+                                    let r = self.commit_editor();
+                                    self.result(r);
+                                }
+                                if discard_clicked {
+                                    if let Err(error) = self.discard_editor() {
+                                        self.result(Err(error));
+                                    }
+                                }
                             }
-                        });
-                        if let Some(exp) = chosen {
-                            self.editor.value = exp.clone();
-                            let r = self.commit_choice(&exp);
-                            self.result(r);
-                        }
-                        if commit_clicked {
-                            let r = self.commit_editor();
-                            self.result(r);
-                        }
-                        if discard_clicked {
-                            let r = self.discard_editor();
-                            self.result(r);
-                        }
-                    }
-                    SidebarTab::Bookmarks => {
-                        let mut action = None;
-                        let tree = self.cache.bookmarks.clone();
-                        egui::ScrollArea::vertical()
-                            .id_salt("bookmarks")
-                            .show(ui, |ui| {
-                                bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
-                            });
-                        if let Some(code) = action {
-                            let r = self
-                                .commit_pending_edit()
-                                .and_then(|_| self.rt.eval(&code).map(|_| ()));
-                            self.result(r);
-                        }
-                    }
-                    SidebarTab::Diagnostics => {
-                        let d = &self.cache.diagnostics;
-                        theme::card_frame(p).show(ui, |ui| {
-                            let rows = [
-                                ("Fields", d["field_count"].as_u64().unwrap_or(0).to_string()),
-                                (
-                                    "Menus",
-                                    d["menus"]
-                                        .as_array()
-                                        .map(|a| a.len())
-                                        .unwrap_or(0)
-                                        .to_string(),
-                                ),
-                                (
-                                    "Pending timers",
-                                    d["timers"].as_u64().unwrap_or(0).to_string(),
-                                ),
-                                (
-                                    "Script errors",
-                                    d["errors"]
-                                        .as_array()
-                                        .map(|a| a.len())
-                                        .unwrap_or(0)
-                                        .to_string(),
-                                ),
-                                (
-                                    "API gaps",
-                                    d["gaps"]
-                                        .as_array()
-                                        .map(|a| a.len())
-                                        .unwrap_or(0)
-                                        .to_string(),
-                                ),
-                                (
-                                    "Script overrides",
-                                    d["repairs"]
-                                        .as_array()
-                                        .map(|a| a.len())
-                                        .unwrap_or(0)
-                                        .to_string(),
-                                ),
-                                ("PDF projections", self.cache.projection_builds.to_string()),
-                            ];
-                            egui::Grid::new("diag-grid")
-                                .num_columns(2)
-                                .spacing(egui::vec2(16.0, 4.0))
-                                .show(ui, |ui| {
-                                    for (k, v) in rows {
-                                        ui.label(egui::RichText::new(k).color(p.text_secondary));
-                                        ui.label(egui::RichText::new(v).strong().monospace());
-                                        ui.end_row();
-                                    }
+                            SidebarTab::Bookmarks => {
+                                let mut action = None;
+                                let tree = self.cache.bookmarks.clone();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("bookmarks")
+                                    .show(ui, |ui| {
+                                        bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
+                                    });
+                                if let Some(code) = action {
+                                    let r = self
+                                        .commit_pending_edit()
+                                        .and_then(|_| self.rt.eval(&code).map(|_| ()));
+                                    self.result(r);
+                                }
+                            }
+                            SidebarTab::Diagnostics => {
+                                let d = &self.cache.diagnostics;
+                                theme::card_frame(p).show(ui, |ui| {
+                                    let rows = [
+                                        (
+                                            "Fields",
+                                            d["field_count"].as_u64().unwrap_or(0).to_string(),
+                                        ),
+                                        (
+                                            "Menus",
+                                            d["menus"]
+                                                .as_array()
+                                                .map(|a| a.len())
+                                                .unwrap_or(0)
+                                                .to_string(),
+                                        ),
+                                        (
+                                            "Pending timers",
+                                            d["timers"].as_u64().unwrap_or(0).to_string(),
+                                        ),
+                                        (
+                                            "Script errors",
+                                            d["errors"]
+                                                .as_array()
+                                                .map(|a| a.len())
+                                                .unwrap_or(0)
+                                                .to_string(),
+                                        ),
+                                        (
+                                            "API gaps",
+                                            d["gaps"]
+                                                .as_array()
+                                                .map(|a| a.len())
+                                                .unwrap_or(0)
+                                                .to_string(),
+                                        ),
+                                        (
+                                            "Script overrides",
+                                            d["repairs"]
+                                                .as_array()
+                                                .map(|a| a.len())
+                                                .unwrap_or(0)
+                                                .to_string(),
+                                        ),
+                                        (
+                                            "PDF projections",
+                                            self.cache.projection_builds.to_string(),
+                                        ),
+                                    ];
+                                    egui::Grid::new("diag-grid")
+                                        .num_columns(2)
+                                        .spacing(egui::vec2(16.0, 4.0))
+                                        .show(ui, |ui| {
+                                            for (k, v) in rows {
+                                                ui.label(
+                                                    egui::RichText::new(k).color(p.text_secondary),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(v).strong().monospace(),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
-                        });
-                        ui.add_space(6.0);
-                        egui::CollapsingHeader::new("Raw diagnostics JSON").show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(260.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            serde_json::to_string_pretty(d)
-                                                .unwrap_or_else(|_| d.to_string()),
-                                        )
-                                        .monospace()
-                                        .small(),
-                                    );
-                                });
-                        });
-                    }
-                }
+                                ui.add_space(6.0);
+                                egui::CollapsingHeader::new("Raw diagnostics JSON").show(
+                                    ui,
+                                    |ui| {
+                                        egui::ScrollArea::vertical().max_height(260.0).show(
+                                            ui,
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        serde_json::to_string_pretty(d)
+                                                            .unwrap_or_else(|_| d.to_string()),
+                                                    )
+                                                    .monospace()
+                                                    .small(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    });
             });
     }
 
@@ -1997,7 +2107,19 @@ impl Reader {
                                                 "__host.activate({name},{},{modifiers})",
                                                 w["index"]
                                             ))?;
-                                            self.refresh_editor()
+                                            self.refresh_editor()?;
+                                            if self.editor.can_edit()
+                                                && matches!(
+                                                    self.editor.kind.as_str(),
+                                                    "text" | "combobox" | "listbox"
+                                                )
+                                            {
+                                                self.sidebar_open = true;
+                                                self.sidebar_tab = SidebarTab::Fields;
+                                                self.bookmarks_pane_applied = true;
+                                                self.reveal_editor = true;
+                                            }
+                                            Ok(())
                                         })();
                                         self.result(r);
                                     }
@@ -2020,19 +2142,23 @@ impl Reader {
                 ui.horizontal(|ui| {
                     let dot_color = if self.status_is_error {
                         p.err
-                    } else if self.unsaved {
+                    } else if self.unsaved || self.editor.dirty {
                         p.warn
                     } else {
                         p.ok
                     };
                     theme::status_dot(ui, dot_color);
-                    ui.label(egui::RichText::new(&self.status).small().color(
-                        if self.status_is_error {
-                            p.err
-                        } else {
-                            p.text_secondary
-                        },
-                    ));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.status).small().color(
+                            if self.status_is_error {
+                                p.err
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.status);
                     if let Some((name, kind)) = &self.hovered_field {
                         ui.separator();
                         ui.label(
@@ -2099,45 +2225,43 @@ impl eframe::App for Reader {
         };
 
         if self.confirm_close {
-            egui::Window::new("Save your changes?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_min_width(420.0);
-                    ui.label("The current document has changes. Save a new copy before closing.");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.save_path).desired_width(320.0),
-                        );
-                        if ui.button("Browse…").clicked() {
-                            if let Some(chosen) = browse_save_path(&self.save_path) {
-                                self.save_path = chosen;
-                            }
+            let modal = egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
+                ui.set_width(448.0);
+                ui.heading("Save your changes?");
+                ui.label("The current document has changes. Save a new copy before closing.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.save_path).desired_width(320.0));
+                    if ui.button("Browse…").clicked() {
+                        if let Some(chosen) = browse_save_path(&self.save_path) {
+                            self.save_path = chosen;
                         }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if theme::accent_button(ui, &palette, "Save and close").clicked()
-                            && self.perform_save()
-                        {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui.button("Discard changes").clicked() {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_close = false;
-                        }
-                    });
-                    if self.status_is_error {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(&self.status).color(palette.err));
                     }
                 });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::accent_button(ui, &palette, "Save and close").clicked()
+                        && self.perform_save()
+                    {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Discard changes").clicked() {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_close = false;
+                    }
+                });
+                if self.status_is_error {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&self.status).color(palette.err));
+                }
+            });
+            if modal.should_close() {
+                self.confirm_close = false;
+            }
         }
         if std::env::var_os("MPMB_UI_SMOKE_CONSOLE").is_some() {
             if let Some(dir) = self.smoke.clone() {
@@ -2225,7 +2349,9 @@ impl eframe::App for Reader {
             .unwrap_or(self.page as i64)
             .clamp(0, (page_count - 1).max(0) as i64) as i32;
 
-        self.handle_shortcuts(ctx, page_count);
+        if !self.confirm_close && !self.save_modal_open {
+            self.handle_shortcuts(ctx, page_count);
+        }
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
         self.draw_sidebar(ctx, &palette);
@@ -2241,9 +2367,10 @@ impl eframe::App for Reader {
         if self.smoke.is_none()
             && !self.allow_close
             && ctx.input(|i| i.viewport().close_requested())
-            && self.unsaved
+            && (self.unsaved || self.editor.dirty)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.save_modal_open = false;
             self.confirm_close = true;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2806,6 +2933,12 @@ impl eframe::App for Dialog {
             theme::apply(ctx, self.theme_mode);
             self.theme_applied = true;
         }
+        header::show(
+            ctx,
+            &Palette::for_mode(self.theme_mode),
+            self.description["name"].as_str().unwrap_or("MPMB dialog"),
+            false,
+        );
         if self.dismiss_alert(ctx) {
             return;
         }
@@ -2899,6 +3032,28 @@ pub fn alert(value: &Value) -> Result<Value> {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+
+    #[test]
+    fn search_with_clear_button_does_not_expand_a_tiled_sidebar() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, ThemeMode::Light);
+        let mut filter = String::new();
+        for frame in 0..6 {
+            let mut input = egui::RawInput::default();
+            if frame == 1 {
+                input.events.push(egui::Event::Text("HP Current".into()));
+            }
+            let _ = ctx.run(input, |ctx| {
+                let panel = egui::SidePanel::left("test")
+                    .default_width(270.)
+                    .show(ctx, |ui| {
+                        field_search(ui, &mut filter, frame == 0);
+                    });
+                assert!(panel.response.rect.width() <= 270.1);
+            });
+        }
+        assert_eq!(filter, "HP Current");
+    }
 
     #[test]
     fn page_artwork_does_not_intercept_the_editable_score_beneath_it() {
@@ -3361,6 +3516,64 @@ mod dialog_tests {
         assert_eq!(rt.eval("runs").unwrap(), json!(1));
     }
 
+    fn draft_frame(
+        ctx: &egui::Context,
+        editor: &mut SidebarEditor,
+        reveal: bool,
+        events: Vec<egui::Event>,
+    ) -> Option<DraftAction> {
+        let mut action = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = editor.draw_text(ui, reveal);
+                });
+            },
+        );
+        action
+    }
+
+    fn draft_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn undo_does_not_transfer_a_previous_fields_text() {
+        let ctx = egui::Context::default();
+        let mut editor = SidebarEditor::new("PC Name");
+        editor.value = "Hero".into();
+        draft_frame(&ctx, &mut editor, true, vec![]);
+        draft_frame(
+            &ctx,
+            &mut editor,
+            false,
+            vec![egui::Event::Text("ine".into())],
+        );
+        assert!(editor.dirty);
+        editor.name = "HP Current".into();
+        editor.value = "28".into();
+        editor.dirty = false;
+        draft_frame(&ctx, &mut editor, true, vec![]);
+        draft_frame(
+            &ctx,
+            &mut editor,
+            false,
+            vec![draft_key(egui::Key::Z, egui::Modifiers::COMMAND)],
+        );
+        assert_eq!(editor.value, "28");
+        assert!(!editor.dirty);
+    }
+
     #[test]
     fn readonly_sidebar_selection_and_discard_do_not_strand_earlier_edits() {
         let mut doc = lopdf::Document::new();
@@ -3399,6 +3612,27 @@ mod dialog_tests {
         editor.refresh(&rt).unwrap();
         assert!(!editor.readonly);
         assert!(editor.can_edit());
+
+        let ctx = egui::Context::default();
+        draft_frame(&ctx, &mut editor, true, vec![]);
+        draft_frame(
+            &ctx,
+            &mut editor,
+            false,
+            vec![egui::Event::Text("Unwanted".into())],
+        );
+        assert!(editor.dirty);
+        let action = draft_frame(
+            &ctx,
+            &mut editor,
+            false,
+            vec![draft_key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(action, Some(DraftAction::Discard));
+        editor.discard(&rt).unwrap();
+        editor.select(&rt, "Str Mod").unwrap();
+        editor.select(&rt, "PC Name").unwrap();
+        assert_eq!(editor.value, "");
 
         // Make a valid character edit first.
         editor.value = "Saved Hero".into();

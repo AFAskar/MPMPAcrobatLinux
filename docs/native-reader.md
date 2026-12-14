@@ -24,12 +24,14 @@ tools/native/lifecycle
 
 ### Desktop UI
 
-The desktop UI (`src/ui.rs`, `src/ui/theme.rs`, `src/ui/state.rs`) provides:
+On Fedora KDE Plasma, the launcher, reader and dialogs include window controls for desktops with decorations disabled. Drag the title to move a window or double-click it to maximize or restore. Open a trusted sheet with `Ctrl+O` in the launcher, drop a PDF, or paste its path and press Enter. The selected theme carries into the reader.
+
+Use `Ctrl+D` to switch between Sheet and Combat. Click an editable text field on the PDF to reveal its editor, or use `Ctrl+F` to focus field search even when the sidebar is hidden.
 
 - **Dark (Obsidian Slate & Gold, default)** and **Light (Ivory & Ink)** themes (`MPMB_THEME=dark|light` or toolbar toggle, propagated to modal dialogs).
 - Revision-keyed `ProjectionCache` to avoid redundant per-frame PDF projection and widget JSON recomputation.
 - `ZoomState` with Fit-Width and quantized manual zoom (`Ctrl+Scroll`, `Ctrl+-`/`=`/`0`), plus keyboard shortcuts (`Ctrl+S`, `Ctrl+B`, `PageUp`/`PageDown`).
-- Top command bar (`Classes…`, `Tools`, `Sheets`, `Save…`, theme toggle, clean/unsaved status pill) and collapsible left sidebar with **Character Quick-Card**, searchable/filterable **Fields** + Field Inspector (`Ctrl+Enter` apply, `Esc` discard), **Bookmarks**, and **Diagnostics** tabs.
+- Top command bar (`Classes…`, `Tools`, `Sheets`, `Save copy…`, theme toggle, unsaved indicator) and collapsible left sidebar with **Character Quick-Card**, searchable/filterable **Fields** + Field Inspector (`Ctrl+Enter` apply, `Esc` discard), **Bookmarks**, and **Diagnostics** tabs.
 - Interactive canvas widget overlays for field selection, checkbox toggling, and original button actions. Read-only fields and pushbuttons disable text/choice editing; uncommitted drafts can be discarded without affecting prior committed edits.
 - Atomic non-destructive saves: existing paths (including originals) are never overwritten silently.
 
