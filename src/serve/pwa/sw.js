@@ -1,7 +1,7 @@
-const CACHE_SHELL = 'mpmb-pwa-shell-v4';
-const CACHE_API_PREFIX = 'mpmb-pwa-api-v4-';
+const CACHE_SHELL = 'mpmb-pwa-shell-v5';
+const CACHE_API_PREFIX = 'mpmb-pwa-api-v5-';
 const MAX_CACHED_PAGE_ENTRIES = 30;
-const SHELL_ASSETS = ['/', '/style.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
+const SHELL_ASSETS = ['/', '/style.css', '/app.js', '/combat.js', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

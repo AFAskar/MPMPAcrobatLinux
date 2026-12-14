@@ -35,6 +35,7 @@ use tokio::sync::{broadcast, watch};
 const PWA_INDEX_HTML: &str = include_str!("serve/pwa/index.html");
 const PWA_STYLE_CSS: &str = include_str!("serve/pwa/style.css");
 const PWA_APP_JS: &str = include_str!("serve/pwa/app.js");
+const PWA_COMBAT_JS: &str = include_str!("serve/pwa/combat.js");
 const PWA_MANIFEST: &str = include_str!("serve/pwa/manifest.webmanifest");
 const PWA_SW_JS: &str = include_str!("serve/pwa/sw.js");
 const PWA_ICON_SVG: &str = include_str!("serve/pwa/icon.svg");
@@ -190,6 +191,61 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
     var fo=__host.fields[fname];
     fieldCatalog.push({name:fname,type:fo?fo.type:'text',readonly:!!(fo&&fo.readonly)});
   }
+  var compPrefixes=[];
+  var seenComp={};
+  var rawComp=gv('Template.extras.AScomp');
+  if(rawComp){
+    var parts=rawComp.split(',');
+    for(var ci=0;ci<parts.length;ci++){
+      var p=parts[ci];
+      if(!seenComp[p]){seenComp[p]=true;compPrefixes.push(p);}
+    }
+  }
+  if(!seenComp[''] && (getField('Comp.Use.Name')||getField('Comp.Use.Attack.1.Weapon Selection'))){
+    seenComp['']=true;
+    compPrefixes.unshift('');
+  }
+  var companions=[];
+  for(var cpi=0;cpi<compPrefixes.length;cpi++){
+    var cp=compPrefixes[cpi];
+    var cName=gv(cp+'Comp.Use.Name')||gv(cp+'Comp.Use.Race');
+    var cAc=gv(cp+'Comp.Use.AC');
+    var cHpCur=gv(cp+'Comp.Use.HP.Current');
+    var cHpMax=gv(cp+'Comp.Use.HP.Max');
+    var cHpTemp=gv(cp+'Comp.Use.HP.Temp');
+    var cAttacks=[];
+    for(var cai=1;cai<=3;cai++){
+      var cw=gv(cp+'Comp.Use.Attack.'+cai+'.Weapon Selection')||gv(cp+'Comp.Use.Attack.'+cai+'.Weapon');
+      var cth=gv(cp+'Comp.Use.Attack.'+cai+'.To Hit');
+      var cdmg=gv(cp+'Comp.Use.Attack.'+cai+'.Damage');
+      if(cw||cth||cdmg){
+        cAttacks.push({
+          key:'comp:'+cpi+':'+cai,
+          index:cai,
+          name:cw||('Attack '+cai),
+          toHit:cth,
+          damage:cdmg,
+          damageType:gv(cp+'Comp.Use.Attack.'+cai+'.Damage Type'),
+          range:gv(cp+'Comp.Use.Attack.'+cai+'.Range'),
+          description:gv(cp+'Comp.Use.Attack.'+cai+'.Description')
+        });
+      }
+    }
+    if(cName||cAc||cHpMax||cAttacks.length>0){
+      companions.push({
+        id:'comp:'+cpi,
+        prefix:cp,
+        name:cName||('Companion '+(cpi+1)),
+        ac:cAc,
+        hpCurrent:cHpCur,
+        hpMax:cHpMax,
+        hpTemp:cHpTemp,
+        hpField:cp+'Comp.Use.HP.Current',
+        hpTempField:cp+'Comp.Use.HP.Temp',
+        attacks:cAttacks
+      });
+    }
+  }
   return {
     character:{
       name:gv('PC Name'),
@@ -210,9 +266,23 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       hpTemp:gv('HP Temp'),
       inspiration:gb('Inspiration')
     },
+    spellcasting:{
+      dc1:gv('Spell save DC 1'),
+      mod1:gd('Spell DC 1 Mod'),
+      dc2:gv('Spell save DC 2'),
+      mod2:gd('Spell DC 2 Mod')
+    },
+    currency:{
+      cp:gv('Copper Pieces'),
+      sp:gv('Silver Pieces'),
+      ep:gv('Electrum Pieces'),
+      gp:gv('Gold Pieces'),
+      pp:gv('Platinum Pieces')
+    },
     abilities:abilities,
     skills:skills,
     attacks:attacks,
+    companions:companions,
     resources:resources,
     spellSlots:spellSlots,
     notes:notes,
@@ -2718,6 +2788,7 @@ fn build_router(state: AppState) -> Router {
         .route("/", get(handle_index))
         .route("/style.css", get(handle_css))
         .route("/app.js", get(handle_js))
+        .route("/combat.js", get(handle_combat_js))
         .route("/manifest.webmanifest", get(handle_manifest))
         .route("/sw.js", get(handle_sw))
         .route("/icon.svg", get(handle_icon))
@@ -2789,6 +2860,15 @@ async fn handle_js() -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         PWA_APP_JS,
+    )
+}
+async fn handle_combat_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        PWA_COMBAT_JS,
     )
 }
 async fn handle_manifest() -> impl IntoResponse {
@@ -9243,6 +9323,80 @@ mod tests {
         let (st_sess, sess) = get_json(&app_auto, "/api/session/state").await;
         assert_eq!(st_sess, StatusCode::OK);
         assert_eq!(sess["path"], "OtherClean.pdf");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn combat_dashboard_pwa_routes_and_state_extraction() {
+        let base =
+            std::env::temp_dir().join(format!("mpmb-serve-combat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pdf_path = base.join("hero.pdf");
+        make_interactive_test_pdf(&pdf_path);
+
+        let cfg = ServeConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            store: StoreConfig {
+                root: base.clone(),
+                git: None,
+            },
+            default_sheet: Some("hero.pdf".into()),
+            auth_token: None,
+            allow_unauthenticated: true,
+            autosave: false,
+            git_auto_sync_secs: 0,
+        };
+        let app = build_router(AppState::start(&cfg).unwrap());
+
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/combat.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("javascript"), "unexpected content-type: {ct}");
+        let js_bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let js_text = String::from_utf8_lossy(&js_bytes);
+        assert!(js_text.contains("window.CombatDashboard"));
+
+        let sw_res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/sw.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sw_res.status(), StatusCode::OK);
+        let sw_bytes = axum::body::to_bytes(sw_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&sw_bytes).contains("/combat.js"));
+
+        let (st_open, _) =
+            post_json(&app, "/api/session/open", json!({ "path": "hero.pdf" })).await;
+        assert_eq!(st_open, StatusCode::OK);
+        let (st_state, state) = get_json(&app, "/api/session/state").await;
+        assert_eq!(st_state, StatusCode::OK);
+        assert!(state.get("spellcasting").is_some());
+        assert!(state.get("currency").is_some());
+        assert!(state.get("companions").and_then(|v| v.as_array()).is_some());
 
         let _ = std::fs::remove_dir_all(&base);
     }

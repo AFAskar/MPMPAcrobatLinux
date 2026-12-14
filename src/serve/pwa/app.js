@@ -344,6 +344,7 @@
   function switchTab(name) {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
+    if (name === 'combat') window.CombatDashboard?.render(appState.sheet);
     if (name === 'sheet' && appState.sheet) loadPdfPage();
     if (name === 'library') refreshLibrary();
     if (name === 'tools' && appState.sheet) renderFieldList();
@@ -788,6 +789,7 @@
 
   // --- PLAY / TABLE VIEW ---
   function renderPlay() {
+    window.CombatDashboard?.render(appState.sheet);
     const s = appState.sheet;
     if (!s || !s.open) {
       $('play-empty').classList.remove('hidden');
@@ -2852,6 +2854,27 @@
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
   }
+
+  window.CombatDashboard?.init({
+    editField: (field, value) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => editField(field, value, 'user', ref));
+    },
+    activateField: (field) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => activateField(field, 0, false, false, ref));
+    },
+    invokeMenu: (name) => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => invokeMenu(name, ref));
+    },
+    showBanner: (msg, kind) => showBanner(msg, kind),
+    isActiveTab: () => $('tab-combat')?.classList.contains('active') === true,
+    openLibrary: () => switchTab('library'),
+  });
 
   // Boot
   updateConnDot();
