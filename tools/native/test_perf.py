@@ -19,6 +19,7 @@ def _make_report(
     fixture_sha256: str = "abc123",
     skip_render: bool = False,
     warmup: int = 1,
+    iterations: int = 3,
 ) -> dict:
     phases = {}
     for name, val in phase_medians.items():
@@ -42,7 +43,7 @@ def _make_report(
                 "field_count": 500,
                 "script_count": 1,
                 "calculation_count": 150,
-                "iterations": 3,
+                "iterations": iterations,
                 "warmup": warmup,
                 "phase_order": list(phase_medians.keys()),
                 "phases": phases,
@@ -324,6 +325,22 @@ class PerfApparatusTests(unittest.TestCase):
         del missing_warmup["cases"]["2014"]["warmup"]
         with self.assertRaises(ValueError):
             perf.compare_reports(warm_cand, missing_warmup)
+
+        one_iter_base = _make_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=0, iterations=1
+        )
+        three_iter_cand = _make_report(
+            "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
+        )
+        with self.assertRaises(ValueError):
+            perf.compare_reports(one_iter_base, three_iter_cand)
+
+        missing_iters = _make_report(
+            "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=1
+        )
+        del missing_iters["cases"]["2014"]["iterations"]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(one_iter_base, missing_iters)
 
 
 if __name__ == "__main__":

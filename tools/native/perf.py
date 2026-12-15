@@ -131,6 +131,25 @@ def compare_reports(
                 f"Incomparable warmup setting for '{fixture}': "
                 f"baseline={b_warmup}, candidate={c_warmup}"
             )
+        b_iters = b_report.get("iterations")
+        c_iters = c_report.get("iterations")
+        if (
+            not isinstance(b_iters, int)
+            or isinstance(b_iters, bool)
+            or not isinstance(c_iters, int)
+            or isinstance(c_iters, bool)
+            or b_iters < 1
+            or c_iters < 1
+        ):
+            raise ValueError(
+                f"Missing or invalid iterations metadata for '{fixture}': "
+                f"baseline={b_iters!r}, candidate={c_iters!r}"
+            )
+        if b_iters != c_iters:
+            raise ValueError(
+                f"Incomparable iterations setting for '{fixture}': "
+                f"baseline={b_iters}, candidate={c_iters}"
+            )
         b_phases = b_report["phases"]
         c_phases = c_report["phases"]
         if not isinstance(b_phases, dict) or not isinstance(c_phases, dict) or not b_phases:

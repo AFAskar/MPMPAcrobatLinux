@@ -1272,7 +1272,12 @@ impl Pdf {
             };
             // Fast path for unmodified fields coming from Runtime's compact base snapshot.
             if let Some(obj) = s.as_object() {
-                if obj.len() == 1 && obj.get("value") == Some(&f.value) {
+                if obj.len() == 1
+                    && obj.get("value") == Some(&f.value)
+                    && f.widgets
+                        .iter()
+                        .all(|w| self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F")))
+                {
                     continue;
                 }
             }
@@ -2048,7 +2053,12 @@ impl Pdf {
                 bail!("state lost field {name}")
             };
             if let Some(obj) = s.as_object() {
-                if obj.len() == 1 && obj.get("value") == Some(&f.value) {
+                if obj.len() == 1
+                    && obj.get("value") == Some(&f.value)
+                    && f.widgets
+                        .iter()
+                        .all(|w| doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F")))
+                {
                     continue;
                 }
             }
@@ -3876,21 +3886,19 @@ mod action_tests {
         let src = dir.join("src.pdf");
         doc.save(&src).unwrap();
 
-        let pdf = Pdf::open(&src).unwrap();
-        let state = json!({
-            "__structure": [],
-            "__order": [],
-            "NoFlag": {
-                "value": "Printed",
-                "formatted": "Printed",
-                "readonly": false,
-                "display": 0
-            }
-        });
-        let projected = pdf.project(&state).unwrap();
-        let reopened = Document::load_mem(&projected).unwrap();
+        let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+        let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let snap = rt.snapshot().unwrap();
         assert_eq!(
-            reopened
+            snap["NoFlag"],
+            json!({ "value": "Printed" }),
+            "untouched plain field must exercise compact Runtime snapshot path"
+        );
+        // Both incremental projection and persistent full save must materialize /F 4.
+        let projected = pdf.project(&snap).unwrap();
+        let reopened_inc = Document::load_mem(&projected).unwrap();
+        assert_eq!(
+            reopened_inc
                 .get_dictionary(field)
                 .unwrap()
                 .get(b"F")
@@ -3898,7 +3906,21 @@ mod action_tests {
                 .as_i64()
                 .unwrap(),
             4,
-            "incremental projection must materialize /F 4 when omitted so printing preserves the widget"
+            "incremental projection must materialize /F 4 for untouched widget omitting /F"
+        );
+        let saved = dir.join("saved.pdf");
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened_full = Document::load(&saved).unwrap();
+        assert_eq!(
+            reopened_full
+                .get_dictionary(field)
+                .unwrap()
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            4,
+            "persistent full save must materialize /F 4 for untouched widget omitting /F"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

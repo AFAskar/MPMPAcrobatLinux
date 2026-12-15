@@ -2806,7 +2806,9 @@ mod tests {
                     getField('Lists').clearItems();
                     var clearedA = getField('Lists.A').numItems;
                     var clearedB = getField('Lists.B').numItems;
-                    getField('Lists').setItems(['new']);
+                    getField('Lists').setItems(['a', 'b']);
+                    getField('Lists').insertItemAt('c');
+                    getField('Lists').deleteItemAt(0);
                     var icon = getField('Btns.A').buttonGetIcon(0);
                     getField('Btns').buttonSetCaption('Update');
                     getField('Btns').buttonSetIcon(icon);
@@ -2836,8 +2838,8 @@ mod tests {
         assert_eq!(ok["boxB"], json!("Yes"));
         assert_eq!(ok["clearedA"], json!(0));
         assert_eq!(ok["clearedB"], json!(0));
-        assert_eq!(ok["listA"], json!(["new"]));
-        assert_eq!(ok["listB"], json!(["new"]));
+        assert_eq!(ok["listA"], json!(["b", "c"]));
+        assert_eq!(ok["listB"], json!(["b", "c"]));
         assert_eq!(ok["capA"], json!("Update"));
         assert_eq!(ok["capB"], json!("Update"));
         assert_eq!(ok["iconB"], json!("Btns.A"));
@@ -2847,8 +2849,8 @@ mod tests {
         assert_eq!(snap["Group.A"]["value"], json!("3"));
         assert_eq!(snap["Checks.A"]["value"], json!("Yes"));
         assert_eq!(snap["Checks.B"]["value"], json!("Yes"));
-        assert_eq!(snap["Lists.A"]["items"], json!(["new"]));
-        assert_eq!(snap["Lists.B"]["items"], json!(["new"]));
+        assert_eq!(snap["Lists.A"]["items"], json!(["b", "c"]));
+        assert_eq!(snap["Lists.B"]["items"], json!(["b", "c"]));
         assert_eq!(snap["Btns.A"]["caption"], json!("Update"));
         assert_eq!(snap["Btns.B"]["caption"], json!("Update"));
         assert_eq!(snap["Btns.A"]["icon"]["field"], json!("Btns.A"));
