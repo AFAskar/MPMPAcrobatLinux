@@ -291,6 +291,42 @@ fn eval_script_cached(ctx: &Ctx<'_>, filename: &str, code: &str) -> rquickjs::Re
     Ok(())
 }
 
+const RESERVED_SNAPSHOT_KEYS: &[&str] = &[
+    "__order",
+    "__structure",
+    "__bookmarks",
+    "__fields",
+    "__dirty",
+    "__removed",
+];
+
+fn is_reserved_snapshot_key(name: &str) -> bool {
+    RESERVED_SNAPSHOT_KEYS.contains(&name)
+}
+
+fn insert_snapshot_field(map: &mut serde_json::Map<String, Value>, name: String, val: Value) {
+    if is_reserved_snapshot_key(&name) {
+        let fields = map
+            .entry("__fields".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(obj) = fields {
+            obj.insert(name, val);
+        }
+    } else {
+        map.insert(name, val);
+    }
+}
+
+fn remove_snapshot_field(map: &mut serde_json::Map<String, Value>, name: &str) {
+    if is_reserved_snapshot_key(name) {
+        if let Some(Value::Object(obj)) = map.get_mut("__fields") {
+            obj.remove(name);
+        }
+    } else {
+        map.remove(name);
+    }
+}
+
 fn build_base_snapshot(pdf: &Pdf) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::with_capacity(pdf.fields.len() + 4);
     for (name, f) in &pdf.fields {
@@ -306,7 +342,7 @@ fn build_base_snapshot(pdf: &Pdf) -> serde_json::Map<String, Value> {
         };
         let mut entry = serde_json::Map::with_capacity(1);
         entry.insert("value".into(), val);
-        map.insert(name.clone(), Value::Object(entry));
+        insert_snapshot_field(&mut map, name.clone(), Value::Object(entry));
     }
     map
 }
@@ -1136,7 +1172,7 @@ impl Runtime {
         }) {
             for name in removed {
                 if let Some(s) = name.as_str() {
-                    map.remove(s);
+                    remove_snapshot_field(&mut map, s);
                 }
             }
         }
@@ -1145,7 +1181,7 @@ impl Runtime {
             _ => None,
         }) {
             for (k, v) in dirty {
-                map.insert(k, v);
+                insert_snapshot_field(&mut map, k, v);
             }
         }
         for (k, v) in delta {
@@ -2975,6 +3011,84 @@ mod tests {
         let reopened = Pdf::open(&saved).unwrap();
         assert_eq!(reopened.fields["SignHere"].value, json!(""));
         assert_eq!(reopened.fields["A"].value, json!("edited"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_named_fields_roundtrip_without_collision() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let f_order = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("__order"),
+            "V" => Object::string_literal("init-order"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let f_struct = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("__structure"),
+            "V" => Object::string_literal("init-struct"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![f_order.into(), f_struct.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![f_order.into(), f_struct.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-meta-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt.user_edit("__order", &json!("edited-order")).unwrap();
+        rt.user_edit("__structure", &json!("edited-struct"))
+            .unwrap();
+        let snap = rt.snapshot().unwrap();
+        assert!(snap["__order"].is_array());
+        assert!(snap["__structure"].is_array());
+        assert_eq!(snap["__fields"]["__order"]["value"], json!("edited-order"));
+        assert_eq!(
+            snap["__fields"]["__structure"]["value"],
+            json!("edited-struct")
+        );
+
+        let inc_bytes = pdf.project(&snap).unwrap();
+        let reopened_inc = Pdf::open_bytes(dir.join("inc.pdf"), &inc_bytes).unwrap();
+        assert_eq!(reopened_inc.fields["__order"].value, json!("edited-order"));
+        assert_eq!(
+            reopened_inc.fields["__structure"].value,
+            json!("edited-struct")
+        );
+
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened_full = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened_full.fields["__order"].value, json!("edited-order"));
+        assert_eq!(
+            reopened_full.fields["__structure"].value,
+            json!("edited-struct")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

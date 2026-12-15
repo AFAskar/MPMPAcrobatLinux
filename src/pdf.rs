@@ -333,7 +333,12 @@ fn walk(
                 widget_actions.entry("U".into()).or_insert(code);
             }
         }
-        let flags = wd.get(b"F").and_then(Object::as_i64).unwrap_or(4);
+        let flags = wd
+            .get(b"F")
+            .ok()
+            .and_then(|v| resolved(d, v).ok())
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(4);
         display = if flags & 2 != 0 {
             1
         } else if flags & 32 != 0 {
@@ -958,6 +963,14 @@ struct EmbeddedFont {
     font_name: String,
 }
 
+fn snapshot_field_state<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
+    state
+        .get("__fields")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(name))
+        .or_else(|| state.get(name))
+}
+
 impl Pdf {
     pub fn open(path: &Path) -> Result<Self> {
         eprintln!("PDF: loading {}", path.display());
@@ -1267,7 +1280,7 @@ impl Pdf {
         let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
 
         for (name, f) in &self.fields {
-            let Some(s) = state.get(name) else {
+            let Some(s) = snapshot_field_state(state, name) else {
                 bail!("state lost field {name}")
             };
             // Fast path for unmodified fields coming from Runtime's compact base snapshot.
@@ -2055,7 +2068,7 @@ impl Pdf {
         let mut font_cache = BTreeMap::new();
         let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
         for (name, f) in &fields {
-            let Some(s) = state.get(name) else {
+            let Some(s) = snapshot_field_state(state, name) else {
                 bail!("state lost field {name}")
             };
             if let Some(obj) = s.as_object() {
@@ -4157,6 +4170,68 @@ mod action_tests {
             count3, count2,
             "repeated edited saves must prune superseded appearance streams instead of growing object count"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indirect_widget_f_flag_preserved_across_incremental_and_full_projection() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let indirect_flags = doc.add_object(Object::Integer(6));
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("HiddenIndirect"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => Object::Reference(indirect_flags),
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-indirect-f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+        assert_eq!(pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt.user_edit("HiddenIndirect", &json!("new")).unwrap();
+        let snap = rt.snapshot().unwrap();
+
+        let inc_bytes = pdf.project(&snap).unwrap();
+        let inc_pdf = Pdf::open_bytes(dir.join("inc.pdf"), &inc_bytes).unwrap();
+        assert_eq!(inc_pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        assert_eq!(inc_pdf.fields["HiddenIndirect"].value, json!("new"));
+
+        pdf.save_new(&snap, &saved).unwrap();
+        let full_pdf = Pdf::open(&saved).unwrap();
+        assert_eq!(full_pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        assert_eq!(full_pdf.fields["HiddenIndirect"].value, json!("new"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

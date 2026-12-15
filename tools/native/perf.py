@@ -30,6 +30,32 @@ def _finite_float(value: str) -> float:
     return parsed
 
 
+def _compute_phase_metric(samples: list[float], metric: str) -> float:
+    ordered = sorted(samples)
+    n = len(ordered)
+    if metric == "min_ms":
+        return ordered[0]
+    if metric == "max_ms":
+        return ordered[-1]
+    if metric == "median_ms":
+        return ordered[n // 2] if n % 2 == 1 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+    if metric == "mean_ms":
+        return sum(ordered) / n
+    if metric == "p95_ms":
+        idx = min(max(math.ceil(n * 0.95) - 1, 0), n - 1)
+        return ordered[idx]
+    raise ValueError(f"Unsupported metric '{metric}'")
+
+
+def _strict_finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Expected numeric value for {label}, got {type(value).__name__}: {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Non-finite or negative measurement for {label}: {val}")
+    return val
+
+
 def resolve_fixture_pdf(fixture: str, root: Path = ROOT) -> Path:
     fixtures_path = root / "docs" / "fixtures.json"
     entries = json.loads(fixtures_path.read_text(encoding="utf-8"))
@@ -179,6 +205,7 @@ def compare_reports(
         order = raw_order if raw_order is not None else list(b_phases.keys())
         rows: list[dict[str, Any]] = []
         for phase in order:
+            computed_vals: dict[str, float] = {}
             for side_name, phase_map in (("Baseline", b_phases), ("Candidate", c_phases)):
                 samples = phase_map[phase].get("samples_ms")
                 if not isinstance(samples, list) or len(samples) != b_iters:
@@ -187,19 +214,23 @@ def compare_reports(
                         f"{len(samples) if isinstance(samples, list) else type(samples).__name__} "
                         f"samples, expected {b_iters}"
                     )
-                for sample in samples:
-                    s_val = float(sample)
-                    if not math.isfinite(s_val) or s_val < 0.0:
-                        raise ValueError(
-                            f"Non-finite or negative sample in {side_name} '{fixture}' phase '{phase}': {sample!r}"
-                        )
-            b_val = float(b_phases[phase][metric])
-            c_val = float(c_phases[phase][metric])
-            if not math.isfinite(b_val) or not math.isfinite(c_val) or b_val < 0.0 or c_val < 0.0:
-                raise ValueError(
-                    f"Non-finite or negative measurement for '{fixture}' phase '{phase}': "
-                    f"baseline={b_val}, candidate={c_val}"
+                numeric_samples = [
+                    _strict_finite_number(sample, f"{side_name} '{fixture}' phase '{phase}' sample")
+                    for sample in samples
+                ]
+                reported = _strict_finite_number(
+                    phase_map[phase].get(metric),
+                    f"{side_name} '{fixture}' phase '{phase}' {metric}",
                 )
+                computed = _compute_phase_metric(numeric_samples, metric)
+                if not math.isclose(computed, reported, rel_tol=1e-9, abs_tol=1e-9):
+                    raise ValueError(
+                        f"Contradictory {side_name.lower()} aggregate for '{fixture}' phase '{phase}' "
+                        f"{metric}: reported={reported}, computed_from_samples={computed}"
+                    )
+                computed_vals[side_name] = computed
+            b_val = computed_vals["Baseline"]
+            c_val = computed_vals["Candidate"]
             zero_baseline_regression = False
             if b_val > 0.0:
                 b_dec = Decimal(str(b_val))

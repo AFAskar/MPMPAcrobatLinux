@@ -349,6 +349,41 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(three_iter_cand, mismatched_samples)
 
+        # Contradictory aggregate vs samples must fail
+        contradictory = _make_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 10.0}, warmup=0, iterations=3
+        )
+        contradictory["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
+            200.0,
+            200.0,
+            200.0,
+        ]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(three_iter_cand, contradictory)
+
+        # Booleans and numeric strings in samples_ms must be rejected
+        bool_samples = _make_report(
+            "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
+        )
+        bool_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
+            True,
+            True,
+            True,
+        ]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(three_iter_cand, bool_samples)
+
+        str_samples = _make_report(
+            "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
+        )
+        str_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
+            "1.0",
+            "1.0",
+            "1.0",
+        ]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(three_iter_cand, str_samples)
+
 
 if __name__ == "__main__":
     unittest.main()
