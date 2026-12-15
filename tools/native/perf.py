@@ -106,17 +106,31 @@ def compare_reports(
             )
         b_phases = b_report["phases"]
         c_phases = c_report["phases"]
-        order = b_report.get("phase_order") or list(b_phases.keys())
-        if not order:
-            raise ValueError(f"Empty phase list for '{fixture}'")
-        missing_in_base = [p for p in order if p not in b_phases]
-        missing_in_cand = [p for p in order if p not in c_phases]
-        extra_in_cand = [p for p in c_phases if p not in b_phases]
-        if missing_in_base or missing_in_cand or extra_in_cand:
+        if not isinstance(b_phases, dict) or not isinstance(c_phases, dict) or not b_phases:
+            raise ValueError(f"Empty or invalid phase map for '{fixture}'")
+        b_keys = set(b_phases.keys())
+        c_keys = set(c_phases.keys())
+        if b_keys != c_keys:
+            missing_in_cand = sorted(b_keys - c_keys)
+            extra_in_cand = sorted(c_keys - b_keys)
             raise ValueError(
-                f"Phase set mismatch for '{fixture}': missing_in_base={missing_in_base}, "
-                f"missing_in_cand={missing_in_cand}, extra_in_cand={extra_in_cand}"
+                f"Phase set mismatch for '{fixture}': missing_in_cand={missing_in_cand}, "
+                f"extra_in_cand={extra_in_cand}"
             )
+        raw_order = b_report.get("phase_order")
+        if raw_order is not None:
+            if (
+                not isinstance(raw_order, list)
+                or len(raw_order) != len(b_keys)
+                or len(set(raw_order)) != len(raw_order)
+                or set(raw_order) != b_keys
+            ):
+                raise ValueError(
+                    f"Baseline phase_order for '{fixture}' must list every baseline phase exactly once"
+                )
+            order = raw_order
+        else:
+            order = list(b_phases.keys())
         rows: list[dict[str, Any]] = []
         for phase in order:
             b_val = float(b_phases[phase][metric])
@@ -126,14 +140,16 @@ def compare_reports(
                     f"Non-finite or negative measurement for '{fixture}' phase '{phase}': "
                     f"baseline={b_val}, candidate={c_val}"
                 )
+            zero_baseline_regression = False
             if b_val > 0.0:
-                improvement_pct_exact = (b_val - c_val) / b_val * 100.0
+                improvement_pct_exact: float | None = (b_val - c_val) / b_val * 100.0
                 speedup = b_val / c_val if c_val > 0.0 else float("inf")
             elif c_val == 0.0:
                 improvement_pct_exact = 0.0
                 speedup = 1.0
             else:
-                improvement_pct_exact = -float("inf")
+                improvement_pct_exact = None
+                zero_baseline_regression = True
                 speedup = 0.0
             rows.append(
                 {
@@ -142,9 +158,10 @@ def compare_reports(
                     "candidate_ms": round(c_val, 3),
                     "delta_ms": round(c_val - b_val, 3),
                     "improvement_pct": round(improvement_pct_exact, 2)
-                    if math.isfinite(improvement_pct_exact)
+                    if improvement_pct_exact is not None
                     else None,
                     "improvement_pct_exact": improvement_pct_exact,
+                    "zero_baseline_regression": zero_baseline_regression,
                     "speedup": round(speedup, 2) if math.isfinite(speedup) else None,
                 }
             )
@@ -283,7 +300,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "cases": cases,
     }
     summary_path = run_dir / "summary.json"
-    summary_text = json.dumps(suite_report, indent=2)
+    summary_text = json.dumps(suite_report, indent=2, allow_nan=False)
     summary_path.write_text(summary_text, encoding="utf-8")
     if args.save_baseline:
         _write_exclusive(args.save_baseline, summary_text)
@@ -299,7 +316,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     diff = compare_reports(baseline, candidate, metric=args.metric)
     print(format_comparison_table(diff))
     if args.json_out:
-        _write_exclusive(args.json_out, json.dumps(diff, indent=2))
+        _write_exclusive(args.json_out, json.dumps(diff, indent=2, allow_nan=False))
 
     failures: list[str] = []
     if args.min_improvement_pct is not None:
@@ -308,6 +325,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
             row = next((r for r in info["rows"] if r["phase"] == target_phase), None)
             if row is None:
                 failures.append(f"{fixture}: missing phase '{target_phase}'")
+            elif row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
+                failures.append(
+                    f"{fixture} {target_phase}: zero baseline regressed to {row['candidate_ms']:.3f} ms "
+                    f"(< target {args.min_improvement_pct:.2f}%)"
+                )
             elif row["improvement_pct_exact"] < args.min_improvement_pct:
                 failures.append(
                     f"{fixture} {target_phase}: {row['improvement_pct_exact']:.4f}% < target {args.min_improvement_pct:.2f}%"
@@ -315,7 +337,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if args.max_regression_pct is not None:
         for fixture, info in diff["fixtures"].items():
             for row in info["rows"]:
-                if row["improvement_pct_exact"] < -args.max_regression_pct:
+                if row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
+                    failures.append(
+                        f"{fixture} {row['phase']}: regressed from 0.000 ms to {row['candidate_ms']:.3f} ms "
+                        f"(limit {args.max_regression_pct:.2f}%)"
+                    )
+                elif row["improvement_pct_exact"] < -args.max_regression_pct:
                     failures.append(
                         f"{fixture} {row['phase']}: regressed by {-row['improvement_pct_exact']:.4f}% "
                         f"(limit {args.max_regression_pct:.2f}%)"

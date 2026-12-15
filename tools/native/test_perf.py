@@ -190,6 +190,31 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_failed)
 
+        # Incomplete baseline phase_order must fail even when phases map has all keys
+        truncated_order_base = _make_report(
+            "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}
+        )
+        truncated_order_base["cases"]["2014"]["phase_order"] = ["total_workflow"]
+        cand_slow_edit = _make_report(
+            "2014", {"edit_calculate": 500.0, "total_workflow": 100.0}
+        )
+        with self.assertRaises(ValueError):
+            perf.compare_reports(truncated_order_base, cand_slow_edit)
+
+        cand_missing_edit = _make_report("2014", {"total_workflow": 100.0})
+        with self.assertRaises(ValueError):
+            perf.compare_reports(truncated_order_base, cand_missing_edit)
+
+        dup_order_base = _make_report(
+            "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}
+        )
+        dup_order_base["cases"]["2014"]["phase_order"] = [
+            "total_workflow",
+            "total_workflow",
+        ]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(dup_order_base, cand_slow_edit)
+
         # Incomplete baseline phase list must fail
         bad_base = _make_report("2014", {"total_workflow": 1000.0})
         bad_base["cases"]["2014"]["phase_order"] = ["edit_calculate", "total_workflow"]
@@ -197,15 +222,52 @@ class PerfApparatusTests(unittest.TestCase):
             perf.compare_reports(bad_base, single_base)
 
         # Zero baseline followed by positive candidate must fail regression gate
+        # and emit strictly valid JSON (no -Infinity / NaN) when --json-out is used.
         zero_base = _make_report("2014", {"render_page": 0.0, "total_workflow": 1000.0})
         zero_cand = _make_report("2014", {"render_page": 5.0, "total_workflow": 100.0})
         with tempfile.TemporaryDirectory() as tmp:
             p_base = Path(tmp) / "zb.json"
             p_cand = Path(tmp) / "zc.json"
+            p_out = Path(tmp) / "diff.json"
             p_base.write_text(json.dumps(zero_base), encoding="utf-8")
             p_cand.write_text(json.dumps(zero_cand), encoding="utf-8")
             self.assertEqual(
-                perf.main(["compare", str(p_base), str(p_cand), "--max-regression-pct", "5"]),
+                perf.main(
+                    [
+                        "compare",
+                        str(p_base),
+                        str(p_cand),
+                        "--max-regression-pct",
+                        "5",
+                        "--json-out",
+                        str(p_out),
+                    ]
+                ),
+                1,
+            )
+            raw_json = p_out.read_text(encoding="utf-8")
+            self.assertNotIn("Infinity", raw_json)
+            self.assertNotIn("NaN", raw_json)
+            parsed = json.loads(raw_json)
+            row = next(
+                r for r in parsed["fixtures"]["2014"]["rows"] if r["phase"] == "render_page"
+            )
+            self.assertTrue(row["zero_baseline_regression"])
+            self.assertIsNone(row["improvement_pct_exact"])
+            self.assertIsNone(row["improvement_pct"])
+            # Also fails --min-improvement-pct when gating on the zero-baseline phase
+            self.assertEqual(
+                perf.main(
+                    [
+                        "compare",
+                        str(p_base),
+                        str(p_cand),
+                        "--gate-phase",
+                        "render_page",
+                        "--min-improvement-pct",
+                        "1",
+                    ]
+                ),
                 1,
             )
 

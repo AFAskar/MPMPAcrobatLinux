@@ -2685,4 +2685,83 @@ mod tests {
         assert_eq!(reopened.fields["__proto__"].value, json!("edited-value"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn parent_field_proxy_methods_target_first_child_field() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let child_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Group.A"),
+            "V" => Object::string_literal("1"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let child_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Group.B"),
+            "V" => Object::string_literal("2"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![child_a.into(), child_b.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![child_a.into(), child_b.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-parent-proxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let ok_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    var g = getField('Group');
+                    g.setAction('Calculate', 'event.value = 3;');
+                    calculateNow();
+                    g.setFocus();
+                    g.setAction('Validate', 'event.rc = true;');
+                    var w = getField('Group.A.0');
+                    return JSON.stringify({
+                        a: getField('Group.A').value,
+                        b: getField('Group.B').value,
+                        widgetArrayMatchesBase: w.getArray()[0] === getField('Group.A')
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let ok: Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok["a"], json!(3));
+        assert_eq!(ok["b"], json!(2));
+        assert_eq!(ok["widgetArrayMatchesBase"], json!(true));
+
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["__order"], json!(["Group.A"]));
+        assert_eq!(snap["Group.A"]["value"], json!("3"));
+        assert_eq!(snap["Group.A"]["actions"]["C"], json!("event.value = 3;"));
+        assert_eq!(snap["Group.A"]["actions"]["V"], json!("event.rc = true;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

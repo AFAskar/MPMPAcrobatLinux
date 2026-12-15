@@ -3566,6 +3566,29 @@ mod action_tests {
             Some(fake_type0)
         );
 
+        let bordered_path = dir.join("bordered.pdf");
+        let bordered_state = json!({
+            "__structure": [],
+            "__order": [],
+            "Pick": {
+                "value": "A",
+                "formatted": "A",
+                "items": ["A", "B"],
+                "readonly": false,
+                "display": 0
+            },
+            "Note": {
+                "value": "Updated",
+                "formatted": "Updated",
+                "lineWidth": 1.0,
+                "borderStyle": "solid",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf.save_new(&bordered_state, &bordered_path).unwrap();
+        let bordered_doc = Document::load(&bordered_path).unwrap();
+
         let state = json!({
             "__structure": [],
             "__order": [],
@@ -3594,27 +3617,51 @@ mod action_tests {
             !pick_dict.has(b"I"),
             "stale /I must be removed on single-selection choice edit"
         );
-        // Updated /BS /W 0 must produce borderless inset in the generated /AP /N stream.
-        assert_eq!(field_style::plain_text_inset(&reopened, note).unwrap(), 0.0);
-        let note_dict = reopened.get_dictionary(note).unwrap();
-        let ap_ref = note_dict
-            .get(b"AP")
-            .unwrap()
-            .as_dict()
-            .unwrap()
-            .get(b"N")
-            .unwrap()
-            .as_reference()
-            .unwrap();
-        let ap_stream = reopened.get_object(ap_ref).unwrap().as_stream().unwrap();
-        let ap_bytes = ap_stream
-            .decompressed_content()
-            .unwrap_or_else(|_| ap_stream.content.clone());
-        let ap_text = String::from_utf8_lossy(&ap_bytes);
-        // Borderless clip rect spans full width (0 0 110 20 re W n) rather than inset (1 1 108 18).
+        // Updated /BS /W 0 must produce borderless inset in the generated /AP /N Tm matrix.
+        let extract_tm_x = |doc: &Document, id: ObjectId| -> f32 {
+            let dict = doc.get_dictionary(id).unwrap();
+            let ap_ref = dict
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let stream = doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+            let bytes = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            let content = String::from_utf8_lossy(&bytes);
+            let marker = "1 0 0 1 ";
+            let start = content
+                .find(marker)
+                .unwrap_or_else(|| panic!("expected Tm matrix in AP stream, got:\n{content}"))
+                + marker.len();
+            let x_str = content[start..]
+                .split_whitespace()
+                .next()
+                .expect("Tm x translation");
+            x_str.parse::<f32>().expect("numeric Tm x translation")
+        };
+        let bordered_inset = field_style::plain_text_inset(&bordered_doc, note).unwrap();
+        let borderless_inset = field_style::plain_text_inset(&reopened, note).unwrap();
+        assert!(bordered_inset > borderless_inset);
+        assert_eq!(borderless_inset, 0.0);
+        let bordered_tm_x = extract_tm_x(&bordered_doc, note);
+        let borderless_tm_x = extract_tm_x(&reopened, note);
         assert!(
-            ap_text.contains("0 0 110 20 re"),
-            "expected borderless clip rect in AP stream, got:\n{ap_text}"
+            (bordered_tm_x - bordered_inset).abs() < 1e-3,
+            "bordered Tm x ({bordered_tm_x}) must match bordered inset ({bordered_inset})"
+        );
+        assert!(
+            (borderless_tm_x - borderless_inset).abs() < 1e-3,
+            "borderless Tm x ({borderless_tm_x}) must match borderless inset ({borderless_inset})"
+        );
+        assert!(
+            bordered_tm_x > borderless_tm_x,
+            "bordered Tm x ({bordered_tm_x}) must exceed borderless Tm x ({borderless_tm_x})"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
