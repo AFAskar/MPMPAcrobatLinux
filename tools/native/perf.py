@@ -179,6 +179,20 @@ def compare_reports(
         order = raw_order if raw_order is not None else list(b_phases.keys())
         rows: list[dict[str, Any]] = []
         for phase in order:
+            for side_name, phase_map in (("Baseline", b_phases), ("Candidate", c_phases)):
+                samples = phase_map[phase].get("samples_ms")
+                if not isinstance(samples, list) or len(samples) != b_iters:
+                    raise ValueError(
+                        f"{side_name} phase '{phase}' for '{fixture}' has "
+                        f"{len(samples) if isinstance(samples, list) else type(samples).__name__} "
+                        f"samples, expected {b_iters}"
+                    )
+                for sample in samples:
+                    s_val = float(sample)
+                    if not math.isfinite(s_val) or s_val < 0.0:
+                        raise ValueError(
+                            f"Non-finite or negative sample in {side_name} '{fixture}' phase '{phase}': {sample!r}"
+                        )
             b_val = float(b_phases[phase][metric])
             c_val = float(c_phases[phase][metric])
             if not math.isfinite(b_val) or not math.isfinite(c_val) or b_val < 0.0 or c_val < 0.0:

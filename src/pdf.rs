@@ -1379,7 +1379,7 @@ impl Pdf {
                 || ds_changed
                 || has_actions;
 
-            let display = s["display"].as_i64().unwrap_or(f.display as i64);
+            let explicit_display = s["display"].as_i64();
             let mut any_widget_dirty = false;
             if !field_dict_dirty
                 && !style_changed
@@ -1390,14 +1390,17 @@ impl Pdf {
                 for (widget_index, w) in f.widgets.iter().enumerate() {
                     let flags = s["widgets"][widget_index]["flags"]
                         .as_i64()
-                        .unwrap_or_else(|| {
-                            let visibility = match display {
-                                1 => 6,
-                                2 => 0,
-                                3 => 36,
-                                _ => 4,
-                            };
-                            (w.flags & !(2 | 4 | 32)) | visibility
+                        .unwrap_or_else(|| match explicit_display {
+                            Some(display) => {
+                                let visibility = match display {
+                                    1 => 6,
+                                    2 => 0,
+                                    3 => 36,
+                                    _ => 4,
+                                };
+                                (w.flags & !(2 | 4 | 32)) | visibility
+                            }
+                            None => w.flags,
                         });
                     let flags_missing = !self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F"));
                     if flags != w.flags || flags_missing {
@@ -1588,14 +1591,17 @@ impl Pdf {
             for (widget_index, w) in f.widgets.iter().enumerate() {
                 let flags = s["widgets"][widget_index]["flags"]
                     .as_i64()
-                    .unwrap_or_else(|| {
-                        let visibility = match display {
-                            1 => 6,
-                            2 => 0,
-                            3 => 36,
-                            _ => 4,
-                        };
-                        (w.flags & !(2 | 4 | 32)) | visibility
+                    .unwrap_or_else(|| match explicit_display {
+                        Some(display) => {
+                            let visibility = match display {
+                                1 => 6,
+                                2 => 0,
+                                3 => 36,
+                                _ => 4,
+                            };
+                            (w.flags & !(2 | 4 | 32)) | visibility
+                        }
+                        None => w.flags,
                     });
                 if flags < 0 {
                     bail!("invalid widget flags for {name}")
@@ -2266,18 +2272,21 @@ impl Pdf {
                     }
                 }
             }
+            let explicit_display = s["display"].as_i64();
             for (widget_index, w) in f.widgets.iter().enumerate() {
-                let display = s["display"].as_i64().unwrap_or(f.display as i64);
                 let flags = s["widgets"][widget_index]["flags"]
                     .as_i64()
-                    .unwrap_or_else(|| {
-                        let visibility = match display {
-                            1 => 6,
-                            2 => 0,
-                            3 => 36,
-                            _ => 4,
-                        };
-                        (w.flags & !(2 | 4 | 32)) | visibility
+                    .unwrap_or_else(|| match explicit_display {
+                        Some(display) => {
+                            let visibility = match display {
+                                1 => 6,
+                                2 => 0,
+                                3 => 36,
+                                _ => 4,
+                            };
+                            (w.flags & !(2 | 4 | 32)) | visibility
+                        }
+                        None => w.flags,
                     });
                 if flags < 0 {
                     bail!("invalid widget flags for {name}")
@@ -3923,6 +3932,130 @@ mod action_tests {
             "persistent full save must materialize /F 4 for untouched widget omitting /F"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_snapshot_preserves_mixed_widget_visibility_in_both_orders() {
+        for hidden_first in [true, false] {
+            let mut doc = Document::with_version("1.7");
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            let pages = doc.add_object(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page.into()],
+                "Count" => 1,
+            });
+            doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+            let w_hidden = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Rect" => vec![10.into(), 700.into(), 60.into(), 720.into()],
+                "P" => page,
+                "F" => 6,
+            });
+            let w_missing_f = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Rect" => vec![70.into(), 700.into(), 120.into(), 720.into()],
+                "P" => page,
+            });
+            let kids = if hidden_first {
+                vec![w_hidden.into(), w_missing_f.into()]
+            } else {
+                vec![w_missing_f.into(), w_hidden.into()]
+            };
+            let parent = doc.add_object(dictionary! {
+                "FT" => "Tx",
+                "T" => Object::string_literal("Mixed"),
+                "V" => Object::string_literal("Keep"),
+                "Kids" => kids.clone(),
+            });
+            doc.get_dictionary_mut(w_hidden)
+                .unwrap()
+                .set("Parent", parent);
+            doc.get_dictionary_mut(w_missing_f)
+                .unwrap()
+                .set("Parent", parent);
+            doc.get_dictionary_mut(page).unwrap().set("Annots", kids);
+            let form = doc.add_object(dictionary! {
+                "Fields" => vec![parent.into()],
+            });
+            let root = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages,
+                "AcroForm" => form,
+            });
+            doc.trailer.set("Root", root);
+
+            let dir = std::env::temp_dir().join(format!(
+                "mpmb-mixed-vis-{}-{}",
+                std::process::id(),
+                hidden_first
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("src.pdf");
+            let saved = dir.join("saved.pdf");
+            doc.save(&src).unwrap();
+
+            let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+            let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+            let snap = rt.snapshot().unwrap();
+            assert_eq!(snap["Mixed"], json!({ "value": "Keep" }));
+
+            let projected = pdf.project(&snap).unwrap();
+            let inc_doc = Document::load_mem(&projected).unwrap();
+            assert_eq!(
+                inc_doc
+                    .get_dictionary(w_hidden)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                6,
+                "incremental projection must keep hidden widget /F 6 (hidden_first={hidden_first})"
+            );
+            assert_eq!(
+                inc_doc
+                    .get_dictionary(w_missing_f)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "incremental projection must materialize missing /F 4 (hidden_first={hidden_first})"
+            );
+
+            pdf.save_new(&snap, &saved).unwrap();
+            let full_doc = Document::load(&saved).unwrap();
+            assert_eq!(
+                full_doc
+                    .get_dictionary(w_hidden)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                6,
+                "full save must keep hidden widget /F 6 (hidden_first={hidden_first})"
+            );
+            assert_eq!(
+                full_doc
+                    .get_dictionary(w_missing_f)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "full save must materialize missing /F 4 (hidden_first={hidden_first})"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -2754,6 +2754,27 @@ mod tests {
             "Rect" => vec![70.into(), 530.into(), 120.into(), 550.into()],
             "P" => page, "F" => 4,
         });
+        let rem_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Rem.A"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![10.into(), 490.into(), 50.into(), 510.into()],
+            "P" => page, "F" => 4,
+        });
+        let rem_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Rem.B"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![60.into(), 490.into(), 100.into(), 510.into()],
+            "P" => page, "F" => 4,
+        });
+        let rem_c = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Rem.C"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![110.into(), 490.into(), 150.into(), 510.into()],
+            "P" => page, "F" => 4,
+        });
         doc.get_dictionary_mut(page).unwrap().set(
             "Annots",
             vec![
@@ -2765,6 +2786,9 @@ mod tests {
                 list_b.into(),
                 btn_a.into(),
                 btn_b.into(),
+                rem_a.into(),
+                rem_b.into(),
+                rem_c.into(),
             ],
         );
         let form = doc.add_object(dictionary! {
@@ -2777,6 +2801,9 @@ mod tests {
                 list_b.into(),
                 btn_a.into(),
                 btn_b.into(),
+                rem_a.into(),
+                rem_b.into(),
+                rem_c.into(),
             ],
         });
         let root = doc.add_object(dictionary! {
@@ -2812,6 +2839,8 @@ mod tests {
                     var icon = getField('Btns.A').buttonGetIcon(0);
                     getField('Btns').buttonSetCaption('Update');
                     getField('Btns').buttonSetIcon(icon);
+                    getField('Rem.A').setAction('Validate', "removeField('Rem.A');");
+                    getField('Rem').value = 'new';
                     return JSON.stringify({
                         a: getField('Group.A').value,
                         b: getField('Group.B').value,
@@ -2824,7 +2853,9 @@ mod tests {
                         listB: getField('Lists.B').items,
                         capA: getField('Btns.A').buttonGetCaption(0),
                         capB: getField('Btns.B').buttonGetCaption(0),
-                        iconB: getField('Btns.B').buttonGetIcon(0).field
+                        iconB: getField('Btns.B').buttonGetIcon(0).field,
+                        remB: getField('Rem.B').value,
+                        remC: getField('Rem.C').value
                     });
                 })()
                 "#,
@@ -2843,6 +2874,8 @@ mod tests {
         assert_eq!(ok["capA"], json!("Update"));
         assert_eq!(ok["capB"], json!("Update"));
         assert_eq!(ok["iconB"], json!("Btns.A"));
+        assert_eq!(ok["remB"], json!("new"));
+        assert_eq!(ok["remC"], json!("new"));
 
         let snap = rt.snapshot().unwrap();
         assert_eq!(snap["__order"], json!(["Group.A"]));

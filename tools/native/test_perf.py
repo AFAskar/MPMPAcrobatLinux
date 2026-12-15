@@ -24,7 +24,7 @@ def _make_report(
     phases = {}
     for name, val in phase_medians.items():
         phases[name] = {
-            "samples_ms": [val],
+            "samples_ms": [val] * iterations,
             "min_ms": val,
             "median_ms": val,
             "mean_ms": val,
@@ -341,6 +341,13 @@ class PerfApparatusTests(unittest.TestCase):
         del missing_iters["cases"]["2014"]["iterations"]
         with self.assertRaises(ValueError):
             perf.compare_reports(one_iter_base, missing_iters)
+
+        mismatched_samples = _make_report(
+            "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
+        )
+        mismatched_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [1.0]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(three_iter_cand, mismatched_samples)
 
 
 if __name__ == "__main__":
