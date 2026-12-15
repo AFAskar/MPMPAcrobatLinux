@@ -30,20 +30,23 @@ def _finite_float(value: str) -> float:
     return parsed
 
 
-def _compute_phase_metric(samples: list[float], metric: str) -> float:
+def _compute_phase_metric_decimal(samples: list[Decimal], metric: str) -> tuple[Decimal, Decimal]:
+    """Return (numerator, denominator) exact Decimal pair for the metric."""
     ordered = sorted(samples)
     n = len(ordered)
     if metric == "min_ms":
-        return ordered[0]
+        return ordered[0], Decimal(1)
     if metric == "max_ms":
-        return ordered[-1]
+        return ordered[-1], Decimal(1)
     if metric == "median_ms":
-        return ordered[n // 2] if n % 2 == 1 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+        if n % 2 == 1:
+            return ordered[n // 2], Decimal(1)
+        return ordered[n // 2 - 1] + ordered[n // 2], Decimal(2)
     if metric == "mean_ms":
-        return sum(ordered) / n
+        return sum(ordered, Decimal(0)), Decimal(n)
     if metric == "p95_ms":
         idx = min(max(math.ceil(n * 0.95) - 1, 0), n - 1)
-        return ordered[idx]
+        return ordered[idx], Decimal(1)
     raise ValueError(f"Unsupported metric '{metric}'")
 
 
@@ -205,7 +208,7 @@ def compare_reports(
         order = raw_order if raw_order is not None else list(b_phases.keys())
         rows: list[dict[str, Any]] = []
         for phase in order:
-            computed_vals: dict[str, float] = {}
+            computed_rats: dict[str, tuple[Decimal, Decimal]] = {}
             for side_name, phase_map in (("Baseline", b_phases), ("Candidate", c_phases)):
                 samples = phase_map[phase].get("samples_ms")
                 if not isinstance(samples, list) or len(samples) != b_iters:
@@ -218,26 +221,32 @@ def compare_reports(
                     _strict_finite_number(sample, f"{side_name} '{fixture}' phase '{phase}' sample")
                     for sample in samples
                 ]
+                dec_samples = [Decimal(str(s)) for s in numeric_samples]
                 reported = _strict_finite_number(
                     phase_map[phase].get(metric),
                     f"{side_name} '{fixture}' phase '{phase}' {metric}",
                 )
-                computed = _compute_phase_metric(numeric_samples, metric)
+                num, den = _compute_phase_metric_decimal(dec_samples, metric)
+                computed = float(num / den)
                 if not math.isclose(computed, reported, rel_tol=1e-9, abs_tol=1e-9):
                     raise ValueError(
                         f"Contradictory {side_name.lower()} aggregate for '{fixture}' phase '{phase}' "
                         f"{metric}: reported={reported}, computed_from_samples={computed}"
                     )
-                computed_vals[side_name] = computed
-            b_val = computed_vals["Baseline"]
-            c_val = computed_vals["Candidate"]
+                computed_rats[side_name] = (num, den)
+            b_num, b_den = computed_rats["Baseline"]
+            c_num, c_den = computed_rats["Candidate"]
+            b_val = float(b_num / b_den)
+            c_val = float(c_num / c_den)
             zero_baseline_regression = False
-            if b_val > 0.0:
-                b_dec = Decimal(str(b_val))
-                c_dec = Decimal(str(c_val))
-                improvement_pct_exact: float | None = float((b_dec - c_dec) / b_dec * Decimal(100))
-                speedup = b_val / c_val if c_val > 0.0 else float("inf")
-            elif c_val == 0.0:
+            if b_num > 0:
+                # Exact rational improvement: (b_num/b_den - c_num/c_den) / (b_num/b_den) * 100
+                # Since b_den == c_den for matching iteration counts, this simplifies to (b_num - c_num) / b_num * 100.
+                improvement_pct_exact: float | None = float(
+                    (b_num * c_den - c_num * b_den) * Decimal(100) / (b_num * c_den)
+                )
+                speedup = b_val / c_val if c_num > 0 else float("inf")
+            elif c_num == 0:
                 improvement_pct_exact = 0.0
                 speedup = 1.0
             else:
@@ -251,6 +260,10 @@ def compare_reports(
                     "candidate_ms": round(c_val, 3),
                     "baseline_ms_exact": b_val,
                     "candidate_ms_exact": c_val,
+                    "baseline_num": str(b_num),
+                    "baseline_den": str(b_den),
+                    "candidate_num": str(c_num),
+                    "candidate_den": str(c_den),
                     "delta_ms": round(c_val - b_val, 3),
                     "improvement_pct": round(improvement_pct_exact, 2)
                     if improvement_pct_exact is not None
@@ -408,12 +421,14 @@ def cmd_run(args: argparse.Namespace) -> int:
 def _meets_min_improvement(row: dict[str, Any], min_improvement_pct: float) -> bool:
     if row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
         return False
-    b_dec = Decimal(str(row["baseline_ms_exact"]))
-    c_dec = Decimal(str(row["candidate_ms_exact"]))
+    b_num = Decimal(row["baseline_num"])
+    b_den = Decimal(row["baseline_den"])
+    c_num = Decimal(row["candidate_num"])
+    c_den = Decimal(row["candidate_den"])
     threshold_dec = Decimal(str(min_improvement_pct))
-    if b_dec == 0:
+    if b_num == 0:
         return Decimal(0) >= threshold_dec
-    return Decimal(100) * (b_dec - c_dec) >= threshold_dec * b_dec
+    return Decimal(100) * (b_num * c_den - c_num * b_den) >= threshold_dec * (b_num * c_den)
 
 
 def cmd_compare(args: argparse.Namespace) -> int:

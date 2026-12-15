@@ -384,6 +384,35 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(three_iter_cand, str_samples)
 
+    def test_exact_80pct_gate_for_even_median_and_mean(self) -> None:
+        # Even-count median: [0.6, 0.7] -> 0.65 vs [0.12, 0.14] -> 0.13 (exact 80%)
+        even_base = _make_report("2014", {"total_workflow": 0.65}, iterations=2)
+        even_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.6, 0.7]
+        even_cand = _make_report("2014", {"total_workflow": 0.13}, iterations=2)
+        even_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.12, 0.14]
+
+        # Mean: [0.1, 0.2, 0.3] -> 0.2 vs [0.02, 0.04, 0.06] -> 0.04 (exact 80%)
+        mean_base = _make_report("2014", {"total_workflow": 0.2}, iterations=3)
+        mean_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.1, 0.2, 0.3]
+        mean_cand = _make_report("2014", {"total_workflow": 0.04}, iterations=3)
+        mean_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.02, 0.04, 0.06]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eb, ec = Path(tmp) / "eb.json", Path(tmp) / "ec.json"
+            mb, mc = Path(tmp) / "mb.json", Path(tmp) / "mc.json"
+            eb.write_text(json.dumps(even_base), encoding="utf-8")
+            ec.write_text(json.dumps(even_cand), encoding="utf-8")
+            mb.write_text(json.dumps(mean_base), encoding="utf-8")
+            mc.write_text(json.dumps(mean_cand), encoding="utf-8")
+            self.assertEqual(
+                perf.main(["compare", str(eb), str(ec), "--metric", "median_ms", "--min-improvement-pct", "80"]),
+                0,
+            )
+            self.assertEqual(
+                perf.main(["compare", str(mb), str(mc), "--metric", "mean_ms", "--min-improvement-pct", "80"]),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

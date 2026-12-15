@@ -295,6 +295,7 @@ const RESERVED_SNAPSHOT_KEYS: &[&str] = &[
     "__order",
     "__structure",
     "__bookmarks",
+    "__iconAssets",
     "__fields",
     "__dirty",
     "__removed",
@@ -3042,11 +3043,36 @@ mod tests {
             "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
             "P" => page, "F" => 4,
         });
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", vec![f_order.into(), f_struct.into()]);
+        let f_icons = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("__iconAssets"),
+            "V" => Object::string_literal("init-icons"),
+            "Rect" => vec![10.into(), 640.into(), 120.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        let f_fields = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("__fields"),
+            "V" => Object::string_literal("init-fields"),
+            "Rect" => vec![10.into(), 610.into(), 120.into(), 630.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![
+                f_order.into(),
+                f_struct.into(),
+                f_icons.into(),
+                f_fields.into(),
+            ],
+        );
         let form = doc.add_object(dictionary! {
-            "Fields" => vec![f_order.into(), f_struct.into()],
+            "Fields" => vec![
+                f_order.into(),
+                f_struct.into(),
+                f_icons.into(),
+                f_fields.into(),
+            ],
         });
         let root = doc.add_object(dictionary! {
             "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
@@ -3065,6 +3091,9 @@ mod tests {
         rt.user_edit("__order", &json!("edited-order")).unwrap();
         rt.user_edit("__structure", &json!("edited-struct"))
             .unwrap();
+        rt.user_edit("__iconAssets", &json!("edited-icons"))
+            .unwrap();
+        rt.user_edit("__fields", &json!("edited-fields")).unwrap();
         let snap = rt.snapshot().unwrap();
         assert!(snap["__order"].is_array());
         assert!(snap["__structure"].is_array());
@@ -3072,6 +3101,37 @@ mod tests {
         assert_eq!(
             snap["__fields"]["__structure"]["value"],
             json!("edited-struct")
+        );
+        assert_eq!(
+            snap["__fields"]["__iconAssets"]["value"],
+            json!("edited-icons")
+        );
+        assert_eq!(
+            snap["__fields"]["__fields"]["value"],
+            json!("edited-fields")
+        );
+        // Full JS snapshot (used by printing) must apply identical reserved-key isolation.
+        let full_js_snap: Value =
+            serde_json::from_str(&rt.raw("__host.snapshot()").unwrap()).unwrap();
+        assert!(full_js_snap["__order"].is_array());
+        assert!(full_js_snap["__structure"].is_array());
+        assert_eq!(
+            full_js_snap["__fields"]["__structure"]["value"],
+            json!("edited-struct")
+        );
+        assert_eq!(
+            full_js_snap["__fields"]["__fields"]["value"],
+            json!("edited-fields")
+        );
+        let print_bytes = pdf.project(&full_js_snap).unwrap();
+        let reopened_print = Pdf::open_bytes(dir.join("print.pdf"), &print_bytes).unwrap();
+        assert_eq!(
+            reopened_print.fields["__structure"].value,
+            json!("edited-struct")
+        );
+        assert_eq!(
+            reopened_print.fields["__fields"].value,
+            json!("edited-fields")
         );
 
         let inc_bytes = pdf.project(&snap).unwrap();
@@ -3081,6 +3141,14 @@ mod tests {
             reopened_inc.fields["__structure"].value,
             json!("edited-struct")
         );
+        assert_eq!(
+            reopened_inc.fields["__iconAssets"].value,
+            json!("edited-icons")
+        );
+        assert_eq!(
+            reopened_inc.fields["__fields"].value,
+            json!("edited-fields")
+        );
 
         pdf.save_new(&snap, &saved).unwrap();
         let reopened_full = Pdf::open(&saved).unwrap();
@@ -3088,6 +3156,14 @@ mod tests {
         assert_eq!(
             reopened_full.fields["__structure"].value,
             json!("edited-struct")
+        );
+        assert_eq!(
+            reopened_full.fields["__iconAssets"].value,
+            json!("edited-icons")
+        );
+        assert_eq!(
+            reopened_full.fields["__fields"].value,
+            json!("edited-fields")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
