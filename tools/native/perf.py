@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Reproducible performance testing apparatus for mpmb-reader.
+
+Runs phase-level benchmarks against local MPMB fixtures (2014/2024) or a
+deterministic synthetic PDF, stores reports under gitignored output/testing/,
+and compares baseline vs candidate runs with regression/target gating.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARY_NAME = "mpmb-reader.exe" if sys.platform == "win32" else "mpmb-reader"
+
+
+def resolve_fixture_pdf(fixture: str, root: Path = ROOT) -> Path:
+    fixtures_path = root / "docs" / "fixtures.json"
+    entries = json.loads(fixtures_path.read_text(encoding="utf-8"))
+    tag = f"_{fixture}_"
+    match = next((item for item in entries if tag in item["file"]), None)
+    if match is None:
+        raise ValueError(f"Unknown fixture '{fixture}' in {fixtures_path}")
+    pdf_path = root / "Testing" / match["file"]
+    if not pdf_path.exists():
+        raise FileNotFoundError(
+            f"Fixture PDF not found at {pdf_path}. Paid MPMB PDFs stay local and gitignored; "
+            "use --fixture synthetic for CI or machines without local fixtures."
+        )
+    actual_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    if actual_sha != match["sha256"]:
+        raise ValueError(
+            f"Fixture integrity mismatch for {pdf_path}: got {actual_sha}, expected {match['sha256']}"
+        )
+    return pdf_path
+
+
+def git_rev(root: Path = ROOT) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        return proc.stdout.strip()
+    except Exception:
+        return "unknown"
+
+
+def _write_exclusive(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    metric: str = "median_ms",
+) -> dict[str, Any]:
+    """Compare two benchmark suite reports (multi-fixture or single-fixture)."""
+    base_cases = _extract_cases(baseline)
+    cand_cases = _extract_cases(candidate)
+    if not base_cases:
+        raise ValueError("Baseline report contains no fixtures")
+    missing_fixtures = [name for name in base_cases if name not in cand_cases]
+    extra_fixtures = [name for name in cand_cases if name not in base_cases]
+    if missing_fixtures or extra_fixtures:
+        raise ValueError(
+            f"Fixture set mismatch: missing={missing_fixtures}, extra={extra_fixtures}"
+        )
+    shared_fixtures = list(base_cases.keys())
+
+    fixture_diffs: dict[str, Any] = {}
+    for fixture in shared_fixtures:
+        b_report = base_cases[fixture]
+        c_report = cand_cases[fixture]
+        if b_report.get("passed") is not True or c_report.get("passed") is not True:
+            raise ValueError(
+                f"Cannot compare failed benchmark report for '{fixture}': "
+                f"baseline.passed={b_report.get('passed')}, candidate.passed={c_report.get('passed')}"
+            )
+        b_sha = b_report.get("fixture_sha256")
+        c_sha = c_report.get("fixture_sha256")
+        if not isinstance(b_sha, str) or not b_sha or not isinstance(c_sha, str) or not c_sha:
+            raise ValueError(f"Missing mandatory fixture_sha256 metadata for '{fixture}'")
+        if b_sha != c_sha:
+            raise ValueError(
+                f"Incomparable fixture_sha256 for '{fixture}': baseline={b_sha}, candidate={c_sha}"
+            )
+        if bool(b_report.get("skip_render", False)) != bool(c_report.get("skip_render", False)):
+            raise ValueError(
+                f"Incomparable skip_render setting for '{fixture}': "
+                f"baseline={b_report.get('skip_render')}, candidate={c_report.get('skip_render')}"
+            )
+        b_phases = b_report["phases"]
+        c_phases = c_report["phases"]
+        order = b_report.get("phase_order") or list(b_phases.keys())
+        if not order:
+            raise ValueError(f"Empty phase list for '{fixture}'")
+        missing_in_base = [p for p in order if p not in b_phases]
+        missing_in_cand = [p for p in order if p not in c_phases]
+        extra_in_cand = [p for p in c_phases if p not in b_phases]
+        if missing_in_base or missing_in_cand or extra_in_cand:
+            raise ValueError(
+                f"Phase set mismatch for '{fixture}': missing_in_base={missing_in_base}, "
+                f"missing_in_cand={missing_in_cand}, extra_in_cand={extra_in_cand}"
+            )
+        rows: list[dict[str, Any]] = []
+        for phase in order:
+            b_val = float(b_phases[phase][metric])
+            c_val = float(c_phases[phase][metric])
+            if not math.isfinite(b_val) or not math.isfinite(c_val) or b_val < 0.0 or c_val < 0.0:
+                raise ValueError(
+                    f"Non-finite or negative measurement for '{fixture}' phase '{phase}': "
+                    f"baseline={b_val}, candidate={c_val}"
+                )
+            if b_val > 0.0:
+                improvement_pct_exact = (b_val - c_val) / b_val * 100.0
+                speedup = b_val / c_val if c_val > 0.0 else float("inf")
+            elif c_val == 0.0:
+                improvement_pct_exact = 0.0
+                speedup = 1.0
+            else:
+                improvement_pct_exact = -float("inf")
+                speedup = 0.0
+            rows.append(
+                {
+                    "phase": phase,
+                    "baseline_ms": round(b_val, 3),
+                    "candidate_ms": round(c_val, 3),
+                    "delta_ms": round(c_val - b_val, 3),
+                    "improvement_pct": round(improvement_pct_exact, 2)
+                    if math.isfinite(improvement_pct_exact)
+                    else None,
+                    "improvement_pct_exact": improvement_pct_exact,
+                    "speedup": round(speedup, 2) if math.isfinite(speedup) else None,
+                }
+            )
+        fixture_diffs[fixture] = {
+            "metric": metric,
+            "rows": rows,
+        }
+
+    return {
+        "metric": metric,
+        "fixtures": fixture_diffs,
+    }
+
+
+def _extract_cases(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if "cases" in report and isinstance(report["cases"], dict):
+        return report["cases"]
+    if "phases" in report and "fixture_label" in report:
+        return {str(report["fixture_label"]): report}
+    raise ValueError("Unrecognized benchmark report JSON structure")
+
+
+def format_run_table(suite_report: dict[str, Any], metric: str = "median_ms") -> str:
+    lines: list[str] = []
+    for fixture, case in suite_report["cases"].items():
+        lines.append(
+            f"=== Fixture: {fixture} ({case['field_count']} fields, "
+            f"{case['calculation_count']} calcs, {case['iterations']} iters, {case['warmup']} warmup) ==="
+        )
+        lines.append(f"{'Phase':<20} {'Min (ms)':>10} {'Median (ms)':>12} {'Mean (ms)':>11} {'P95 (ms)':>10}")
+        lines.append("-" * 67)
+        order = case.get("phase_order") or list(case["phases"].keys())
+        for phase in order:
+            if phase not in case["phases"]:
+                continue
+            s = case["phases"][phase]
+            lines.append(
+                f"{phase:<20} {s['min_ms']:>10.2f} {s['median_ms']:>12.2f} {s['mean_ms']:>11.2f} {s['p95_ms']:>10.2f}"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def format_comparison_table(diff: dict[str, Any]) -> str:
+    lines: list[str] = []
+    for fixture, info in diff["fixtures"].items():
+        lines.append(f"=== Comparison: {fixture} (metric: {info['metric']}) ===")
+        lines.append(
+            f"{'Phase':<20} {'Baseline (ms)':>14} {'Candidate (ms)':>15} {'Saved (%)':>11} {'Speedup':>9}"
+        )
+        lines.append("-" * 73)
+        for row in info["rows"]:
+            sp = f"{row['speedup']:.2f}x" if row["speedup"] is not None else "inf"
+            pct = (
+                f"{row['improvement_pct']:>+10.2f}%"
+                if row["improvement_pct"] is not None
+                else f"{'-inf%':>11}"
+            )
+            lines.append(
+                f"{row['phase']:<20} {row['baseline_ms']:>14.2f} {row['candidate_ms']:>15.2f} "
+                f"{pct} {sp:>9}"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    binary = args.binary.resolve()
+    if not binary.exists():
+        raise FileNotFoundError(
+            f"Binary not found at {binary}. Build first with: cargo build --release --locked"
+        )
+    fixtures = args.fixture or ["synthetic"]
+    run_dir = ROOT / "output" / "testing" / f"perf-{time.time_ns()}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    save_dir = run_dir / "saves"
+    save_dir.mkdir(parents=True, exist_ok=True)
+    input_dir = run_dir / "inputs"
+    input_dir.mkdir(parents=True, exist_ok=True)
+
+    cases: dict[str, Any] = {}
+    for fixture in fixtures:
+        out_json = run_dir / f"{fixture}-report.json"
+        log_path = run_dir / f"{fixture}.log"
+        cmd = [str(binary), "bench"]
+        if fixture == "synthetic":
+            cmd.append("--synthetic")
+        else:
+            pdf_path = resolve_fixture_pdf(fixture)
+            # Always run against a unique disposable copy so originals under Testing/ are untouched.
+            staged_pdf = input_dir / f"{fixture}-{pdf_path.name}"
+            shutil.copy2(pdf_path, staged_pdf)
+            cmd.append(str(staged_pdf))
+        cmd.extend(
+            [
+                "--fixture-label",
+                fixture,
+                "--iterations",
+                str(args.iterations),
+                "--warmup",
+                str(args.warmup),
+                "--save-dir",
+                str(save_dir),
+                "--output",
+                str(out_json),
+            ]
+        )
+        if args.skip_render:
+            cmd.append("--skip-render")
+
+        with log_path.open("w", encoding="utf-8") as log_file:
+            proc = subprocess.run(
+                cmd,
+                cwd=ROOT,
+                stdout=log_file,
+                stderr=log_file,
+                timeout=args.timeout,
+            )
+        if proc.returncode != 0 or not out_json.exists():
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise RuntimeError(
+                f"Benchmark failed for fixture '{fixture}' (rc={proc.returncode}). Log tail:\n{tail}"
+            )
+        case_report = json.loads(out_json.read_text(encoding="utf-8"))
+        if not case_report.get("passed"):
+            raise RuntimeError(f"Benchmark reported passed=false for fixture '{fixture}'")
+        cases[fixture] = case_report
+
+    suite_report = {
+        "schema_version": 1,
+        "git_rev": git_rev(),
+        "binary": str(binary),
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "timestamp_ns": time.time_ns(),
+        "directory": str(run_dir),
+        "cases": cases,
+    }
+    summary_path = run_dir / "summary.json"
+    summary_text = json.dumps(suite_report, indent=2)
+    summary_path.write_text(summary_text, encoding="utf-8")
+    if args.save_baseline:
+        _write_exclusive(args.save_baseline, summary_text)
+
+    print(format_run_table(suite_report))
+    print(f"Report: {summary_path}")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
+    diff = compare_reports(baseline, candidate, metric=args.metric)
+    print(format_comparison_table(diff))
+    if args.json_out:
+        _write_exclusive(args.json_out, json.dumps(diff, indent=2))
+
+    failures: list[str] = []
+    if args.min_improvement_pct is not None:
+        target_phase = args.gate_phase
+        for fixture, info in diff["fixtures"].items():
+            row = next((r for r in info["rows"] if r["phase"] == target_phase), None)
+            if row is None:
+                failures.append(f"{fixture}: missing phase '{target_phase}'")
+            elif row["improvement_pct_exact"] < args.min_improvement_pct:
+                failures.append(
+                    f"{fixture} {target_phase}: {row['improvement_pct_exact']:.4f}% < target {args.min_improvement_pct:.2f}%"
+                )
+    if args.max_regression_pct is not None:
+        for fixture, info in diff["fixtures"].items():
+            for row in info["rows"]:
+                if row["improvement_pct_exact"] < -args.max_regression_pct:
+                    failures.append(
+                        f"{fixture} {row['phase']}: regressed by {-row['improvement_pct_exact']:.4f}% "
+                        f"(limit {args.max_regression_pct:.2f}%)"
+                    )
+    if failures:
+        print("\nGATE FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run benchmarks and write a JSON report")
+    run_p.add_argument(
+        "--fixture",
+        choices=["2014", "2024", "synthetic"],
+        action="append",
+        help="Fixture to benchmark (repeat for multiple; defaults to synthetic)",
+    )
+    run_p.add_argument(
+        "--binary",
+        type=Path,
+        default=ROOT / "target" / "release" / BINARY_NAME,
+        help=f"Path to mpmb-reader binary (default: target/release/{BINARY_NAME})",
+    )
+    run_p.add_argument("--iterations", type=int, default=3, help="Measured iterations (default: 3)")
+    run_p.add_argument("--warmup", type=int, default=1, help="Warmup iterations (default: 1)")
+    run_p.add_argument("--skip-render", action="store_true", help="Skip PDFium render phase")
+    run_p.add_argument("--timeout", type=int, default=600, help="Per-fixture timeout in seconds")
+    run_p.add_argument("--save-baseline", type=Path, help="Copy summary JSON to this path")
+    run_p.set_defaults(func=cmd_run)
+
+    cmp_p = sub.add_parser("compare", help="Compare baseline and candidate JSON reports")
+    cmp_p.add_argument("baseline", type=Path, help="Baseline summary/report JSON")
+    cmp_p.add_argument("candidate", type=Path, help="Candidate summary/report JSON")
+    cmp_p.add_argument(
+        "--metric",
+        choices=["min_ms", "median_ms", "mean_ms", "p95_ms", "max_ms"],
+        default="median_ms",
+        help="Statistic to compare (default: median_ms)",
+    )
+    cmp_p.add_argument(
+        "--gate-phase",
+        default="total_workflow",
+        help="Phase checked by --min-improvement-pct (default: total_workflow)",
+    )
+    cmp_p.add_argument(
+        "--min-improvement-pct",
+        type=float,
+        default=None,
+        help="Require at least this percent reduction on --gate-phase",
+    )
+    cmp_p.add_argument(
+        "--max-regression-pct",
+        type=float,
+        default=None,
+        help="Fail if any phase regresses by more than this percent",
+    )
+    cmp_p.add_argument("--json-out", type=Path, help="Optional path to write comparison JSON")
+    cmp_p.set_defaults(func=cmd_compare)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
