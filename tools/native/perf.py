@@ -15,11 +15,19 @@ import shutil
 import subprocess
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY_NAME = "mpmb-reader.exe" if sys.platform == "win32" else "mpmb-reader"
+
+
+def _finite_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise argparse.ArgumentTypeError(f"Expected a finite number, got {value!r}")
+    return parsed
 
 
 def resolve_fixture_pdf(fixture: str, root: Path = ROOT) -> Path:
@@ -117,20 +125,20 @@ def compare_reports(
                 f"Phase set mismatch for '{fixture}': missing_in_cand={missing_in_cand}, "
                 f"extra_in_cand={extra_in_cand}"
             )
+        for side_name, report in (("Baseline", b_report), ("Candidate", c_report)):
+            side_order = report.get("phase_order")
+            if side_order is not None:
+                if (
+                    not isinstance(side_order, list)
+                    or len(side_order) != len(b_keys)
+                    or len(set(side_order)) != len(side_order)
+                    or set(side_order) != b_keys
+                ):
+                    raise ValueError(
+                        f"{side_name} phase_order for '{fixture}' must list every phase exactly once"
+                    )
         raw_order = b_report.get("phase_order")
-        if raw_order is not None:
-            if (
-                not isinstance(raw_order, list)
-                or len(raw_order) != len(b_keys)
-                or len(set(raw_order)) != len(raw_order)
-                or set(raw_order) != b_keys
-            ):
-                raise ValueError(
-                    f"Baseline phase_order for '{fixture}' must list every baseline phase exactly once"
-                )
-            order = raw_order
-        else:
-            order = list(b_phases.keys())
+        order = raw_order if raw_order is not None else list(b_phases.keys())
         rows: list[dict[str, Any]] = []
         for phase in order:
             b_val = float(b_phases[phase][metric])
@@ -142,7 +150,9 @@ def compare_reports(
                 )
             zero_baseline_regression = False
             if b_val > 0.0:
-                improvement_pct_exact: float | None = (b_val - c_val) / b_val * 100.0
+                b_dec = Decimal(str(b_val))
+                c_dec = Decimal(str(c_val))
+                improvement_pct_exact: float | None = float((b_dec - c_dec) / b_dec * Decimal(100))
                 speedup = b_val / c_val if c_val > 0.0 else float("inf")
             elif c_val == 0.0:
                 improvement_pct_exact = 0.0
@@ -156,6 +166,8 @@ def compare_reports(
                     "phase": phase,
                     "baseline_ms": round(b_val, 3),
                     "candidate_ms": round(c_val, 3),
+                    "baseline_ms_exact": b_val,
+                    "candidate_ms_exact": c_val,
                     "delta_ms": round(c_val - b_val, 3),
                     "improvement_pct": round(improvement_pct_exact, 2)
                     if improvement_pct_exact is not None
@@ -310,7 +322,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _meets_min_improvement(row: dict[str, Any], min_improvement_pct: float) -> bool:
+    if row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
+        return False
+    b_dec = Decimal(str(row["baseline_ms_exact"]))
+    c_dec = Decimal(str(row["candidate_ms_exact"]))
+    threshold_dec = Decimal(str(min_improvement_pct))
+    if b_dec == 0:
+        return Decimal(0) >= threshold_dec
+    return Decimal(100) * (b_dec - c_dec) >= threshold_dec * b_dec
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
+    if args.min_improvement_pct is not None and not math.isfinite(args.min_improvement_pct):
+        raise ValueError(f"--min-improvement-pct must be finite, got {args.min_improvement_pct!r}")
+    if args.max_regression_pct is not None and not math.isfinite(args.max_regression_pct):
+        raise ValueError(f"--max-regression-pct must be finite, got {args.max_regression_pct!r}")
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
     diff = compare_reports(baseline, candidate, metric=args.metric)
@@ -330,7 +357,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     f"{fixture} {target_phase}: zero baseline regressed to {row['candidate_ms']:.3f} ms "
                     f"(< target {args.min_improvement_pct:.2f}%)"
                 )
-            elif row["improvement_pct_exact"] < args.min_improvement_pct:
+            elif not _meets_min_improvement(row, args.min_improvement_pct):
                 failures.append(
                     f"{fixture} {target_phase}: {row['improvement_pct_exact']:.4f}% < target {args.min_improvement_pct:.2f}%"
                 )
@@ -342,7 +369,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                         f"{fixture} {row['phase']}: regressed from 0.000 ms to {row['candidate_ms']:.3f} ms "
                         f"(limit {args.max_regression_pct:.2f}%)"
                     )
-                elif row["improvement_pct_exact"] < -args.max_regression_pct:
+                elif not _meets_min_improvement(row, -args.max_regression_pct):
                     failures.append(
                         f"{fixture} {row['phase']}: regressed by {-row['improvement_pct_exact']:.4f}% "
                         f"(limit {args.max_regression_pct:.2f}%)"
@@ -395,13 +422,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmp_p.add_argument(
         "--min-improvement-pct",
-        type=float,
+        type=_finite_float,
         default=None,
         help="Require at least this percent reduction on --gate-phase",
     )
     cmp_p.add_argument(
         "--max-regression-pct",
-        type=float,
+        type=_finite_float,
         default=None,
         help="Fail if any phase regresses by more than this percent",
     )

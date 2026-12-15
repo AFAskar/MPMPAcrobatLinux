@@ -252,9 +252,10 @@ var __host = (function () {
     }
     const initialStyle=(x.rich_metadata&&x.rich_metadata.defaultStyle)||{alignment:align,fontFamily:[xTextFont],fontStretch:'normal',fontStyle:'normal',fontWeight:400,textColor:['RGB',0,0,0],textSize:x.text_size};
     const f=Object.create(FieldProto);
-    f.name=n;f._raw=x.value;f.defaultValue=x.default_value===undefined?'':x.default_value;f._userName=x.user_name||'';f._submitName=x.submit_name||'';
+    Object.defineProperty(f,'name',{value:n,enumerable:true,writable:false,configurable:false});
+    f._raw=x.value;f.defaultValue=x.default_value===undefined?'':x.default_value;f._userName=x.user_name||'';f._submitName=x.submit_name||'';
     f._kind=xKind;f._exportFlags=xFlags;
-    f.type=xKind==='Tx'?'text':xKind==='Ch'?(xFlags&131072?'combobox':'listbox'):(xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox');
+    f.type=xKind==='Tx'?'text':xKind==='Ch'?(xFlags&131072?'combobox':'listbox'):xKind==='Btn'?(xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox'):undefined;
     f._readonly=!!(xFlags&1);f._fallbackDisplay=x.display;f._textSize=x.text_size;f._textFont=xTextFont;f._xTextFont=xTextFont;
     f._xCaption=xCaption;f._xIconKey=xIconKey;f._multiline=!!(xFlags&4096);f._richText=xKind==='Tx'&&!!(xFlags&33554432);
     f._alignment=align;f._lineWidth=x.line_width===undefined?1:x.line_width;f._borderStyle=x.border_style||'solid';

@@ -2764,4 +2764,89 @@ mod tests {
         assert_eq!(snap["Group.A"]["actions"]["V"], json!("event.rc = true;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn signature_field_activation_and_immutable_field_name_roundtrip_through_save() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let sig_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig",
+            "T" => Object::string_literal("SignHere"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let text_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("A"),
+            "V" => Object::string_literal("initial"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![sig_field.into(), text_field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![sig_field.into(), text_field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-sig-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let res_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    var sig = getField('SignHere');
+                    __host.activate('SignHere', 0);
+                    var a = getField('A');
+                    var strictThrew = false;
+                    try { a.name = 'B'; } catch (e) { strictThrew = true; }
+                    (0, eval)("var a2 = getField('A'); a2.name = 'B'; a2.value = 'edited';");
+                    return JSON.stringify({
+                        sigType: typeof sig.type,
+                        sigValue: sig.valueAsString,
+                        strictThrew: strictThrew,
+                        aName: a.name,
+                        aValue: a.valueAsString
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["sigType"], json!("undefined"));
+        assert_eq!(res["sigValue"], json!(""));
+        assert_eq!(res["strictThrew"], json!(true));
+        assert_eq!(res["aName"], json!("A"));
+        assert_eq!(res["aValue"], json!("edited"));
+
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["SignHere"]["value"], json!(""));
+        assert_eq!(snap["A"]["value"], json!("edited"));
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened.fields["SignHere"].value, json!(""));
+        assert_eq!(reopened.fields["A"].value, json!("edited"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

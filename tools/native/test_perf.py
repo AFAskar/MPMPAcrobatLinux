@@ -279,6 +279,34 @@ class PerfApparatusTests(unittest.TestCase):
                 perf._write_exclusive(existing, "{}")
             self.assertEqual(existing.read_text(encoding="utf-8"), "protected")
 
+    def test_exact_boundary_regression_and_nonfinite_thresholds(self) -> None:
+        base = _make_report("2014", {"edit_calculate": 1.0, "total_workflow": 100.0})
+        cand_exact_5pct = _make_report("2014", {"edit_calculate": 1.05, "total_workflow": 100.0})
+        cand_over_5pct = _make_report("2014", {"edit_calculate": 1.051, "total_workflow": 100.0})
+        with tempfile.TemporaryDirectory() as tmp:
+            p_base = Path(tmp) / "base.json"
+            p_exact = Path(tmp) / "exact.json"
+            p_over = Path(tmp) / "over.json"
+            p_base.write_text(json.dumps(base), encoding="utf-8")
+            p_exact.write_text(json.dumps(cand_exact_5pct), encoding="utf-8")
+            p_over.write_text(json.dumps(cand_over_5pct), encoding="utf-8")
+            # 1.000 -> 1.050 ms is exactly 5.0% regression and must pass --max-regression-pct 5
+            self.assertEqual(
+                perf.main(["compare", str(p_base), str(p_exact), "--max-regression-pct", "5"]),
+                0,
+            )
+            # 1.000 -> 1.051 ms exceeds 5.0% regression and must fail
+            self.assertEqual(
+                perf.main(["compare", str(p_base), str(p_over), "--max-regression-pct", "5"]),
+                1,
+            )
+            # Non-finite thresholds must be rejected by argument parsing
+            for bad_val in ("nan", "inf", "-inf"):
+                for flag in ("--min-improvement-pct", "--max-regression-pct"):
+                    with self.assertRaises(SystemExit) as ctx:
+                        perf.main(["compare", str(p_base), str(p_over), flag, bad_val])
+                    self.assertNotEqual(ctx.exception.code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
