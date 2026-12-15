@@ -2742,6 +2742,18 @@ mod tests {
             "Rect" => vec![10.into(), 570.into(), 120.into(), 590.into()],
             "P" => page, "F" => 4,
         });
+        let btn_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn", "Ff" => 65536,
+            "T" => Object::string_literal("Btns.A"),
+            "Rect" => vec![10.into(), 530.into(), 60.into(), 550.into()],
+            "P" => page, "F" => 4,
+        });
+        let btn_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn", "Ff" => 65536,
+            "T" => Object::string_literal("Btns.B"),
+            "Rect" => vec![70.into(), 530.into(), 120.into(), 550.into()],
+            "P" => page, "F" => 4,
+        });
         doc.get_dictionary_mut(page).unwrap().set(
             "Annots",
             vec![
@@ -2751,6 +2763,8 @@ mod tests {
                 box_b.into(),
                 list_a.into(),
                 list_b.into(),
+                btn_a.into(),
+                btn_b.into(),
             ],
         );
         let form = doc.add_object(dictionary! {
@@ -2761,6 +2775,8 @@ mod tests {
                 box_b.into(),
                 list_a.into(),
                 list_b.into(),
+                btn_a.into(),
+                btn_b.into(),
             ],
         });
         let root = doc.add_object(dictionary! {
@@ -2791,6 +2807,9 @@ mod tests {
                     var clearedA = getField('Lists.A').numItems;
                     var clearedB = getField('Lists.B').numItems;
                     getField('Lists').setItems(['new']);
+                    var icon = getField('Btns.A').buttonGetIcon(0);
+                    getField('Btns').buttonSetCaption('Update');
+                    getField('Btns').buttonSetIcon(icon);
                     return JSON.stringify({
                         a: getField('Group.A').value,
                         b: getField('Group.B').value,
@@ -2800,7 +2819,10 @@ mod tests {
                         clearedA: clearedA,
                         clearedB: clearedB,
                         listA: getField('Lists.A').items,
-                        listB: getField('Lists.B').items
+                        listB: getField('Lists.B').items,
+                        capA: getField('Btns.A').buttonGetCaption(0),
+                        capB: getField('Btns.B').buttonGetCaption(0),
+                        iconB: getField('Btns.B').buttonGetIcon(0).field
                     });
                 })()
                 "#,
@@ -2816,6 +2838,9 @@ mod tests {
         assert_eq!(ok["clearedB"], json!(0));
         assert_eq!(ok["listA"], json!(["new"]));
         assert_eq!(ok["listB"], json!(["new"]));
+        assert_eq!(ok["capA"], json!("Update"));
+        assert_eq!(ok["capB"], json!("Update"));
+        assert_eq!(ok["iconB"], json!("Btns.A"));
 
         let snap = rt.snapshot().unwrap();
         assert_eq!(snap["__order"], json!(["Group.A"]));
@@ -2824,6 +2849,10 @@ mod tests {
         assert_eq!(snap["Checks.B"]["value"], json!("Yes"));
         assert_eq!(snap["Lists.A"]["items"], json!(["new"]));
         assert_eq!(snap["Lists.B"]["items"], json!(["new"]));
+        assert_eq!(snap["Btns.A"]["caption"], json!("Update"));
+        assert_eq!(snap["Btns.B"]["caption"], json!("Update"));
+        assert_eq!(snap["Btns.A"]["icon"]["field"], json!("Btns.A"));
+        assert_eq!(snap["Btns.B"]["icon"]["field"], json!("Btns.A"));
         assert_eq!(snap["Group.A"]["actions"]["C"], json!("event.value = 3;"));
         assert_eq!(snap["Group.A"]["actions"]["V"], json!("event.rc = true;"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1394,7 +1394,8 @@ impl Pdf {
                             };
                             (w.flags & !(2 | 4 | 32)) | visibility
                         });
-                    if flags != w.flags {
+                    let flags_missing = !self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F"));
+                    if flags != w.flags || flags_missing {
                         any_widget_dirty = true;
                         break;
                     }
@@ -1603,7 +1604,8 @@ impl Pdf {
                     })
                     .unwrap_or_else(|| w.rect.clone());
                 let rect_changed = rect != w.rect;
-                let flags_changed = flags != w.flags;
+                let flags_missing = !self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F"));
+                let flags_changed = flags != w.flags || flags_missing;
                 let widget_style_changed = widget_index == 0 && (da.is_some() || alignment_changed);
                 let widget_needs_update = rect_changed
                     || flags_changed
@@ -2607,6 +2609,7 @@ impl Pdf {
         if let Some(bookmarks) = state.get("__bookmarks") {
             bookmark_tree::project(&mut doc, None, bookmarks)?;
         }
+        doc.prune_objects();
         for object in doc.objects.values_mut() {
             if let Object::Stream(stream) = object {
                 if stream.allows_compression && !stream.dict.has(b"Filter") {
@@ -3635,7 +3638,9 @@ mod action_tests {
         pdf.save_new(&cleared_state, &out_path).unwrap();
         let saved_bytes = std::fs::read(&out_path).unwrap();
         assert!(
-            !saved_bytes.windows(b"Hello".len()).any(|w| w == b"Hello"),
+            !saved_bytes
+                .windows(b"Initial".len())
+                .any(|w| w == b"Initial"),
             "persistent save_new must not retain cleared original field values in prior revisions"
         );
         // Single-selection choice edit with unchanged /Opt must clear stale /I.
@@ -3827,5 +3832,176 @@ mod action_tests {
             !child_field.actions.contains_key("V"),
             "child /AA must replace parent /AA rather than merging inherited actions"
         );
+    }
+
+    #[test]
+    fn incremental_projection_materializes_missing_widget_f_flag_for_printing() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        // Intentionally omit /F on the widget dictionary.
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("NoFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-missing-f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Pdf::open(&src).unwrap();
+        let state = json!({
+            "__structure": [],
+            "__order": [],
+            "NoFlag": {
+                "value": "Printed",
+                "formatted": "Printed",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        let projected = pdf.project(&state).unwrap();
+        let reopened = Document::load_mem(&projected).unwrap();
+        assert_eq!(
+            reopened
+                .get_dictionary(field)
+                .unwrap()
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            4,
+            "incremental projection must materialize /F 4 when omitted so printing preserves the widget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_save_prunes_indirect_cleared_values_and_superseded_appearances() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let indirect_secret = doc.add_object(Object::string_literal("INDIRECT-SECRET-7777"));
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("Secret"),
+            "V" => Object::Reference(indirect_secret),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-prune-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        // 1. Clearing an indirect /V must prune the unreachable object from saved bytes.
+        let pdf0 = Pdf::open(&src).unwrap();
+        let save1 = dir.join("save1.pdf");
+        let state1 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "",
+                "formatted": "",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf0.save_new(&state1, &save1).unwrap();
+        let bytes1 = std::fs::read(&save1).unwrap();
+        assert!(
+            !bytes1
+                .windows(b"INDIRECT-SECRET-7777".len())
+                .any(|w| w == b"INDIRECT-SECRET-7777"),
+            "cleared indirect /V must be pruned from persistent save"
+        );
+
+        // 2. Repeated edited saves must not accumulate unreachable /AP stream objects.
+        let save2 = dir.join("save2.pdf");
+        let save3 = dir.join("save3.pdf");
+        let pdf1 = Pdf::open(&save1).unwrap();
+        let state2 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "Edit Two",
+                "formatted": "Edit Two",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf1.save_new(&state2, &save2).unwrap();
+        let count2 = Document::load(&save2).unwrap().objects.len();
+
+        let pdf2 = Pdf::open(&save2).unwrap();
+        let state3 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "Edit Three",
+                "formatted": "Edit Three",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf2.save_new(&state3, &save3).unwrap();
+        let count3 = Document::load(&save3).unwrap().objects.len();
+        assert_eq!(
+            count3, count2,
+            "repeated edited saves must prune superseded appearance streams instead of growing object count"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

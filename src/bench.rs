@@ -165,10 +165,6 @@ fn ms_since(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
-}
-
 pub fn summarize_samples(samples: &[f64]) -> PhaseStats {
     assert!(!samples.is_empty(), "samples must not be empty");
     let mut sorted = samples.to_vec();
@@ -187,12 +183,12 @@ pub fn summarize_samples(samples: &[f64]) -> PhaseStats {
         .min(n - 1);
     let p95_ms = sorted[p95_idx];
     PhaseStats {
-        samples_ms: samples.iter().copied().map(round3).collect(),
-        min_ms: round3(min_ms),
-        median_ms: round3(median_ms),
-        mean_ms: round3(mean_ms),
-        p95_ms: round3(p95_ms),
-        max_ms: round3(max_ms),
+        samples_ms: samples.to_vec(),
+        min_ms,
+        median_ms,
+        mean_ms,
+        p95_ms,
+        max_ms,
     }
 }
 
@@ -946,6 +942,9 @@ mod tests {
         assert_eq!(stats.max_ms, 40.0);
         assert_eq!(stats.p95_ms, 40.0);
         assert_eq!(stats.samples_ms, vec![40.0, 10.0, 20.0, 30.0]);
+        let precise = summarize_samples(&[0.2004]);
+        assert_eq!(precise.median_ms, 0.2004);
+        assert_eq!(precise.samples_ms, vec![0.2004]);
     }
 
     #[test]
