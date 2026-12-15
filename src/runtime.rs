@@ -3167,4 +3167,57 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multiselect_without_opt_in_place_array_mutation_roundtrips_through_save() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        // Multiselect choice field (Ff=2097152) with array /V and NO /Opt.
+        let ms_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch", "Ff" => 2097152,
+            "T" => Object::string_literal("Tags"),
+            "V" => vec![Object::string_literal("A")],
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 760.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![ms_field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![ms_field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-ms-no-opt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt.raw("var f=getField('Tags'),v=f.value;v.push('B');f.value=v;''")
+            .unwrap();
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["Tags"]["value"], json!(["A", "B"]));
+
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened.fields["Tags"].value, json!(["A", "B"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

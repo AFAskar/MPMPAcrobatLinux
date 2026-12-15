@@ -22,6 +22,22 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 BINARY_NAME = "mpmb-reader.exe" if sys.platform == "win32" else "mpmb-reader"
 
+DERIVED_PHASE_COMPONENTS: dict[str, tuple[str, ...]] = {
+    "interactive_loop": ("edit_calculate", "snapshot", "project", "render_page"),
+    "total_workflow": (
+        "pdf_open",
+        "runtime_init",
+        "startup_advance",
+        "edit_simple",
+        "edit_calculate",
+        "heavy_workflow",
+        "snapshot",
+        "project",
+        "render_page",
+        "save_pdf",
+    ),
+}
+
 
 def _finite_float(value: str) -> float:
     parsed = float(value)
@@ -207,6 +223,8 @@ def compare_reports(
         raw_order = b_report.get("phase_order")
         order = raw_order if raw_order is not None else list(b_phases.keys())
         rows: list[dict[str, Any]] = []
+        side_dec_samples: dict[str, dict[str, list[Decimal]]] = {"Baseline": {}, "Candidate": {}}
+        side_ns_samples: dict[str, dict[str, list[int] | None]] = {"Baseline": {}, "Candidate": {}}
         for phase in order:
             computed_rats: dict[str, tuple[Decimal, Decimal]] = {}
             for side_name, phase_map in (("Baseline", b_phases), ("Candidate", c_phases)):
@@ -222,6 +240,7 @@ def compare_reports(
                     for sample in samples
                 ]
                 samples_ns = phase_map[phase].get("samples_ns")
+                validated_ns: list[int] | None = None
                 if samples_ns is not None:
                     if not isinstance(samples_ns, list) or len(samples_ns) != b_iters:
                         raise ValueError(
@@ -230,6 +249,7 @@ def compare_reports(
                             f"samples_ns, expected {b_iters}"
                         )
                     dec_samples: list[Decimal] = []
+                    validated_ns = []
                     for idx, ns_val in enumerate(samples_ns):
                         if isinstance(ns_val, bool) or not isinstance(ns_val, int) or ns_val < 0:
                             raise ValueError(
@@ -245,8 +265,11 @@ def compare_reports(
                                 f"samples_ns={ns_val}, samples_ms={numeric_samples[idx]}"
                             )
                         dec_samples.append(dec_ms)
+                        validated_ns.append(ns_val)
                 else:
                     dec_samples = [Decimal(str(s)) for s in numeric_samples]
+                side_dec_samples[side_name][phase] = dec_samples
+                side_ns_samples[side_name][phase] = validated_ns
                 reported = _strict_finite_number(
                     phase_map[phase].get(metric),
                     f"{side_name} '{fixture}' phase '{phase}' {metric}",
@@ -298,6 +321,34 @@ def compare_reports(
                     "speedup": round(speedup, 2) if math.isfinite(speedup) else None,
                 }
             )
+        for side_name in ("Baseline", "Candidate"):
+            dec_map = side_dec_samples[side_name]
+            ns_map = side_ns_samples[side_name]
+            for derived_phase, components in DERIVED_PHASE_COMPONENTS.items():
+                if derived_phase not in dec_map or not all(c in dec_map for c in components):
+                    continue
+                derived_ns = ns_map.get(derived_phase)
+                comp_ns = [ns_map.get(c) for c in components]
+                if derived_ns is not None and all(c is not None for c in comp_ns):
+                    for idx in range(b_iters):
+                        expected_ns = sum(c[idx] for c in comp_ns if c is not None)
+                        if derived_ns[idx] != expected_ns:
+                            raise ValueError(
+                                f"Contradictory {side_name.lower()} '{derived_phase}' sample[{idx}] "
+                                f"for '{fixture}': {derived_ns[idx]} ns != component sum {expected_ns} ns"
+                            )
+                else:
+                    for idx in range(b_iters):
+                        expected_dec = sum((dec_map[c][idx] for c in components), Decimal(0))
+                        actual_dec = dec_map[derived_phase][idx]
+                        if not math.isclose(
+                            float(actual_dec), float(expected_dec), rel_tol=1e-9, abs_tol=1e-6
+                        ):
+                            raise ValueError(
+                                f"Contradictory {side_name.lower()} '{derived_phase}' sample[{idx}] "
+                                f"for '{fixture}': {actual_dec} ms != component sum {expected_dec} ms"
+                            )
+
         fixture_diffs[fixture] = {
             "metric": metric,
             "rows": rows,

@@ -427,6 +427,30 @@ class PerfApparatusTests(unittest.TestCase):
                 0,
             )
 
+    def test_compare_rejects_contradictory_derived_workflow_totals(self) -> None:
+        components = {
+            "pdf_open": 10.0,
+            "runtime_init": 20.0,
+            "startup_advance": 5.0,
+            "edit_simple": 2.0,
+            "edit_calculate": 3.0,
+            "heavy_workflow": 10.0,
+            "snapshot": 4.0,
+            "project": 6.0,
+            "render_page": 15.0,
+            "save_pdf": 25.0,
+            "interactive_loop": 28.0,  # 3 + 4 + 6 + 15
+            "total_workflow": 100.0,   # sum of all 10 components
+        }
+        base = _make_report("2014", components, iterations=3)
+        tampered = _make_report("2014", {**components, "total_workflow": 1.0}, iterations=3)
+        with self.assertRaises(ValueError):
+            perf.compare_reports(base, tampered)
+
+        tampered_loop = _make_report("2014", {**components, "interactive_loop": 1.0}, iterations=3)
+        with self.assertRaises(ValueError):
+            perf.compare_reports(base, tampered_loop)
+
 
 if __name__ == "__main__":
     unittest.main()
