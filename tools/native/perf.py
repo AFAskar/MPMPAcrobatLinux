@@ -221,7 +221,32 @@ def compare_reports(
                     _strict_finite_number(sample, f"{side_name} '{fixture}' phase '{phase}' sample")
                     for sample in samples
                 ]
-                dec_samples = [Decimal(str(s)) for s in numeric_samples]
+                samples_ns = phase_map[phase].get("samples_ns")
+                if samples_ns is not None:
+                    if not isinstance(samples_ns, list) or len(samples_ns) != b_iters:
+                        raise ValueError(
+                            f"{side_name} phase '{phase}' for '{fixture}' has "
+                            f"{len(samples_ns) if isinstance(samples_ns, list) else type(samples_ns).__name__} "
+                            f"samples_ns, expected {b_iters}"
+                        )
+                    dec_samples: list[Decimal] = []
+                    for idx, ns_val in enumerate(samples_ns):
+                        if isinstance(ns_val, bool) or not isinstance(ns_val, int) or ns_val < 0:
+                            raise ValueError(
+                                f"Invalid samples_ns value in {side_name} '{fixture}' phase '{phase}': {ns_val!r}"
+                            )
+                        dec_ms = Decimal(ns_val) / Decimal(1_000_000)
+                        if not math.isclose(
+                            float(dec_ms), numeric_samples[idx], rel_tol=1e-9, abs_tol=1e-9
+                        ):
+                            raise ValueError(
+                                f"Contradictory samples_ns vs samples_ms in {side_name.lower()} "
+                                f"'{fixture}' phase '{phase}'[{idx}]: "
+                                f"samples_ns={ns_val}, samples_ms={numeric_samples[idx]}"
+                            )
+                        dec_samples.append(dec_ms)
+                else:
+                    dec_samples = [Decimal(str(s)) for s in numeric_samples]
                 reported = _strict_finite_number(
                     phase_map[phase].get(metric),
                     f"{side_name} '{fixture}' phase '{phase}' {metric}",

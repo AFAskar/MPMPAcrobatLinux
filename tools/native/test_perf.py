@@ -413,6 +413,20 @@ class PerfApparatusTests(unittest.TestCase):
                 0,
             )
 
+        # Integer nanosecond samples_ns avoid binary float drift (5,025,000 ns vs 1,005,000 ns = exact 80%)
+        ns_base = _make_report("2014", {"total_workflow": 5.025}, iterations=1)
+        ns_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ns"] = [5_025_000]
+        ns_cand = _make_report("2014", {"total_workflow": 1.0050000000000001}, iterations=1)
+        ns_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ns"] = [1_005_000]
+        with tempfile.TemporaryDirectory() as tmp:
+            nb, nc = Path(tmp) / "nb.json", Path(tmp) / "nc.json"
+            nb.write_text(json.dumps(ns_base), encoding="utf-8")
+            nc.write_text(json.dumps(ns_cand), encoding="utf-8")
+            self.assertEqual(
+                perf.main(["compare", str(nb), str(nc), "--metric", "median_ms", "--min-improvement-pct", "80"]),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

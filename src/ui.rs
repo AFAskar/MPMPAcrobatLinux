@@ -152,15 +152,18 @@ pub fn main() -> Result<()> {
                                 .as_object()
                                 .ok_or_else(|| anyhow::anyhow!("assert needs values"))?
                             {
-                                if state[k]["value"]
+                                let actual_val = crate::pdf::snapshot_field_state(&state, k)
+                                    .and_then(|entry| entry.get("value"))
+                                    .unwrap_or(&Value::Null);
+                                if actual_val
                                     .as_str()
                                     .map(str::to_owned)
-                                    .unwrap_or_else(|| state[k]["value"].to_string())
+                                    .unwrap_or_else(|| actual_val.to_string())
                                     != v.as_str()
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| v.to_string())
                                 {
-                                    bail!("field {k}: got {}, expected {v}", state[k]["value"])
+                                    bail!("field {k}: got {actual_val}, expected {v}")
                                 }
                             }
                             Ok(Value::Null)

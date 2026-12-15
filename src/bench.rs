@@ -29,6 +29,7 @@ const PHASE_ORDER: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseStats {
+    pub samples_ns: Vec<u64>,
     pub samples_ms: Vec<f64>,
     pub min_ms: f64,
     pub median_ms: f64,
@@ -161,29 +162,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn ms_since(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
+fn ns_since(start: Instant) -> u64 {
+    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
-pub fn summarize_samples(samples: &[f64]) -> PhaseStats {
-    assert!(!samples.is_empty(), "samples must not be empty");
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+pub fn summarize_samples_ns(samples_ns: &[u64]) -> PhaseStats {
+    assert!(!samples_ns.is_empty(), "samples must not be empty");
+    let mut sorted = samples_ns.to_vec();
+    sorted.sort_unstable();
     let n = sorted.len();
-    let min_ms = sorted[0];
-    let max_ms = sorted[n - 1];
+    let min_ms = sorted[0] as f64 / 1_000_000.0;
+    let max_ms = sorted[n - 1] as f64 / 1_000_000.0;
     let median_ms = if n % 2 == 1 {
-        sorted[n / 2]
+        sorted[n / 2] as f64 / 1_000_000.0
     } else {
-        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        (sorted[n / 2 - 1] as u128 + sorted[n / 2] as u128) as f64 / 2_000_000.0
     };
-    let mean_ms = sorted.iter().sum::<f64>() / n as f64;
+    let sum_ns: u128 = sorted.iter().map(|&v| v as u128).sum();
+    let mean_ms = sum_ns as f64 / (n as f64 * 1_000_000.0);
     let p95_idx = ((n as f64 * 0.95).ceil() as usize)
         .saturating_sub(1)
         .min(n - 1);
-    let p95_ms = sorted[p95_idx];
+    let p95_ms = sorted[p95_idx] as f64 / 1_000_000.0;
     PhaseStats {
-        samples_ms: samples.to_vec(),
+        samples_ns: samples_ns.to_vec(),
+        samples_ms: samples_ns.iter().map(|&v| v as f64 / 1_000_000.0).collect(),
         min_ms,
         median_ms,
         mean_ms,
@@ -193,10 +196,13 @@ pub fn summarize_samples(samples: &[f64]) -> PhaseStats {
 }
 
 fn assert_field_value(state: &Value, field: &str, expected: &str) -> Result<()> {
-    let actual = state[field]["value"]
+    let val = crate::pdf::snapshot_field_state(state, field)
+        .and_then(|entry| entry.get("value"))
+        .unwrap_or(&Value::Null);
+    let actual = val
         .as_str()
         .map(str::to_owned)
-        .unwrap_or_else(|| state[field]["value"].to_string());
+        .unwrap_or_else(|| val.to_string());
     if actual != expected {
         bail!(
             "benchmark assertion failed for field '{field}': got '{actual}', expected '{expected}'"
@@ -513,12 +519,12 @@ fn run_real_iteration(
     iter_tag: &str,
     skip_render: bool,
     renderer: Option<&Renderer>,
-) -> Result<(BTreeMap<String, f64>, usize, usize, usize)> {
+) -> Result<(BTreeMap<String, u64>, usize, usize, usize)> {
     let mut timings = BTreeMap::new();
 
     let t0 = Instant::now();
     let pdf = Arc::new(Pdf::open(pdf_path)?);
-    timings.insert("pdf_open".to_owned(), ms_since(t0));
+    timings.insert("pdf_open".to_owned(), ns_since(t0));
 
     let field_count = pdf.fields.len();
     let script_count = pdf.scripts.len();
@@ -544,19 +550,19 @@ fn run_real_iteration(
 
     let t0 = Instant::now();
     let runtime = Runtime::new(&pdf, dialogs, alerts, false, None, None)?;
-    timings.insert("runtime_init".to_owned(), ms_since(t0));
+    timings.insert("runtime_init".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.advance(4100)?;
-    timings.insert("startup_advance".to_owned(), ms_since(t0));
+    timings.insert("startup_advance".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.edit("PC Name", &json!("Perf Benchmark"))?;
-    timings.insert("edit_simple".to_owned(), ms_since(t0));
+    timings.insert("edit_simple".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.user_edit("Str", &json!("18"))?;
-    timings.insert("edit_calculate".to_owned(), ms_since(t0));
+    timings.insert("edit_calculate".to_owned(), ns_since(t0));
 
     // Verify edit_calculate correctness before moving on
     {
@@ -568,11 +574,11 @@ fn run_real_iteration(
     let t0 = Instant::now();
     runtime.eval("__host.invokeMenu('ClassesButton')")?;
     runtime.advance(500)?;
-    timings.insert("heavy_workflow".to_owned(), ms_since(t0));
+    timings.insert("heavy_workflow".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     let state = runtime.snapshot()?;
-    timings.insert("snapshot".to_owned(), ms_since(t0));
+    timings.insert("snapshot".to_owned(), ns_since(t0));
 
     assert_field_value(&state, "PC Name", "Perf Benchmark")?;
     assert_field_value(&state, "Str", "18")?;
@@ -584,31 +590,31 @@ fn run_real_iteration(
 
     let t0 = Instant::now();
     let projected = pdf.project(&state)?;
-    timings.insert("project".to_owned(), ms_since(t0));
+    timings.insert("project".to_owned(), ns_since(t0));
     if !projected.starts_with(b"%PDF-") {
         bail!("projected output is not a valid PDF");
     }
 
-    let render_ms = if skip_render {
-        0.0
+    let render_ns = if skip_render {
+        0u64
     } else {
         let r = renderer.context("renderer not initialized")?;
         let t0 = Instant::now();
         let (w, h, pixels) = r.render(&projected, 0, 1100)?;
-        let elapsed = ms_since(t0);
+        let elapsed = ns_since(t0);
         if w == 0 || h == 0 || pixels.len() != w * h * 4 {
             bail!("invalid rendered page dimensions {w}x{h}");
         }
         elapsed
     };
-    timings.insert("render_page".to_owned(), render_ms);
+    timings.insert("render_page".to_owned(), render_ns);
 
     let save_path = save_dir.join(format!("bench-{iter_tag}.pdf"));
     runtime.ready()?;
     let save_state = runtime.snapshot()?;
     let t0 = Instant::now();
     pdf.save_new(&save_state, &save_path)?;
-    timings.insert("save_pdf".to_owned(), ms_since(t0));
+    timings.insert("save_pdf".to_owned(), ns_since(t0));
     let meta = std::fs::metadata(&save_path)?;
     if meta.len() < 1024 {
         bail!("saved PDF unexpectedly small ({} bytes)", meta.len());
@@ -659,12 +665,12 @@ fn run_synthetic_iteration(
     iter_tag: &str,
     skip_render: bool,
     renderer: Option<&Renderer>,
-) -> Result<(BTreeMap<String, f64>, usize, usize, usize)> {
+) -> Result<(BTreeMap<String, u64>, usize, usize, usize)> {
     let mut timings = BTreeMap::new();
 
     let t0 = Instant::now();
     let pdf = Arc::new(Pdf::open(pdf_path)?);
-    timings.insert("pdf_open".to_owned(), ms_since(t0));
+    timings.insert("pdf_open".to_owned(), ns_since(t0));
 
     let field_count = pdf.fields.len();
     let script_count = pdf.scripts.len();
@@ -672,19 +678,19 @@ fn run_synthetic_iteration(
 
     let t0 = Instant::now();
     let runtime = Runtime::new(&pdf, vec![], vec![], false, None, None)?;
-    timings.insert("runtime_init".to_owned(), ms_since(t0));
+    timings.insert("runtime_init".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.advance(200)?;
-    timings.insert("startup_advance".to_owned(), ms_since(t0));
+    timings.insert("startup_advance".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.edit("PC Name", &json!("Synthetic Hero"))?;
-    timings.insert("edit_simple".to_owned(), ms_since(t0));
+    timings.insert("edit_simple".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     runtime.user_edit("Str", &json!("18"))?;
-    timings.insert("edit_calculate".to_owned(), ms_since(t0));
+    timings.insert("edit_calculate".to_owned(), ns_since(t0));
 
     {
         let check = runtime.snapshot()?;
@@ -695,11 +701,11 @@ fn run_synthetic_iteration(
 
     let t0 = Instant::now();
     runtime.eval("SyntheticRecalcBatch(5, 20); SyntheticRecalcBatch(9, 18);")?;
-    timings.insert("heavy_workflow".to_owned(), ms_since(t0));
+    timings.insert("heavy_workflow".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
     let state = runtime.snapshot()?;
-    timings.insert("snapshot".to_owned(), ms_since(t0));
+    timings.insert("snapshot".to_owned(), ns_since(t0));
 
     assert_field_value(&state, "PC Name", "Synthetic Hero")?;
     assert_field_value(&state, "Str", "18")?;
@@ -710,31 +716,31 @@ fn run_synthetic_iteration(
 
     let t0 = Instant::now();
     let projected = pdf.project(&state)?;
-    timings.insert("project".to_owned(), ms_since(t0));
+    timings.insert("project".to_owned(), ns_since(t0));
     if !projected.starts_with(b"%PDF-") {
         bail!("projected synthetic output is not a valid PDF");
     }
 
-    let render_ms = if skip_render {
-        0.0
+    let render_ns = if skip_render {
+        0u64
     } else {
         let r = renderer.context("renderer not initialized")?;
         let t0 = Instant::now();
         let (w, h, pixels) = r.render(&projected, 0, 1100)?;
-        let elapsed = ms_since(t0);
+        let elapsed = ns_since(t0);
         if w == 0 || h == 0 || pixels.len() != w * h * 4 {
             bail!("invalid rendered page dimensions {w}x{h}");
         }
         elapsed
     };
-    timings.insert("render_page".to_owned(), render_ms);
+    timings.insert("render_page".to_owned(), render_ns);
 
     let save_path = save_dir.join(format!("bench-synth-{iter_tag}.pdf"));
     runtime.ready()?;
     let save_state = runtime.snapshot()?;
     let t0 = Instant::now();
     pdf.save_new(&save_state, &save_path)?;
-    timings.insert("save_pdf".to_owned(), ms_since(t0));
+    timings.insert("save_pdf".to_owned(), ns_since(t0));
     let reopened = Pdf::open(&save_path)?;
     for (field, expected) in [
         ("PC Name", "Synthetic Hero"),
@@ -857,7 +863,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
         Some(Renderer::new()?)
     };
 
-    let mut samples: BTreeMap<String, Vec<f64>> = PHASE_ORDER
+    let mut samples: BTreeMap<String, Vec<u64>> = PHASE_ORDER
         .iter()
         .map(|k| ((*k).to_owned(), Vec::with_capacity(cfg.iterations)))
         .collect();
@@ -900,7 +906,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
 
     let phases: BTreeMap<String, PhaseStats> = samples
         .into_iter()
-        .map(|(k, v)| (k, summarize_samples(&v)))
+        .map(|(k, v)| (k, summarize_samples_ns(&v)))
         .collect();
 
     let report = BenchReport {
@@ -935,16 +941,20 @@ mod tests {
 
     #[test]
     fn summarize_samples_computes_exact_statistics() {
-        let stats = summarize_samples(&[40.0, 10.0, 20.0, 30.0]);
+        let stats = summarize_samples_ns(&[40_000_000, 10_000_000, 20_000_000, 30_000_000]);
         assert_eq!(stats.min_ms, 10.0);
         assert_eq!(stats.median_ms, 25.0);
         assert_eq!(stats.mean_ms, 25.0);
         assert_eq!(stats.max_ms, 40.0);
         assert_eq!(stats.p95_ms, 40.0);
+        assert_eq!(
+            stats.samples_ns,
+            vec![40_000_000, 10_000_000, 20_000_000, 30_000_000]
+        );
         assert_eq!(stats.samples_ms, vec![40.0, 10.0, 20.0, 30.0]);
-        let precise = summarize_samples(&[0.2004]);
-        assert_eq!(precise.median_ms, 0.2004);
-        assert_eq!(precise.samples_ms, vec![0.2004]);
+        let precise = summarize_samples_ns(&[1_005_000]);
+        assert_eq!(precise.samples_ns, vec![1_005_000]);
+        assert_eq!(precise.median_ms, 1.005);
     }
 
     #[test]
@@ -969,7 +979,7 @@ mod tests {
         for phase in PHASE_ORDER {
             assert!(timings.contains_key(*phase), "missing phase {phase}");
         }
-        assert!(timings["total_workflow"] > 0.0);
+        assert!(timings["total_workflow"] > 0);
     }
 
     #[test]

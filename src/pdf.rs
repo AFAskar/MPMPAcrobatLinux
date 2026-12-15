@@ -963,12 +963,21 @@ struct EmbeddedFont {
     font_name: String,
 }
 
-fn snapshot_field_state<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
+pub fn snapshot_field_state<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
     state
         .get("__fields")
         .and_then(Value::as_object)
         .and_then(|m| m.get(name))
         .or_else(|| state.get(name))
+}
+
+fn widget_has_integer_flags(doc: &Document, id: ObjectId) -> bool {
+    doc.get_dictionary(id)
+        .ok()
+        .and_then(|d| d.get(b"F").ok())
+        .and_then(|v| resolved(doc, v).ok())
+        .and_then(|v| v.as_i64().ok())
+        .is_some()
 }
 
 impl Pdf {
@@ -1289,7 +1298,7 @@ impl Pdf {
                     && obj.get("value") == Some(&f.value)
                     && f.widgets
                         .iter()
-                        .all(|w| self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F")))
+                        .all(|w| widget_has_integer_flags(&self.doc, w.id))
                 {
                     continue;
                 }
@@ -1415,7 +1424,7 @@ impl Pdf {
                             }
                             None => w.flags,
                         });
-                    let flags_missing = !self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F"));
+                    let flags_missing = !widget_has_integer_flags(&self.doc, w.id);
                     if flags != w.flags || flags_missing {
                         any_widget_dirty = true;
                         break;
@@ -1628,7 +1637,7 @@ impl Pdf {
                     })
                     .unwrap_or_else(|| w.rect.clone());
                 let rect_changed = rect != w.rect;
-                let flags_missing = !self.doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F"));
+                let flags_missing = !widget_has_integer_flags(&self.doc, w.id);
                 let flags_changed = flags != w.flags || flags_missing;
                 let widget_style_changed = widget_index == 0 && (da.is_some() || alignment_changed);
                 let widget_needs_update = rect_changed
@@ -2076,7 +2085,7 @@ impl Pdf {
                     && obj.get("value") == Some(&f.value)
                     && f.widgets
                         .iter()
-                        .all(|w| doc.get_dictionary(w.id).is_ok_and(|d| d.has(b"F")))
+                        .all(|w| widget_has_integer_flags(&doc, w.id))
                 {
                     continue;
                 }
@@ -3879,7 +3888,7 @@ mod action_tests {
             "Count" => 1,
         });
         doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
-        // Intentionally omit /F on the widget dictionary.
+        // Intentionally omit /F, set direct /F null, and set indirect /F -> null.
         let field = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Widget",
@@ -3889,11 +3898,41 @@ mod action_tests {
             "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
             "P" => page,
         });
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", vec![field.into()]);
+        let field_direct_null = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("DirectNullFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page,
+            "F" => Object::Null,
+        });
+        let null_obj = doc.add_object(Object::Null);
+        let field_indirect_null = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("IndirectNullFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 640.into(), 120.into(), 660.into()],
+            "P" => page,
+            "F" => Object::Reference(null_obj),
+        });
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![
+                field.into(),
+                field_direct_null.into(),
+                field_indirect_null.into(),
+            ],
+        );
         let form = doc.add_object(dictionary! {
-            "Fields" => vec![field.into()],
+            "Fields" => vec![
+                field.into(),
+                field_direct_null.into(),
+                field_indirect_null.into(),
+            ],
         });
         let root = doc.add_object(dictionary! {
             "Type" => "Catalog",
@@ -3911,39 +3950,47 @@ mod action_tests {
         let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
         let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         let snap = rt.snapshot().unwrap();
-        assert_eq!(
-            snap["NoFlag"],
-            json!({ "value": "Printed" }),
-            "untouched plain field must exercise compact Runtime snapshot path"
-        );
+        for name in ["NoFlag", "DirectNullFlag", "IndirectNullFlag"] {
+            assert_eq!(
+                snap[name],
+                json!({ "value": "Printed" }),
+                "untouched plain field {name} must exercise compact Runtime snapshot path"
+            );
+        }
         // Both incremental projection and persistent full save must materialize /F 4.
         let projected = pdf.project(&snap).unwrap();
         let reopened_inc = Document::load_mem(&projected).unwrap();
-        assert_eq!(
-            reopened_inc
-                .get_dictionary(field)
-                .unwrap()
-                .get(b"F")
-                .unwrap()
-                .as_i64()
-                .unwrap(),
-            4,
-            "incremental projection must materialize /F 4 for untouched widget omitting /F"
-        );
         let saved = dir.join("saved.pdf");
         pdf.save_new(&snap, &saved).unwrap();
         let reopened_full = Document::load(&saved).unwrap();
-        assert_eq!(
-            reopened_full
-                .get_dictionary(field)
-                .unwrap()
-                .get(b"F")
-                .unwrap()
-                .as_i64()
-                .unwrap(),
-            4,
-            "persistent full save must materialize /F 4 for untouched widget omitting /F"
-        );
+        for (label, id) in [
+            ("omitted /F", field),
+            ("direct /F null", field_direct_null),
+            ("indirect /F null", field_indirect_null),
+        ] {
+            assert_eq!(
+                reopened_inc
+                    .get_dictionary(id)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "incremental projection must materialize /F 4 for {label}"
+            );
+            assert_eq!(
+                reopened_full
+                    .get_dictionary(id)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "persistent full save must materialize /F 4 for {label}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
