@@ -83,9 +83,26 @@ unsafe extern "C" fn write_block(
     }
     1
 }
+struct RenderFns {
+    load_mem: unsafe extern "C" fn(*const u8, usize, *const u8) -> Handle,
+    close_doc: unsafe extern "C" fn(Handle),
+    load_page: unsafe extern "C" fn(Handle, i32) -> Handle,
+    close_page: unsafe extern "C" fn(Handle),
+    flatten_page: unsafe extern "C" fn(Handle, i32) -> i32,
+    get_page_width: unsafe extern "C" fn(Handle) -> f32,
+    get_page_height: unsafe extern "C" fn(Handle) -> f32,
+    bitmap_create: unsafe extern "C" fn(i32, i32, i32) -> Handle,
+    bitmap_fill_rect: unsafe extern "C" fn(Handle, i32, i32, i32, i32, u32) -> i32,
+    render_page_bitmap: unsafe extern "C" fn(Handle, Handle, i32, i32, i32, i32, i32, i32),
+    bitmap_get_buffer: unsafe extern "C" fn(Handle) -> *const u8,
+    bitmap_get_stride: unsafe extern "C" fn(Handle) -> i32,
+    bitmap_destroy: unsafe extern "C" fn(Handle),
+}
+
 // Only rendering is delegated to PDFium. No PDFium form environment/JS isolate is created.
 pub struct Renderer {
     lib: Library,
+    fns: RenderFns,
     pub page_size: std::cell::Cell<(f32, f32)>,
 }
 impl Renderer {
@@ -98,6 +115,21 @@ impl Renderer {
                     path.display()
                 )
             })?;
+            let fns = RenderFns {
+                load_mem: *lib.get(b"FPDF_LoadMemDocument64\0")?,
+                close_doc: *lib.get(b"FPDF_CloseDocument\0")?,
+                load_page: *lib.get(b"FPDF_LoadPage\0")?,
+                close_page: *lib.get(b"FPDF_ClosePage\0")?,
+                flatten_page: *lib.get(b"FPDFPage_Flatten\0")?,
+                get_page_width: *lib.get(b"FPDF_GetPageWidthF\0")?,
+                get_page_height: *lib.get(b"FPDF_GetPageHeightF\0")?,
+                bitmap_create: *lib.get(b"FPDFBitmap_Create\0")?,
+                bitmap_fill_rect: *lib.get(b"FPDFBitmap_FillRect\0")?,
+                render_page_bitmap: *lib.get(b"FPDF_RenderPageBitmap\0")?,
+                bitmap_get_buffer: *lib.get(b"FPDFBitmap_GetBuffer\0")?,
+                bitmap_get_stride: *lib.get(b"FPDFBitmap_GetStride\0")?,
+                bitmap_destroy: *lib.get(b"FPDFBitmap_Destroy\0")?,
+            };
             let mut users = USERS.lock().unwrap();
             if *users == 0 {
                 (lib.get::<unsafe extern "C" fn()>(b"FPDF_InitLibrary\0")?)();
@@ -105,6 +137,7 @@ impl Renderer {
             *users += 1;
             Ok(Self {
                 lib,
+                fns,
                 page_size: std::cell::Cell::new((0., 0.)),
             })
         }
@@ -210,118 +243,76 @@ impl Renderer {
         transparent: bool,
     ) -> Result<(usize, usize, Vec<u8>)> {
         unsafe {
-            macro_rules! call { ($name:literal, $ty:ty $(,$a:expr)*) => { (self.lib.get::<$ty>(concat!($name,"\0").as_bytes())?)($($a),*) }; }
-            let doc = call!(
-                "FPDF_LoadMemDocument64",
-                unsafe extern "C" fn(*const u8, usize, *const u8) -> Handle,
-                bytes.as_ptr(),
-                bytes.len(),
-                std::ptr::null()
-            );
+            let f = &self.fns;
+            let doc = (f.load_mem)(bytes.as_ptr(), bytes.len(), std::ptr::null());
             if doc.is_null() {
                 bail!("PDFium failed loading PDF")
             }
-            let mut pg = call!(
-                "FPDF_LoadPage",
-                unsafe extern "C" fn(Handle, i32) -> Handle,
-                doc,
-                page
-            );
+            let mut pg = (f.load_page)(doc, page);
             if pg.is_null() {
-                call!("FPDF_CloseDocument", unsafe extern "C" fn(Handle), doc);
+                (f.close_doc)(doc);
                 bail!("invalid page {page}")
             }
             // Flatten only this ephemeral render document. The authoritative PDF
             // and all saved outputs retain their interactive widgets and scripts.
-            let flat = call!(
-                "FPDFPage_Flatten",
-                unsafe extern "C" fn(Handle, i32) -> i32,
-                pg,
-                0
-            );
+            let flat = (f.flatten_page)(pg, 0);
             if flat == 0 {
-                call!("FPDF_ClosePage", unsafe extern "C" fn(Handle), pg);
-                call!("FPDF_CloseDocument", unsafe extern "C" fn(Handle), doc);
+                (f.close_page)(pg);
+                (f.close_doc)(doc);
                 bail!("PDFium render-only annotation flatten failed")
             }
             if flat == 1 {
-                call!("FPDF_ClosePage", unsafe extern "C" fn(Handle), pg);
-                pg = call!(
-                    "FPDF_LoadPage",
-                    unsafe extern "C" fn(Handle, i32) -> Handle,
-                    doc,
-                    page
-                );
+                (f.close_page)(pg);
+                pg = (f.load_page)(doc, page);
                 if pg.is_null() {
-                    call!("FPDF_CloseDocument", unsafe extern "C" fn(Handle), doc);
+                    (f.close_doc)(doc);
                     bail!("reload flattened render page failed")
                 }
             }
-            let w = call!(
-                "FPDF_GetPageWidthF",
-                unsafe extern "C" fn(Handle) -> f32,
-                pg
-            );
-            let h = call!(
-                "FPDF_GetPageHeightF",
-                unsafe extern "C" fn(Handle) -> f32,
-                pg
-            );
+            let w = (f.get_page_width)(pg);
+            let h = (f.get_page_height)(pg);
             self.page_size.set((w, h));
             let height = (width as f32 * h / w).ceil() as usize;
-            let bm = call!(
-                "FPDFBitmap_Create",
-                unsafe extern "C" fn(i32, i32, i32) -> Handle,
-                width as i32,
-                height as i32,
-                i32::from(transparent)
-            );
+            let bm = (f.bitmap_create)(width as i32, height as i32, i32::from(transparent));
             if bm.is_null() {
+                (f.close_page)(pg);
+                (f.close_doc)(doc);
                 bail!("bitmap allocation failed")
             }
-            call!(
-                "FPDFBitmap_FillRect",
-                unsafe extern "C" fn(Handle, i32, i32, i32, i32, u32) -> i32,
+            (f.bitmap_fill_rect)(
                 bm,
                 0,
                 0,
                 width as i32,
                 height as i32,
-                if transparent { 0x00000000 } else { 0xffffffff }
+                if transparent { 0x00000000 } else { 0xffffffff },
             );
-            call!(
-                "FPDF_RenderPageBitmap",
-                unsafe extern "C" fn(Handle, Handle, i32, i32, i32, i32, i32, i32),
-                bm,
-                pg,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                0,
-                1
-            );
-            let data = call!(
-                "FPDFBitmap_GetBuffer",
-                unsafe extern "C" fn(Handle) -> *const u8,
-                bm
-            );
-            let stride = call!(
-                "FPDFBitmap_GetStride",
-                unsafe extern "C" fn(Handle) -> i32,
-                bm
-            ) as usize;
-            let mut rgba = Vec::with_capacity(width * height * 4);
+            (f.render_page_bitmap)(bm, pg, 0, 0, width as i32, height as i32, 0, 1);
+            let data = (f.bitmap_get_buffer)(bm);
+            let stride = (f.bitmap_get_stride)(bm) as usize;
+            let mut rgba = vec![0u8; width * height * 4];
             for y in 0..height {
-                for x in 0..width {
-                    let p = std::slice::from_raw_parts(data.add(y * stride + x * 4), 4);
-                    let a = if transparent { p[3] } else { 255 };
-                    rgba.extend_from_slice(&[p[2], p[1], p[0], a]);
+                let src_row = std::slice::from_raw_parts(data.add(y * stride), width * 4);
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                if transparent {
+                    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                } else {
+                    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
                 }
             }
-            call!("FPDFBitmap_Destroy", unsafe extern "C" fn(Handle), bm);
-            call!("FPDF_ClosePage", unsafe extern "C" fn(Handle), pg);
-            call!("FPDF_CloseDocument", unsafe extern "C" fn(Handle), doc);
+            (f.bitmap_destroy)(bm);
+            (f.close_page)(pg);
+            (f.close_doc)(doc);
             Ok((width, height, rgba))
         }
     }

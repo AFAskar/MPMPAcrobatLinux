@@ -43,6 +43,17 @@ pub(super) fn templates(
     let mut entries = Vec::new();
     name_entries(d, tree, &mut entries)?;
     let form = resolved(d, d.catalog()?.get(b"AcroForm")?)?.as_dict()?;
+    let mut widget_to_field: HashMap<ObjectId, &str> = HashMap::new();
+    for (n, f) in fields {
+        for w in &f.widgets {
+            widget_to_field.insert(w.id, n.as_str());
+        }
+    }
+    let co_refs: Vec<ObjectId> = form
+        .get(b"CO")
+        .and_then(Object::as_array)
+        .map(|a| a.iter().filter_map(|r| r.as_reference().ok()).collect())
+        .unwrap_or_default();
     for (name, page) in entries {
         let pd = d.get_dictionary(page)?;
         let annots = pd
@@ -56,6 +67,7 @@ pub(super) fn templates(
         let mut owned = BTreeSet::from([page]);
         let mut roots = BTreeSet::new();
         let mut widget_ids = BTreeSet::new();
+        let mut matched_field_names = BTreeSet::new();
         for annot in &annots {
             let mut id = annot.as_reference()?;
             owned.insert(id);
@@ -64,6 +76,9 @@ pub(super) fn templates(
                 continue;
             }
             widget_ids.insert(id);
+            if let Some(&fname) = widget_to_field.get(&id) {
+                matched_field_names.insert(fname);
+            }
             let mut visited = BTreeSet::new();
             loop {
                 if !visited.insert(id) {
@@ -81,33 +96,30 @@ pub(super) fn templates(
             }
         }
         let mut tf = BTreeMap::new();
-        for (n, f) in fields {
-            let mut f = f.clone();
-            f.widgets.retain(|w| widget_ids.contains(&w.id));
-            if f.widgets.is_empty() {
-                continue;
+        for fname in matched_field_names {
+            if let Some(orig) = fields.get(fname) {
+                let mut f = orig.clone();
+                f.widgets.retain(|w| widget_ids.contains(&w.id));
+                if f.widgets.is_empty() {
+                    continue;
+                }
+                for w in &mut f.widgets {
+                    w.page = 0;
+                }
+                tf.insert(fname.to_owned(), f);
             }
-            for w in &mut f.widgets {
-                w.page = 0;
-            }
-            tf.insert(n.clone(), f);
         }
-        let mut ids = BTreeMap::new();
+        let mut ids = HashMap::new();
         for f in tf.values() {
             ids.insert(f.id, f.name.clone());
             for w in &f.widgets {
                 ids.insert(w.id, f.name.clone());
             }
         }
-        let order = form
-            .get(b"CO")
-            .and_then(Object::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|r| r.as_reference().ok().and_then(|id| ids.get(&id).cloned()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let order: Vec<String> = co_refs
+            .iter()
+            .filter_map(|id| ids.get(id).cloned())
+            .collect();
         result.insert(
             name,
             Template {
@@ -622,6 +634,7 @@ mod tests {
             info: json!({}),
             bookmarks: json!({}),
             path: PathBuf::new(),
+            cache: Default::default(),
         }
     }
     #[test]

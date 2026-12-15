@@ -1,15 +1,45 @@
 //! Default appearance data. /DA, /DS, canonical values and rich spans are distinct.
 use super::{resolved, text};
 use anyhow::{bail, Context, Result};
-use lopdf::{dictionary, Document, ObjectId};
+use lopdf::{dictionary, Dictionary, Document, Object, ObjectId};
 use serde_json::{json, Value};
 
 /// Explicitly borderless widgets use the whole width for plain text in Reader.
 /// Other border layouts retain the existing inset until separately qualified.
+fn get_dict_pair<'a>(
+    primary: &'a Document,
+    fallback: Option<&'a Document>,
+    id: ObjectId,
+) -> Result<&'a Dictionary> {
+    primary
+        .get_dictionary(id)
+        .or_else(|e| fallback.ok_or(e)?.get_dictionary(id))
+        .map_err(Into::into)
+}
+
+fn resolve_pair<'a>(
+    primary: &'a Document,
+    fallback: Option<&'a Document>,
+    obj: &'a Object,
+) -> Result<&'a Object> {
+    resolved(primary, obj).or_else(|e| match fallback {
+        Some(fb) => resolved(fb, obj),
+        None => Err(e),
+    })
+}
+
 pub fn plain_text_inset(doc: &Document, widget: ObjectId) -> Result<f32> {
-    let widget = doc.get_dictionary(widget)?;
+    plain_text_inset_with_fallback(doc, None, widget)
+}
+
+pub fn plain_text_inset_with_fallback(
+    primary: &Document,
+    fallback: Option<&Document>,
+    widget: ObjectId,
+) -> Result<f32> {
+    let widget = get_dict_pair(primary, fallback, widget)?;
     let width = if let Ok(bs) = widget.get(b"BS") {
-        resolved(doc, bs)?
+        resolve_pair(primary, fallback, bs)?
             .as_dict()?
             .get(b"W")
             .ok()
@@ -18,7 +48,7 @@ pub fn plain_text_inset(doc: &Document, widget: ObjectId) -> Result<f32> {
         widget
             .get(b"Border")
             .ok()
-            .and_then(|border| resolved(doc, border).ok())
+            .and_then(|border| resolve_pair(primary, fallback, border).ok())
             .and_then(|border| border.as_array().ok())
             .and_then(|border| border.get(2))
             .and_then(|width| width.as_float().ok())
@@ -203,15 +233,26 @@ fn color_operator(value: &Value) -> Result<String> {
 }
 
 pub fn widget_font(doc: &Document, widget: ObjectId) -> Result<Option<String>> {
+    widget_font_with_fallback(doc, None, widget)
+}
+
+pub fn widget_font_with_fallback(
+    primary: &Document,
+    fallback: Option<&Document>,
+    widget: ObjectId,
+) -> Result<Option<String>> {
     let mut next = Some(widget);
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = next {
         if !seen.insert(id) {
             bail!("Cyclic widget style inheritance")
         }
-        let dictionary = doc.get_dictionary(id)?;
+        let dictionary = get_dict_pair(primary, fallback, id)?;
         if let Ok(da) = dictionary.get(b"DA") {
-            let da = text(doc, da);
+            let da = match resolve_pair(primary, fallback, da) {
+                Ok(obj) => text(primary, obj),
+                Err(_) => text(primary, da),
+            };
             let content = lopdf::content::Content::decode(da.as_bytes())?;
             let font = content
                 .operations
