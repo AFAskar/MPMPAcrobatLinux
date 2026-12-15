@@ -112,6 +112,25 @@ def compare_reports(
                 f"Incomparable skip_render setting for '{fixture}': "
                 f"baseline={b_report.get('skip_render')}, candidate={c_report.get('skip_render')}"
             )
+        b_warmup = b_report.get("warmup")
+        c_warmup = c_report.get("warmup")
+        if (
+            not isinstance(b_warmup, int)
+            or isinstance(b_warmup, bool)
+            or not isinstance(c_warmup, int)
+            or isinstance(c_warmup, bool)
+            or b_warmup < 0
+            or c_warmup < 0
+        ):
+            raise ValueError(
+                f"Missing or invalid warmup metadata for '{fixture}': "
+                f"baseline={b_warmup!r}, candidate={c_warmup!r}"
+            )
+        if b_warmup != c_warmup:
+            raise ValueError(
+                f"Incomparable warmup setting for '{fixture}': "
+                f"baseline={b_warmup}, candidate={c_warmup}"
+            )
         b_phases = b_report["phases"]
         c_phases = c_report["phases"]
         if not isinstance(b_phases, dict) or not isinstance(c_phases, dict) or not b_phases:

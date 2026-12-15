@@ -1201,6 +1201,7 @@ impl Pdf {
 
     fn project_incremental(&self, state: &Value) -> Result<Option<Vec<u8>>> {
         if self.cache.raw_bytes.is_empty()
+            || !self.cache.raw_bytes.starts_with(b"%PDF-")
             || self.doc.xref_start == 0
             || self.doc.is_encrypted()
             || state
@@ -2006,7 +2007,7 @@ impl Pdf {
         Ok(Some(bytes))
     }
 
-    fn project_full(&self, state: &Value) -> Result<Vec<u8>> {
+    pub fn project_full(&self, state: &Value) -> Result<Vec<u8>> {
         let (mut doc, fields) = self.structure_projection(state)?;
         if let Some(order) = state["__order"].as_array() {
             let mut ids = Vec::with_capacity(order.len());
@@ -2622,7 +2623,9 @@ impl Pdf {
         if path.exists() {
             bail!("save requires a new disposable path");
         }
-        let bytes = self.project(state)?;
+        // Persistent saves use a compact full rewrite so cleared values are never
+        // retained in prior PDF revisions and repeated saves do not grow unboundedly.
+        let bytes = self.project_full(state)?;
         write_bytes_atomic_new(&bytes, path, |file, data| {
             use std::io::Write;
             file.write_all(data)?;
@@ -3566,7 +3569,6 @@ mod action_tests {
             Some(fake_type0)
         );
 
-        let bordered_path = dir.join("bordered.pdf");
         let bordered_state = json!({
             "__structure": [],
             "__order": [],
@@ -3586,8 +3588,8 @@ mod action_tests {
                 "display": 0
             }
         });
-        pdf.save_new(&bordered_state, &bordered_path).unwrap();
-        let bordered_doc = Document::load(&bordered_path).unwrap();
+        let bordered_bytes = pdf.project(&bordered_state).unwrap();
+        let bordered_doc = Document::load_mem(&bordered_bytes).unwrap();
 
         let state = json!({
             "__structure": [],
@@ -3608,8 +3610,34 @@ mod action_tests {
                 "display": 0
             }
         });
-        pdf.save_new(&state, &out_path).unwrap();
-        let reopened = Document::load(&out_path).unwrap();
+        let projected_bytes = pdf.project(&state).unwrap();
+        let reopened = Document::load_mem(&projected_bytes).unwrap();
+        // Also ensure save_new (full rewrite) does not leave cleared original values in output bytes.
+        let cleared_state = json!({
+            "__structure": [],
+            "__order": [],
+            "Pick": {
+                "value": "B",
+                "formatted": "B",
+                "items": ["A", "B"],
+                "readonly": false,
+                "display": 0
+            },
+            "Note": {
+                "value": "",
+                "formatted": "",
+                "lineWidth": 0.0,
+                "borderStyle": "solid",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf.save_new(&cleared_state, &out_path).unwrap();
+        let saved_bytes = std::fs::read(&out_path).unwrap();
+        assert!(
+            !saved_bytes.windows(b"Hello".len()).any(|w| w == b"Hello"),
+            "persistent save_new must not retain cleared original field values in prior revisions"
+        );
         // Single-selection choice edit with unchanged /Opt must clear stale /I.
         let pick_dict = reopened.get_dictionary(choice).unwrap();
         assert_eq!(text(&reopened, pick_dict.get(b"V").unwrap()), "B");
@@ -3663,6 +3691,100 @@ mod action_tests {
             bordered_tm_x > borderless_tm_x,
             "bordered Tm x ({bordered_tm_x}) must exceed borderless Tm x ({borderless_tm_x})"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefixed_pdf_falls_back_to_full_projection_and_strict_reopens() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("Hero"),
+            "V" => Object::string_literal("SECRET-PII-9999"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+        let mut prefixed = b"LEADING-JUNK-PREFIX\n".to_vec();
+        prefixed.extend_from_slice(&pdf_bytes);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-prefixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("prefixed.pdf");
+        let out_path = dir.join("saved.pdf");
+        std::fs::write(&src_path, &prefixed).unwrap();
+
+        let pdf = Pdf::open(&src_path).unwrap();
+        let state = json!({
+            "__structure": [],
+            "__order": [],
+            "Hero": {
+                "value": "Redacted",
+                "formatted": "Redacted",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        // Disposable projection must fall back cleanly and strict-reopen without offset corruption.
+        let projected = pdf.project(&state).unwrap();
+        let reopened_mem = Document::load_mem_with_options(
+            &projected,
+            lopdf::LoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .expect("projected prefixed PDF must strict-reopen");
+        assert_eq!(
+            text(
+                &reopened_mem,
+                reopened_mem
+                    .get_dictionary(field)
+                    .unwrap()
+                    .get(b"V")
+                    .unwrap()
+            ),
+            "Redacted"
+        );
+        // Persistent save_new must also strict-reopen and drop the cleared original secret.
+        pdf.save_new(&state, &out_path).unwrap();
+        let saved_bytes = std::fs::read(&out_path).unwrap();
+        assert!(
+            !saved_bytes
+                .windows(b"SECRET-PII-9999".len())
+                .any(|w| w == b"SECRET-PII-9999"),
+            "saved PDF must not retain cleared secret value"
+        );
+        let reopened = Pdf::open(&out_path).unwrap();
+        assert_eq!(reopened.fields["Hero"].value, json!("Redacted"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

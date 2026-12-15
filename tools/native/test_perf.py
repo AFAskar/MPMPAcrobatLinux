@@ -18,6 +18,7 @@ def _make_report(
     *,
     fixture_sha256: str = "abc123",
     skip_render: bool = False,
+    warmup: int = 1,
 ) -> dict:
     phases = {}
     for name, val in phase_medians.items():
@@ -42,7 +43,7 @@ def _make_report(
                 "script_count": 1,
                 "calculation_count": 150,
                 "iterations": 3,
-                "warmup": 1,
+                "warmup": warmup,
                 "phase_order": list(phase_medians.keys()),
                 "phases": phases,
             }
@@ -306,6 +307,23 @@ class PerfApparatusTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         perf.main(["compare", str(p_base), str(p_over), flag, bad_val])
                     self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_compare_rejects_mismatched_or_missing_warmup(self) -> None:
+        cold_base = _make_report(
+            "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}, warmup=0
+        )
+        warm_cand = _make_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=1
+        )
+        with self.assertRaises(ValueError):
+            perf.compare_reports(cold_base, warm_cand)
+
+        missing_warmup = _make_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=1
+        )
+        del missing_warmup["cases"]["2014"]["warmup"]
+        with self.assertRaises(ValueError):
+            perf.compare_reports(warm_cand, missing_warmup)
 
 
 if __name__ == "__main__":

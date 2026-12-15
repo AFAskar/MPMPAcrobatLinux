@@ -2714,11 +2714,54 @@ mod tests {
             "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
             "P" => page, "F" => 4,
         });
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", vec![child_a.into(), child_b.into()]);
+        let box_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.A"),
+            "V" => "Off",
+            "Rect" => vec![10.into(), 640.into(), 30.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        let box_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.B"),
+            "V" => "Off",
+            "Rect" => vec![40.into(), 640.into(), 60.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        let list_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch",
+            "T" => Object::string_literal("Lists.A"),
+            "Opt" => vec![Object::string_literal("oldA")],
+            "Rect" => vec![10.into(), 600.into(), 120.into(), 620.into()],
+            "P" => page, "F" => 4,
+        });
+        let list_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch",
+            "T" => Object::string_literal("Lists.B"),
+            "Opt" => vec![Object::string_literal("oldB")],
+            "Rect" => vec![10.into(), 570.into(), 120.into(), 590.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![
+                child_a.into(),
+                child_b.into(),
+                box_a.into(),
+                box_b.into(),
+                list_a.into(),
+                list_b.into(),
+            ],
+        );
         let form = doc.add_object(dictionary! {
-            "Fields" => vec![child_a.into(), child_b.into()],
+            "Fields" => vec![
+                child_a.into(),
+                child_b.into(),
+                box_a.into(),
+                box_b.into(),
+                list_a.into(),
+                list_b.into(),
+            ],
         });
         let root = doc.add_object(dictionary! {
             "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
@@ -2743,10 +2786,21 @@ mod tests {
                     g.setFocus();
                     g.setAction('Validate', 'event.rc = true;');
                     var w = getField('Group.A.0');
+                    getField('Checks').checkThisBox(0, true);
+                    getField('Lists').clearItems();
+                    var clearedA = getField('Lists.A').numItems;
+                    var clearedB = getField('Lists.B').numItems;
+                    getField('Lists').setItems(['new']);
                     return JSON.stringify({
                         a: getField('Group.A').value,
                         b: getField('Group.B').value,
-                        widgetArrayMatchesBase: w.getArray()[0] === getField('Group.A')
+                        widgetArrayMatchesBase: w.getArray()[0] === getField('Group.A'),
+                        boxA: getField('Checks.A').value,
+                        boxB: getField('Checks.B').value,
+                        clearedA: clearedA,
+                        clearedB: clearedB,
+                        listA: getField('Lists.A').items,
+                        listB: getField('Lists.B').items
                     });
                 })()
                 "#,
@@ -2756,10 +2810,20 @@ mod tests {
         assert_eq!(ok["a"], json!(3));
         assert_eq!(ok["b"], json!(2));
         assert_eq!(ok["widgetArrayMatchesBase"], json!(true));
+        assert_eq!(ok["boxA"], json!("Yes"));
+        assert_eq!(ok["boxB"], json!("Yes"));
+        assert_eq!(ok["clearedA"], json!(0));
+        assert_eq!(ok["clearedB"], json!(0));
+        assert_eq!(ok["listA"], json!(["new"]));
+        assert_eq!(ok["listB"], json!(["new"]));
 
         let snap = rt.snapshot().unwrap();
         assert_eq!(snap["__order"], json!(["Group.A"]));
         assert_eq!(snap["Group.A"]["value"], json!("3"));
+        assert_eq!(snap["Checks.A"]["value"], json!("Yes"));
+        assert_eq!(snap["Checks.B"]["value"], json!("Yes"));
+        assert_eq!(snap["Lists.A"]["items"], json!(["new"]));
+        assert_eq!(snap["Lists.B"]["items"], json!(["new"]));
         assert_eq!(snap["Group.A"]["actions"]["C"], json!("event.value = 3;"));
         assert_eq!(snap["Group.A"]["actions"]["V"], json!("event.rc = true;"));
         let _ = std::fs::remove_dir_all(&dir);
