@@ -712,6 +712,22 @@ fn run_synthetic_iteration(
     assert_field_value(&state, "Str Mod", "4")?;
     assert_field_value(&state, "Character Level", "9")?;
     assert_field_value(&state, "Proficiency Bonus", "4")?;
+    for idx in 0..120 {
+        let group = if idx < 40 {
+            "P1.Skill"
+        } else if idx < 80 {
+            "P2.Spell"
+        } else {
+            "P3.Attack"
+        };
+        let name = format!("{group}.{idx:03}");
+        let expected = (8 + (idx % 5)).to_string();
+        assert_field_value(&state, &name, &expected)?;
+    }
+    for idx in 0..30 {
+        let name = format!("Summary.Group.{idx:02}");
+        assert_field_value(&state, &name, "400")?;
+    }
     assert_no_runtime_errors(&runtime)?;
 
     let t0 = Instant::now();
@@ -758,6 +774,38 @@ fn run_synthetic_iteration(
             bail!(
                 "reopened synthetic saved PDF field '{field}': got '{actual}', expected '{expected}'"
             );
+        }
+    }
+    for idx in 0..120 {
+        let group = if idx < 40 {
+            "P1.Skill"
+        } else if idx < 80 {
+            "P2.Spell"
+        } else {
+            "P3.Attack"
+        };
+        let field = format!("{group}.{idx:03}");
+        let expected = (8 + (idx % 5)).to_string();
+        let actual = reopened
+            .fields
+            .get(&field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != expected {
+            bail!(
+                "reopened synthetic saved PDF field '{field}': got '{actual}', expected '{expected}'"
+            );
+        }
+    }
+    for idx in 0..30 {
+        let field = format!("Summary.Group.{idx:02}");
+        let actual = reopened
+            .fields
+            .get(&field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != "400" {
+            bail!("reopened synthetic saved PDF field '{field}': got '{actual}', expected '400'");
         }
     }
     let _ = std::fs::remove_file(&save_path);

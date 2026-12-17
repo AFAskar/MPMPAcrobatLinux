@@ -2892,6 +2892,15 @@ mod tests {
                     g.setAction('Validate', 'event.rc = true;');
                     var w1 = getField('Multi.1');
                     w1.getArray()[0].display = display.hidden;
+                    // Document-defined custom methods must preserve proxy receiver on both widget and parent proxies.
+                    getField('Multi').showOnly = function() { this.display = display.visible; };
+                    getField('Multi').hideOnly = function() { this.display = display.hidden; };
+                    getField('Multi.1').showOnly();
+                    var afterShow = getField('Multi')._widgets.map(function(x){ return x.flags; });
+                    getField('Multi.1').hideOnly();
+                    getField('Checks.A').hideAll = function() { this.display = display.hidden; };
+                    getField('Checks').hideAll();
+                    var checkDisplays = [getField('Checks.A').display, getField('Checks.B').display];
                     // Stale field reference calling setAction('Format', '') must not disable a replacement field.
                     var oldRef = Object.create(Object.getPrototypeOf(getField('Group.B')));
                     Object.defineProperty(oldRef, 'name', { value: 'Group.B' });
@@ -2917,6 +2926,8 @@ mod tests {
                         a: getField('Group.A').value,
                         b: getField('Group.B').value,
                         multiFlags: getField('Multi')._widgets.map(function(x){ return x.flags; }),
+                        afterShow: afterShow,
+                        checkDisplays: checkDisplays,
                         bFormatted: getField('Group.B')._formatted,
                         boxA: getField('Checks.A').value,
                         boxB: getField('Checks.B').value,
@@ -2938,6 +2949,8 @@ mod tests {
         assert_eq!(ok["a"], json!(3));
         assert_eq!(ok["b"], json!(2));
         assert_eq!(ok["multiFlags"], json!([4, 6]));
+        assert_eq!(ok["afterShow"], json!([4, 4]));
+        assert_eq!(ok["checkDisplays"], json!([1, 1]));
         assert_eq!(ok["bFormatted"], json!("$2"));
         assert_eq!(ok["boxA"], json!("Yes"));
         assert_eq!(ok["boxB"], json!("Yes"));
