@@ -1,13 +1,64 @@
 //! Exact installed TrueType faces for rich spans missing from the source PDF.
 //! Fontconfig may return a substitute for any query, so inspect the actual face
 //! identity before allowing its bytes into a requested-font resource.
-use super::{appearance::RichFontMetrics, EmbeddedFont};
+use super::{appearance::RichFontMetrics, insert_bounded, sha256_bytes, EmbeddedFont};
 use anyhow::Context;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
+
+type EnvKey = Option<OsString>;
+
+const MAX_FONT_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedFallback {
+    env_font: EnvKey,
+    env_dir: EnvKey,
+    path: PathBuf,
+    dir_stamp: Option<SystemTime>,
+    bytes_hash: [u8; 32],
+}
+
+#[derive(Clone)]
+struct CachedFace {
+    path: PathBuf,
+    dir_stamp: Option<SystemTime>,
+    bytes_hash: [u8; 32],
+    metrics: RichFontMetrics,
+    font_name: String,
+}
+
+type NameCacheMap = HashMap<(String, EnvKey), CachedFace>;
+type FamilyCacheMap = HashMap<(String, u16, bool, EnvKey), CachedFace>;
+
+static FALLBACK_CACHE: OnceLock<Mutex<Option<CachedFallback>>> = OnceLock::new();
+static NAME_CACHE: OnceLock<Mutex<NameCacheMap>> = OnceLock::new();
+static FAMILY_CACHE: OnceLock<Mutex<FamilyCacheMap>> = OnceLock::new();
+
+fn dir_stamp(dir: &EnvKey) -> Option<SystemTime> {
+    dir.as_ref()
+        .and_then(|d| std::fs::metadata(d).ok())
+        .and_then(|m| m.modified().ok())
+}
+
+fn read_verified_bytes(
+    path: &Path,
+    cached_dir_stamp: Option<SystemTime>,
+    current_dir_stamp: Option<SystemTime>,
+    bytes_hash: [u8; 32],
+) -> Option<Vec<u8>> {
+    if cached_dir_stamp != current_dir_stamp {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    (sha256_bytes(&bytes) == bytes_hash).then_some(bytes)
+}
 
 fn bundled_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -43,7 +94,7 @@ fn bundled_font_candidates(filename: &str) -> Vec<PathBuf> {
 fn scan_dirs_for_face(
     dirs: &[PathBuf],
     matcher: impl Fn(&ttf_parser::Face<'_>) -> Option<String>,
-) -> Option<EmbeddedFont> {
+) -> Option<(PathBuf, EmbeddedFont)> {
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -67,11 +118,14 @@ fn scan_dirs_for_face(
             };
             if let Some(font_name) = matcher(&face) {
                 let metrics = RichFontMetrics::from_face(&face, None);
-                return Some(EmbeddedFont {
-                    bytes,
-                    metrics,
-                    font_name,
-                });
+                return Some((
+                    path,
+                    EmbeddedFont {
+                        bytes,
+                        metrics,
+                        font_name,
+                    },
+                ));
             }
         }
     }
@@ -82,12 +136,47 @@ fn scan_dirs_for_face(
 /// bundles and other OS/Linux distributions. Fontconfig's successful exit alone
 /// does not identify a face.
 pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
+    let env_font = std::env::var_os("MPMB_FONT");
+    let env_dir = std::env::var_os("MPMB_FONT_DIR");
+    let current_dir_stamp = dir_stamp(&env_dir);
+    let cache = FALLBACK_CACHE.get_or_init(|| Mutex::new(None));
+    let cached = cache.lock().ok().and_then(|guard| guard.clone());
+    if let Some(entry) = cached {
+        if entry.env_font == env_font && entry.env_dir == env_dir {
+            if let Some(bytes) = read_verified_bytes(
+                &entry.path,
+                entry.dir_stamp,
+                current_dir_stamp,
+                entry.bytes_hash,
+            ) {
+                return Ok(bytes);
+            }
+        }
+    }
+    let (path, bytes) = fallback_bytes_uncached()?;
+    if ttf_parser::Face::parse(&bytes, 0).is_ok() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedFallback {
+                env_font,
+                env_dir,
+                path,
+                dir_stamp: current_dir_stamp,
+                bytes_hash: sha256_bytes(&bytes),
+            });
+        }
+    }
+    Ok(bytes)
+}
+
+fn fallback_bytes_uncached() -> anyhow::Result<(PathBuf, Vec<u8>)> {
     if let Some(path) = std::env::var_os("MPMB_FONT") {
-        return std::fs::read(path).context("read Unicode appearance font (MPMB_FONT)");
+        let path = PathBuf::from(path);
+        let bytes = std::fs::read(&path).context("read Unicode appearance font (MPMB_FONT)")?;
+        return Ok((path, bytes));
     }
     for path in bundled_font_candidates("DejaVuSans.ttf") {
         if let Some(bytes) = default_font_at(&path) {
-            return Ok(bytes);
+            return Ok((path, bytes));
         }
     }
     for path in [
@@ -96,8 +185,9 @@ pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\DejaVuSans.ttf",
     ] {
-        if let Some(bytes) = default_font_at(Path::new(path)) {
-            return Ok(bytes);
+        let path = PathBuf::from(path);
+        if let Some(bytes) = default_font_at(&path) {
+            return Ok((path, bytes));
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -107,8 +197,9 @@ pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
     {
         if output.status.success() {
             if let Ok(path) = std::str::from_utf8(&output.stdout) {
-                if let Some(bytes) = default_font_at(Path::new(path)) {
-                    return Ok(bytes);
+                let path = PathBuf::from(path);
+                if let Some(bytes) = default_font_at(&path) {
+                    return Ok((path, bytes));
                 }
             }
         }
@@ -119,9 +210,10 @@ pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
         "C:\\Windows\\Fonts\\arial.ttf",
         "C:\\Windows\\Fonts\\calibri.ttf",
     ] {
-        if let Ok(bytes) = std::fs::read(path) {
+        let path = PathBuf::from(path);
+        if let Ok(bytes) = std::fs::read(&path) {
             if ttf_parser::Face::parse(&bytes, 0).is_ok() {
-                return Ok(bytes);
+                return Ok((path, bytes));
             }
         }
     }
@@ -172,95 +264,128 @@ impl Resolver {
         {
             return;
         }
-        if let Some(asset) = scan_dirs_for_face(&bundled_font_dirs(), |face| {
+        let env_dir = std::env::var_os("MPMB_FONT_DIR");
+        let current_dir_stamp = dir_stamp(&env_dir);
+        let cache_key = (family.to_owned(), weight, italic, env_dir);
+        let cache = FAMILY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(entry) = lookup_verified_face(cache, &cache_key, current_dir_stamp) {
+            fonts.insert(alias.to_owned(), entry);
+            return;
+        }
+        let found = scan_dirs_for_face(&bundled_font_dirs(), |face| {
             matching_family(face, family, weight, italic)
-        }) {
+        })
+        .or_else(|| {
+            let query = format!(
+                "{family}:weight={}:slant={}",
+                if weight == 700 { 200 } else { 80 },
+                if italic { 100 } else { 0 }
+            );
+            fc_match_face(&query, |face| matching_family(face, family, weight, italic))
+        });
+        if let Some((path, asset)) = found {
+            store_verified_face(cache, cache_key, path, current_dir_stamp, &asset);
             fonts.insert(alias.to_owned(), asset);
-            return;
         }
-        let query = format!(
-            "{family}:weight={}:slant={}",
-            if weight == 700 { 200 } else { 80 },
-            if italic { 100 } else { 0 }
-        );
-        let Ok(output) = Command::new("fc-match")
-            .args(["-f", "%{file}", "--", &query])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() {
-            return;
-        }
-        let Ok(path) = std::str::from_utf8(&output.stdout) else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
-            return;
-        };
-        let Some(font_name) = matching_family(&face, family, weight, italic) else {
-            return;
-        };
-        let metrics = RichFontMetrics::from_face(&face, None);
-        fonts.insert(
-            alias.to_owned(),
-            EmbeddedFont {
-                bytes,
-                metrics,
-                font_name,
-            },
-        );
     }
 
     pub fn resolve(&mut self, name: &str, fonts: &mut BTreeMap<String, EmbeddedFont>) {
         if fonts.contains_key(name) || !self.attempted.insert(name.to_owned()) {
             return;
         }
-        if let Some(asset) =
-            scan_dirs_for_face(&bundled_font_dirs(), |face| matching_name(face, name))
-        {
+        let env_dir = std::env::var_os("MPMB_FONT_DIR");
+        let current_dir_stamp = dir_stamp(&env_dir);
+        let cache_key = (name.to_owned(), env_dir);
+        let cache = NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(entry) = lookup_verified_face(cache, &cache_key, current_dir_stamp) {
+            fonts.insert(name.to_owned(), entry);
+            return;
+        }
+        let found = scan_dirs_for_face(&bundled_font_dirs(), |face| matching_name(face, name))
+            .or_else(|| {
+                let canonical = name.replace(',', "-");
+                fc_match_face(&format!(":postscriptname={canonical}"), |face| {
+                    matching_name(face, name)
+                })
+            });
+        if let Some((path, asset)) = found {
+            store_verified_face(cache, cache_key, path, current_dir_stamp, &asset);
             fonts.insert(name.to_owned(), asset);
-            return;
         }
-        let canonical = name.replace(',', "-");
-        let Ok(output) = Command::new("fc-match")
-            .args([
-                "-f",
-                "%{file}",
-                "--",
-                &format!(":postscriptname={canonical}"),
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() {
-            return;
+    }
+}
+
+fn fc_match_face(
+    query: &str,
+    matcher: impl Fn(&ttf_parser::Face<'_>) -> Option<String>,
+) -> Option<(PathBuf, EmbeddedFont)> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}", "--", query])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?);
+    let bytes = std::fs::read(&path).ok()?;
+    let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
+    let font_name = matcher(&face)?;
+    let metrics = RichFontMetrics::from_face(&face, None);
+    Some((
+        path,
+        EmbeddedFont {
+            bytes,
+            metrics,
+            font_name,
+        },
+    ))
+}
+
+fn lookup_verified_face<K: Eq + std::hash::Hash>(
+    cache: &Mutex<HashMap<K, CachedFace>>,
+    key: &K,
+    current_dir_stamp: Option<SystemTime>,
+) -> Option<EmbeddedFont> {
+    let entry = cache.lock().ok().and_then(|g| g.get(key).cloned())?;
+    if let Some(bytes) = read_verified_bytes(
+        &entry.path,
+        entry.dir_stamp,
+        current_dir_stamp,
+        entry.bytes_hash,
+    ) {
+        return Some(EmbeddedFont {
+            bytes,
+            metrics: entry.metrics,
+            font_name: entry.font_name,
+        });
+    }
+    if let Ok(mut guard) = cache.lock() {
+        if guard
+            .get(key)
+            .is_some_and(|e| e.bytes_hash == entry.bytes_hash)
+        {
+            guard.remove(key);
         }
-        let Ok(path) = std::str::from_utf8(&output.stdout) else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
-            return;
-        };
-        let Some(font_name) = matching_name(&face, name) else {
-            return;
-        };
-        let metrics = RichFontMetrics::from_face(&face, None);
-        fonts.insert(
-            name.to_owned(),
-            EmbeddedFont {
-                bytes,
-                metrics,
-                font_name,
-            },
-        );
+    }
+    None
+}
+
+fn store_verified_face<K: Eq + std::hash::Hash>(
+    cache: &Mutex<HashMap<K, CachedFace>>,
+    key: K,
+    path: PathBuf,
+    dir_stamp: Option<SystemTime>,
+    asset: &EmbeddedFont,
+) {
+    let entry = CachedFace {
+        path,
+        dir_stamp,
+        bytes_hash: sha256_bytes(&asset.bytes),
+        metrics: asset.metrics,
+        font_name: asset.font_name.clone(),
+    };
+    if let Ok(mut guard) = cache.lock() {
+        insert_bounded(&mut guard, key, entry, MAX_FONT_CACHE_ENTRIES);
     }
 }
 
@@ -425,7 +550,7 @@ mod tests {
             dir.join("DejaVuSans-Bold.ttf"),
         )
         .unwrap();
-        let found_bold = scan_dirs_for_face(std::slice::from_ref(&dir), |face| {
+        let (_, found_bold) = scan_dirs_for_face(std::slice::from_ref(&dir), |face| {
             matching_family(face, "DejaVu Sans", 700, false)
         })
         .expect("should resolve DejaVu Sans Bold from directory without fc-match");
@@ -434,6 +559,63 @@ mod tests {
             matching_family(face, "DejaVu Sans", 700, true)
         })
         .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_font_cache_verifies_bytes_hash_and_invalidates_on_change() {
+        let regular_path = test_font_path("DejaVuSans");
+        let bold_path = test_font_path("DejaVuSans-Bold");
+        let regular = std::fs::read(&regular_path).unwrap();
+        let face = ttf_parser::Face::parse(&regular, 0).unwrap();
+        let asset = EmbeddedFont {
+            bytes: regular.clone(),
+            metrics: RichFontMetrics::from_face(&face, None),
+            font_name: "DejaVuSans".into(),
+        };
+
+        let dir = std::env::temp_dir().join(format!("mpmb-font-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let font_file = dir.join("DejaVuSans.ttf");
+        std::fs::write(&font_file, &regular).unwrap();
+
+        let stamp = dir_stamp(&Some(dir.as_os_str().to_os_string()));
+        let cache = Mutex::new(HashMap::new());
+        store_verified_face(&cache, "DejaVuSans", font_file.clone(), stamp, &asset);
+
+        let hit = lookup_verified_face(&cache, &"DejaVuSans", stamp).expect("valid cache hit");
+        assert_eq!(hit.bytes, regular);
+        assert_eq!(hit.font_name, "DejaVuSans");
+
+        // Changing directory mtime invalidates and evicts the cached entry.
+        let different_stamp = stamp.map(|t| t + std::time::Duration::from_secs(1));
+        assert!(lookup_verified_face(&cache, &"DejaVuSans", different_stamp).is_none());
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Overwriting the font file with different bytes invalidates via SHA-256 check.
+        store_verified_face(&cache, "DejaVuSans", font_file.clone(), stamp, &asset);
+        let bold = std::fs::read(&bold_path).unwrap();
+        std::fs::write(&font_file, &bold).unwrap();
+        assert!(lookup_verified_face(&cache, &"DejaVuSans", stamp).is_none());
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Deleting the font file also invalidates cleanly.
+        store_verified_face(&cache, "DejaVuSans", font_file.clone(), stamp, &asset);
+        std::fs::remove_file(&font_file).unwrap();
+        assert!(lookup_verified_face(&cache, &"DejaVuSans", stamp).is_none());
+
+        // Bounded eviction caps at MAX_FONT_CACHE_ENTRIES.
+        let bounded = Mutex::new(HashMap::new());
+        for i in 0..=MAX_FONT_CACHE_ENTRIES {
+            store_verified_face(&bounded, i, font_file.clone(), None, &asset);
+        }
+        assert_eq!(bounded.lock().unwrap().len(), 1);
+        assert!(bounded
+            .lock()
+            .unwrap()
+            .contains_key(&MAX_FONT_CACHE_ENTRIES));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
