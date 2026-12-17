@@ -61,26 +61,7 @@ var __host = (function () {
   function setWidgetDisplay(f,index,value){const w=f._widgets[index];if(!w)throw Error('Invalid widget index');const next=displayFlags(value,w.flags===undefined?displayFlags(f._fallbackDisplay,4):w.flags);if(next!==w.flags){w.flags=next;dirtyFields.add(f.name);revision++;}}
   function widgetRect(f,index){const w=f._widgets[index],r=w&&w.rect;if(!w||w.page<0||!r||r.length!==4)return invalidFieldGet();const fixed=v=>Math.round(v*65536)/65536;return [fixed(r[0]),fixed(Math.max(r[1],r[3])),fixed(r[2]),fixed(Math.min(r[1],r[3]))];}
   function setWidgetRect(f,index,r){if(!Array.isArray(r)||r.length!==4||r.some(v=>!Number.isFinite(Number(v))))throw Error('Invalid field rectangle');const w=f._widgets[index];if(!w)throw Error('Invalid widget index');if(w.page<0){const e=new Error('Set not possible, invalid or unknown.');e.name='InvalidSetError';throw e;}const next=[Number(r[0]),Math.min(Number(r[1]),Number(r[3])),Number(r[2]),Math.max(Number(r[1]),Number(r[3]))];if(!sameJson(w.rect,next)){w.rect=next;dirtyFields.add(f.name);revision++;}}
-  function copyData(v){
-    if(v===null||typeof v!=='object')return typeof v==='number'&&!Number.isFinite(v)?null:v;
-    if(typeof v.toJSON==='function')return copyData(v.toJSON());
-    if(v instanceof String)return String(v);
-    if(v instanceof Number){const n=Number(v);return Number.isFinite(n)?n:null;}
-    if(v instanceof Boolean)return v.valueOf();
-    if(Array.isArray(v)){
-      const n=v.length,a=new Array(n);
-      for(let i=0;i<n;i++){const x=v[i];a[i]=(x===undefined||typeof x==='function'||typeof x==='symbol')?null:copyData(x);}
-      return a;
-    }
-    const o={};
-    for(const k in v){
-      if(!Object.prototype.hasOwnProperty.call(v,k))continue;
-      const x=v[k];
-      if(x===undefined||typeof x==='function'||typeof x==='symbol')continue;
-      o[k]=copyData(x);
-    }
-    return o;
-  }
+  function copyData(v){return v===undefined?undefined:JSON.parse(JSON.stringify(v));}
   function sameJson(a,b){
     if(a===b)return true;
     if(!a||!b||typeof a!=='object'||typeof b!=='object')return false;
@@ -275,7 +256,7 @@ var __host = (function () {
     f._xCaption=xCaption;f._xIconKey=xIconKey;f._multiline=!!(xFlags&4096);f._richText=xKind==='Tx'&&!!(xFlags&33554432);
     f._alignment=align;f._lineWidth=x.line_width===undefined?1:x.line_width;f._borderStyle=x.border_style||'solid';
     f.buttonPosition=0;f.buttonAlignX=50;f.buttonAlignY=50;
-    f.items=x.items||[];f.exportValues=x.export_values||['Yes'];
+    f.items=x.items||[];f.exportValues=x.export_values||[];
     f._widgets=widgets;f._actions=x.actions||{};
     f._colors={textColor:x.text_color||['G',0],fillColor:x.fill_color||['T'],strokeColor:x.stroke_color||['T']};
     f._initialStyle=initialStyle;f._defaultStyle=initialStyle;f._styleBatch=false;

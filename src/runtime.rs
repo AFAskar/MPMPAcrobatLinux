@@ -3284,14 +3284,25 @@ mod tests {
                     globalThis.seenValidate = null;
                     var f = getField('RichNote');
                     f.setAction('Validate', 'globalThis.seenValidate = event.value;');
-                    f.defaultStyle = { textSize: 10, alignment: undefined };
+                    f.defaultStyle = { textSize: 10, alignment: { toJSON() { return undefined; } } };
                     f.richValue = [{ text: new String('Hello'), fontFamily: undefined }];
+                    var boxedVal = f.valueAsString;
+                    f.richValue = [{ text: 'Hello', toJSON(key) { return { text: key === '0' ? this.text : 'wrong' }; } }];
+                    var keyVal = f.valueAsString;
+                    var selfObj = { text: 'Self', toJSON() { return this; } };
+                    f.richValue = [selfObj];
+                    var selfVal = f.valueAsString;
+                    f.richValue = [{ text: 'Hello', toJSON(key) { return { text: key === '0' ? this.text : 'wrong' }; } }];
                     return JSON.stringify({
                         validated: globalThis.seenValidate,
+                        boxedVal: boxedVal,
+                        keyVal: keyVal,
+                        selfVal: selfVal,
                         value: f.valueAsString,
                         spanText: f.richValue[0].text,
                         alignment: f.defaultStyle.alignment,
-                        textSize: f.defaultStyle.textSize
+                        textSize: f.defaultStyle.textSize,
+                        exportValuesLen: f.exportValues.length
                     });
                 })()
                 "#,
@@ -3299,10 +3310,14 @@ mod tests {
             .unwrap();
         let res: Value = serde_json::from_str(&res_str).unwrap();
         assert_eq!(res["validated"], json!("Hello"));
+        assert_eq!(res["boxedVal"], json!("Hello"));
+        assert_eq!(res["keyVal"], json!("Hello"));
+        assert_eq!(res["selfVal"], json!("Self"));
         assert_eq!(res["value"], json!("Hello"));
         assert_eq!(res["spanText"], json!("Hello"));
         assert_eq!(res["alignment"], json!("left"));
         assert_eq!(res["textSize"], json!(10));
+        assert_eq!(res["exportValuesLen"], json!(0));
 
         let snap = rt.snapshot().unwrap();
         assert_eq!(snap["RichNote"]["value"], json!("Hello"));
