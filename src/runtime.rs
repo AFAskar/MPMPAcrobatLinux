@@ -3229,4 +3229,87 @@ mod tests {
         assert_eq!(reopened.fields["EmptyChoice"].items, vec![json!("x")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rich_value_boxed_strings_and_undefined_style_props_preserve_json_copy_semantics() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        // Rich text field (Ff = 33554432).
+        let rf = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "Ff" => 33554432,
+            "T" => Object::string_literal("RichNote"),
+            "Rect" => vec![10.into(), 700.into(), 180.into(), 730.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![rf.into()]);
+        let helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![rf.into()],
+            "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } },
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-rich-boxed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let res_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    globalThis.seenValidate = null;
+                    var f = getField('RichNote');
+                    f.setAction('Validate', 'globalThis.seenValidate = event.value;');
+                    f.defaultStyle = { textSize: 10, alignment: undefined };
+                    f.richValue = [{ text: new String('Hello'), fontFamily: undefined }];
+                    return JSON.stringify({
+                        validated: globalThis.seenValidate,
+                        value: f.valueAsString,
+                        spanText: f.richValue[0].text,
+                        alignment: f.defaultStyle.alignment,
+                        textSize: f.defaultStyle.textSize
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["validated"], json!("Hello"));
+        assert_eq!(res["value"], json!("Hello"));
+        assert_eq!(res["spanText"], json!("Hello"));
+        assert_eq!(res["alignment"], json!("left"));
+        assert_eq!(res["textSize"], json!(10));
+
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["RichNote"]["value"], json!("Hello"));
+        assert_eq!(snap["RichNote"]["rawRichValue"][0]["text"], json!("Hello"));
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened.fields["RichNote"].value, json!("Hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
