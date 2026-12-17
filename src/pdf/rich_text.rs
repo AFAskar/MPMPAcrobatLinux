@@ -129,14 +129,44 @@ fn css(style: &mut Style, input: &str) -> Result<()> {
 }
 
 pub fn metadata(ds: &str, rv: &str, font: &str, size: f64, alignment: i64) -> Result<Value> {
-    let mut defaults = json!({"alignment":match alignment {1=>"center",2=>"right",_=>"left"},"fontFamily":[font],"fontStretch":"normal","fontStyle":"normal","fontWeight":400,"textColor":["RGB",0,0,0],"textSize":size}).as_object().unwrap().clone();
+    let align = match alignment {
+        1 => "center",
+        2 => "right",
+        _ => "left",
+    };
+    if ds.is_empty() && rv.is_empty() {
+        return Ok(json!({
+            "defaultStyle": {
+                "alignment": align,
+                "fontFamily": [font],
+                "fontStretch": "normal",
+                "fontStyle": "normal",
+                "fontWeight": 400,
+                "textColor": ["RGB", 0, 0, 0],
+                "textSize": size,
+            },
+            "spans": [],
+        }));
+    }
+    let mut defaults = match json!({
+        "alignment": align,
+        "fontFamily": [font],
+        "fontStretch": "normal",
+        "fontStyle": "normal",
+        "fontWeight": 400,
+        "textColor": ["RGB", 0, 0, 0],
+        "textSize": size,
+    }) {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    };
     css(&mut defaults, ds)?;
     let spans = if rv.is_empty() {
         vec![]
     } else {
         parse(rv, &defaults)?
     };
-    Ok(json!({"defaultStyle":defaults,"spans":spans}))
+    Ok(json!({"defaultStyle": defaults, "spans": spans}))
 }
 
 fn parse(xml: &str, defaults: &Style) -> Result<Vec<Value>> {
