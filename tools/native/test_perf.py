@@ -451,6 +451,46 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(base, tampered_loop)
 
+        # Sub-microsecond discrepancy (200.000001 vs 200.0) must also fail exact derived-sum check
+        sub_us_base = _make_report(
+            "2014",
+            {
+                "pdf_open": 100.0,
+                "runtime_init": 200.0,
+                "startup_advance": 50.0,
+                "edit_simple": 20.0,
+                "edit_calculate": 30.0,
+                "heavy_workflow": 100.0,
+                "snapshot": 40.0,
+                "project": 60.0,
+                "render_page": 150.0,
+                "save_pdf": 250.0,
+                "interactive_loop": 280.0,
+                "total_workflow": 1000.0,
+            },
+            iterations=1,
+        )
+        sub_us_cand = _make_report(
+            "2014",
+            {
+                "pdf_open": 20.000001,
+                "runtime_init": 40.0,
+                "startup_advance": 10.0,
+                "edit_simple": 4.0,
+                "edit_calculate": 6.0,
+                "heavy_workflow": 20.0,
+                "snapshot": 8.0,
+                "project": 12.0,
+                "render_page": 30.0,
+                "save_pdf": 50.0,
+                "interactive_loop": 56.0,
+                "total_workflow": 200.0,
+            },
+            iterations=1,
+        )
+        with self.assertRaises(ValueError):
+            perf.compare_reports(sub_us_base, sub_us_cand)
+
 
 if __name__ == "__main__":
     unittest.main()

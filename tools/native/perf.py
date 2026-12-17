@@ -341,9 +341,7 @@ def compare_reports(
                     for idx in range(b_iters):
                         expected_dec = sum((dec_map[c][idx] for c in components), Decimal(0))
                         actual_dec = dec_map[derived_phase][idx]
-                        if not math.isclose(
-                            float(actual_dec), float(expected_dec), rel_tol=1e-9, abs_tol=1e-6
-                        ):
+                        if actual_dec != expected_dec:
                             raise ValueError(
                                 f"Contradictory {side_name.lower()} '{derived_phase}' sample[{idx}] "
                                 f"for '{fixture}': {actual_dec} ms != component sum {expected_dec} ms"

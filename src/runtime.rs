@@ -3190,11 +3190,18 @@ mod tests {
             "Rect" => vec![10.into(), 700.into(), 120.into(), 760.into()],
             "P" => page, "F" => 4,
         });
+        // Single-select choice field with initially empty /Opt.
+        let empty_choice = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch", "Ff" => 131072,
+            "T" => Object::string_literal("EmptyChoice"),
+            "Rect" => vec![10.into(), 660.into(), 120.into(), 680.into()],
+            "P" => page, "F" => 4,
+        });
         doc.get_dictionary_mut(page)
             .unwrap()
-            .set("Annots", vec![ms_field.into()]);
+            .set("Annots", vec![ms_field.into(), empty_choice.into()]);
         let form = doc.add_object(dictionary! {
-            "Fields" => vec![ms_field.into()],
+            "Fields" => vec![ms_field.into(), empty_choice.into()],
         });
         let root = doc.add_object(dictionary! {
             "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
@@ -3210,14 +3217,16 @@ mod tests {
 
         let pdf = Arc::new(Pdf::open(&src).unwrap());
         let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
-        rt.raw("var f=getField('Tags'),v=f.value;v.push('B');f.value=v;''")
+        rt.raw("var f=getField('Tags'),v=f.value;v.push('B');f.value=v;var c=getField('EmptyChoice');c.items.push('x');c.setItems(c.items);''")
             .unwrap();
         let snap = rt.snapshot().unwrap();
         assert_eq!(snap["Tags"]["value"], json!(["A", "B"]));
+        assert_eq!(snap["EmptyChoice"]["items"], json!(["x"]));
 
         pdf.save_new(&snap, &saved).unwrap();
         let reopened = Pdf::open(&saved).unwrap();
         assert_eq!(reopened.fields["Tags"].value, json!(["A", "B"]));
+        assert_eq!(reopened.fields["EmptyChoice"].items, vec![json!("x")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

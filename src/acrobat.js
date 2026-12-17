@@ -269,7 +269,7 @@ var __host = (function () {
     if(f._richText&&!richRaw.length&&String(f._raw))richRaw=normalizeRich(f,[{text:String(f._raw)}]);
     f._richRaw=richRaw;f._initialRichRaw=richRaw;
     if(f._actions.F)formatFields.add(n);
-    if(f._richText||f.items.length||Array.isArray(f._raw)||(xKind==='Ch'&&(xFlags&2097152)))dirtyFields.add(n);
+    if(f._richText||xKind==='Ch'||f.items.length||Array.isArray(f._raw))dirtyFields.add(n);
     fields[n]=f;names.push(n);indexFieldName(n);return f;
   }
   for(const n of Object.keys(data.fields))addField(n,data.fields[n]);
