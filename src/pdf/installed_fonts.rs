@@ -105,6 +105,7 @@ pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
         }
     }
     let bytes = fallback_bytes_uncached()?;
+    ttf_parser::Face::parse(&bytes, 0).context("validate Unicode appearance font")?;
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((env_font, env_dir, bytes.clone()));
     }
@@ -250,13 +251,13 @@ impl Resolver {
                     })
                 })
         };
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= MAX_FONT_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(cache_key, found.clone());
-        }
         if let Some(asset) = found {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= MAX_FONT_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(cache_key, Some(asset.clone()));
+            }
             fonts.insert(alias.to_owned(), asset);
         }
     }
@@ -304,13 +305,13 @@ impl Resolver {
                     })
                 })
         };
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= MAX_FONT_CACHE_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(cache_key, found.clone());
-        }
         if let Some(asset) = found {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= MAX_FONT_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(cache_key, Some(asset.clone()));
+            }
             fonts.insert(name.to_owned(), asset);
         }
     }

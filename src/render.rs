@@ -295,14 +295,24 @@ impl Renderer {
                 let src_row = std::slice::from_raw_parts(data.add(y * stride), width * 4);
                 let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
                 if transparent {
-                    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    for (src, dst) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
                         dst[0] = src[2];
                         dst[1] = src[1];
                         dst[2] = src[0];
                         dst[3] = src[3];
                     }
                 } else {
-                    for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    for (src, dst) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
                         dst[0] = src[2];
                         dst[1] = src[1];
                         dst[2] = src[0];

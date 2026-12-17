@@ -2,6 +2,7 @@
 """Unit tests for the performance testing apparatus (tools/native/perf.py)."""
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import sys
 import tempfile
@@ -12,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf  # noqa: E402
 
 
+ALL_WORKFLOW_COMPONENTS = perf.DERIVED_PHASE_COMPONENTS["total_workflow"]
+
+
 def _make_report(
     label: str,
     phase_medians: dict[str, float],
@@ -20,17 +24,27 @@ def _make_report(
     skip_render: bool = False,
     warmup: int = 1,
     iterations: int = 3,
+    phase_samples: dict[str, list[float]] | None = None,
+    phase_samples_ns: dict[str, list[int]] | None = None,
 ) -> dict:
     phases = {}
     for name, val in phase_medians.items():
-        phases[name] = {
-            "samples_ms": [val] * iterations,
-            "min_ms": val,
+        samples = (
+            list(phase_samples[name])
+            if phase_samples and name in phase_samples
+            else [val] * iterations
+        )
+        entry: dict = {
+            "samples_ms": samples,
+            "min_ms": min(samples) if samples else val,
             "median_ms": val,
             "mean_ms": val,
-            "p95_ms": val,
-            "max_ms": val,
+            "p95_ms": max(samples) if samples else val,
+            "max_ms": max(samples) if samples else val,
         }
+        if phase_samples_ns and name in phase_samples_ns:
+            entry["samples_ns"] = list(phase_samples_ns[name])
+        phases[name] = entry
     return {
         "schema_version": 1,
         "cases": {
@@ -52,10 +66,50 @@ def _make_report(
     }
 
 
+def _make_workflow_report(
+    label: str,
+    phase_medians: dict[str, float],
+    *,
+    fixture_sha256: str = "abc123",
+    skip_render: bool = False,
+    warmup: int = 1,
+    iterations: int = 3,
+) -> dict:
+    """Build a valid report containing all 10 workflow components summing to total_workflow."""
+    full: dict[str, float] = {comp: 0.0 for comp in ALL_WORKFLOW_COMPONENTS}
+    provided_sum = Decimal(0)
+    for k, v in phase_medians.items():
+        if k in full:
+            full[k] = v
+            provided_sum += Decimal(str(v))
+    if "total_workflow" in phase_medians:
+        total_dec = Decimal(str(phase_medians["total_workflow"]))
+        remainder = total_dec - provided_sum
+        if remainder < 0:
+            raise ValueError(f"Component sum {provided_sum} exceeds total_workflow {total_dec}")
+        # Put remainder into an unspecified component (preferring save_pdf)
+        target = "save_pdf" if "save_pdf" not in phase_medians else next(
+            c for c in ALL_WORKFLOW_COMPONENTS if c not in phase_medians
+        )
+        full[target] = float(remainder)
+        full["total_workflow"] = phase_medians["total_workflow"]
+    for k, v in phase_medians.items():
+        if k not in full:
+            full[k] = v
+    return _make_report(
+        label,
+        full,
+        fixture_sha256=fixture_sha256,
+        skip_render=skip_render,
+        warmup=warmup,
+        iterations=iterations,
+    )
+
+
 class PerfApparatusTests(unittest.TestCase):
     def test_compare_reports_computes_exact_improvement_and_speedup(self) -> None:
-        base = _make_report("2014", {"edit_calculate": 100.0, "total_workflow": 1000.0})
-        cand = _make_report("2014", {"edit_calculate": 15.0, "total_workflow": 180.0})
+        base = _make_workflow_report("2014", {"edit_calculate": 100.0, "total_workflow": 1000.0})
+        cand = _make_workflow_report("2014", {"edit_calculate": 15.0, "total_workflow": 180.0})
         diff = perf.compare_reports(base, cand)
         rows = {r["phase"]: r for r in diff["fixtures"]["2014"]["rows"]}
         self.assertEqual(rows["edit_calculate"]["improvement_pct"], 85.0)
@@ -64,10 +118,18 @@ class PerfApparatusTests(unittest.TestCase):
         self.assertAlmostEqual(rows["total_workflow"]["speedup"], 5.56, places=2)
 
     def test_compare_cli_gates_min_improvement_and_regressions(self) -> None:
-        base = _make_report("synthetic", {"edit_calculate": 100.0, "total_workflow": 1000.0})
-        good = _make_report("synthetic", {"edit_calculate": 18.0, "total_workflow": 180.0})
-        weak = _make_report("synthetic", {"edit_calculate": 50.0, "total_workflow": 500.0})
-        regressed = _make_report("synthetic", {"edit_calculate": 120.0, "total_workflow": 190.0})
+        base = _make_workflow_report(
+            "synthetic", {"edit_calculate": 100.0, "total_workflow": 1000.0}
+        )
+        good = _make_workflow_report(
+            "synthetic", {"edit_calculate": 18.0, "total_workflow": 180.0}
+        )
+        weak = _make_workflow_report(
+            "synthetic", {"edit_calculate": 50.0, "total_workflow": 500.0}
+        )
+        regressed = _make_workflow_report(
+            "synthetic", {"edit_calculate": 120.0, "total_workflow": 190.0}
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             p_base = Path(tmp) / "base.json"
@@ -103,8 +165,8 @@ class PerfApparatusTests(unittest.TestCase):
             )
 
     def test_format_tables_include_all_phases(self) -> None:
-        base = _make_report("synthetic", {"pdf_open": 10.0, "total_workflow": 100.0})
-        cand = _make_report("synthetic", {"pdf_open": 2.0, "total_workflow": 18.0})
+        base = _make_workflow_report("synthetic", {"pdf_open": 10.0, "total_workflow": 100.0})
+        cand = _make_workflow_report("synthetic", {"pdf_open": 2.0, "total_workflow": 18.0})
         run_table = perf.format_run_table(base)
         self.assertIn("pdf_open", run_table)
         self.assertIn("total_workflow", run_table)
@@ -113,26 +175,28 @@ class PerfApparatusTests(unittest.TestCase):
         self.assertIn("5.56x", cmp_table)
 
     def test_compare_rejects_incomparable_workloads_and_unrounded_rounding_cheat(self) -> None:
-        base = _make_report("2014", {"edit_calculate": 100.0, "total_workflow": 1000.0})
-        base["cases"]["2024"] = _make_report(
+        base = _make_workflow_report("2014", {"edit_calculate": 100.0, "total_workflow": 1000.0})
+        base["cases"]["2024"] = _make_workflow_report(
             "2024", {"edit_calculate": 100.0, "total_workflow": 1000.0}
         )["cases"]["2024"]
 
         # Missing fixture in candidate must fail
-        cand_missing_fixture = _make_report(
+        cand_missing_fixture = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
         )
         with self.assertRaises(ValueError):
             perf.compare_reports(base, cand_missing_fixture)
 
         # Missing phase in candidate must fail
-        single_base = _make_report("2014", {"edit_calculate": 100.0, "total_workflow": 1000.0})
+        single_base = _make_workflow_report(
+            "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}
+        )
         cand_missing_phase = _make_report("2014", {"total_workflow": 100.0})
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_missing_phase)
 
         # Mismatched fixture_sha256 must fail
-        cand_bad_sha = _make_report(
+        cand_bad_sha = _make_workflow_report(
             "2014",
             {"edit_calculate": 10.0, "total_workflow": 100.0},
             fixture_sha256="different",
@@ -141,7 +205,7 @@ class PerfApparatusTests(unittest.TestCase):
             perf.compare_reports(single_base, cand_bad_sha)
 
         # Mismatched skip_render must fail
-        cand_skip_render = _make_report(
+        cand_skip_render = _make_workflow_report(
             "2014",
             {"edit_calculate": 10.0, "total_workflow": 100.0},
             skip_render=True,
@@ -149,15 +213,31 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_skip_render)
 
-        # Non-finite measurement must fail
-        cand_nan = _make_report(
-            "2014", {"edit_calculate": float("nan"), "total_workflow": 100.0}
+        # Non-boolean skip_render must fail even if falsy
+        cand_str_skip = _make_workflow_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
         )
+        cand_str_skip["cases"]["2014"]["skip_render"] = "false"
+        with self.assertRaises(ValueError):
+            perf.compare_reports(single_base, cand_str_skip)
+
+        cand_int_skip = _make_workflow_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
+        )
+        cand_int_skip["cases"]["2014"]["skip_render"] = 0
+        with self.assertRaises(ValueError):
+            perf.compare_reports(single_base, cand_int_skip)
+
+        # Non-finite measurement must fail
+        cand_nan = _make_workflow_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
+        )
+        cand_nan["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [float("nan")] * 3
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_nan)
 
         # Unrounded 79.996% must NOT pass an 80% gate even though it rounds to 80.00%
-        cand_just_under = _make_report(
+        cand_just_under = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 200.04}
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,34 +251,38 @@ class PerfApparatusTests(unittest.TestCase):
             )
 
         # Extra candidate fixture must fail
-        cand_extra_fixture = _make_report(
+        cand_extra_fixture = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
         )
-        cand_extra_fixture["cases"]["2024"] = _make_report(
+        cand_extra_fixture["cases"]["2024"] = _make_workflow_report(
             "2024", {"edit_calculate": 10.0, "total_workflow": 100.0}
         )["cases"]["2024"]
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_extra_fixture)
 
         # Missing fixture_sha256 must fail
-        cand_no_sha = _make_report("2014", {"edit_calculate": 10.0, "total_workflow": 100.0})
+        cand_no_sha = _make_workflow_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
+        )
         del cand_no_sha["cases"]["2014"]["fixture_sha256"]
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_no_sha)
 
         # Failed report (passed=False) must fail
-        cand_failed = _make_report("2014", {"edit_calculate": 10.0, "total_workflow": 100.0})
+        cand_failed = _make_workflow_report(
+            "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}
+        )
         cand_failed["cases"]["2014"]["passed"] = False
         with self.assertRaises(ValueError):
             perf.compare_reports(single_base, cand_failed)
 
         # Incomplete baseline phase_order must fail even when phases map has all keys
-        truncated_order_base = _make_report(
+        truncated_order_base = _make_workflow_report(
             "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}
         )
         truncated_order_base["cases"]["2014"]["phase_order"] = ["total_workflow"]
-        cand_slow_edit = _make_report(
-            "2014", {"edit_calculate": 500.0, "total_workflow": 100.0}
+        cand_slow_edit = _make_workflow_report(
+            "2014", {"edit_calculate": 500.0, "total_workflow": 600.0}
         )
         with self.assertRaises(ValueError):
             perf.compare_reports(truncated_order_base, cand_slow_edit)
@@ -207,7 +291,7 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(truncated_order_base, cand_missing_edit)
 
-        dup_order_base = _make_report(
+        dup_order_base = _make_workflow_report(
             "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}
         )
         dup_order_base["cases"]["2014"]["phase_order"] = [
@@ -225,8 +309,8 @@ class PerfApparatusTests(unittest.TestCase):
 
         # Zero baseline followed by positive candidate must fail regression gate
         # and emit strictly valid JSON (no -Infinity / NaN) when --json-out is used.
-        zero_base = _make_report("2014", {"render_page": 0.0, "total_workflow": 1000.0})
-        zero_cand = _make_report("2014", {"render_page": 5.0, "total_workflow": 100.0})
+        zero_base = _make_workflow_report("2014", {"render_page": 0.0, "total_workflow": 1000.0})
+        zero_cand = _make_workflow_report("2014", {"render_page": 5.0, "total_workflow": 100.0})
         with tempfile.TemporaryDirectory() as tmp:
             p_base = Path(tmp) / "zb.json"
             p_cand = Path(tmp) / "zc.json"
@@ -282,9 +366,13 @@ class PerfApparatusTests(unittest.TestCase):
             self.assertEqual(existing.read_text(encoding="utf-8"), "protected")
 
     def test_exact_boundary_regression_and_nonfinite_thresholds(self) -> None:
-        base = _make_report("2014", {"edit_calculate": 1.0, "total_workflow": 100.0})
-        cand_exact_5pct = _make_report("2014", {"edit_calculate": 1.05, "total_workflow": 100.0})
-        cand_over_5pct = _make_report("2014", {"edit_calculate": 1.051, "total_workflow": 100.0})
+        base = _make_workflow_report("2014", {"edit_calculate": 1.0, "total_workflow": 100.0})
+        cand_exact_5pct = _make_workflow_report(
+            "2014", {"edit_calculate": 1.05, "total_workflow": 100.0}
+        )
+        cand_over_5pct = _make_workflow_report(
+            "2014", {"edit_calculate": 1.051, "total_workflow": 100.0}
+        )
         with tempfile.TemporaryDirectory() as tmp:
             p_base = Path(tmp) / "base.json"
             p_exact = Path(tmp) / "exact.json"
@@ -310,39 +398,39 @@ class PerfApparatusTests(unittest.TestCase):
                     self.assertNotEqual(ctx.exception.code, 0)
 
     def test_compare_rejects_mismatched_or_missing_warmup(self) -> None:
-        cold_base = _make_report(
+        cold_base = _make_workflow_report(
             "2014", {"edit_calculate": 100.0, "total_workflow": 1000.0}, warmup=0
         )
-        warm_cand = _make_report(
+        warm_cand = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=1
         )
         with self.assertRaises(ValueError):
             perf.compare_reports(cold_base, warm_cand)
 
-        missing_warmup = _make_report(
+        missing_warmup = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=1
         )
         del missing_warmup["cases"]["2014"]["warmup"]
         with self.assertRaises(ValueError):
             perf.compare_reports(warm_cand, missing_warmup)
 
-        one_iter_base = _make_report(
+        one_iter_base = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 100.0}, warmup=0, iterations=1
         )
-        three_iter_cand = _make_report(
+        three_iter_cand = _make_workflow_report(
             "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
         )
         with self.assertRaises(ValueError):
             perf.compare_reports(one_iter_base, three_iter_cand)
 
-        missing_iters = _make_report(
+        missing_iters = _make_workflow_report(
             "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=1
         )
         del missing_iters["cases"]["2014"]["iterations"]
         with self.assertRaises(ValueError):
             perf.compare_reports(one_iter_base, missing_iters)
 
-        mismatched_samples = _make_report(
+        mismatched_samples = _make_workflow_report(
             "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
         )
         mismatched_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [1.0]
@@ -350,7 +438,7 @@ class PerfApparatusTests(unittest.TestCase):
             perf.compare_reports(three_iter_cand, mismatched_samples)
 
         # Contradictory aggregate vs samples must fail
-        contradictory = _make_report(
+        contradictory = _make_workflow_report(
             "2014", {"edit_calculate": 10.0, "total_workflow": 10.0}, warmup=0, iterations=3
         )
         contradictory["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
@@ -362,7 +450,7 @@ class PerfApparatusTests(unittest.TestCase):
             perf.compare_reports(three_iter_cand, contradictory)
 
         # Booleans and numeric strings in samples_ms must be rejected
-        bool_samples = _make_report(
+        bool_samples = _make_workflow_report(
             "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
         )
         bool_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
@@ -373,7 +461,7 @@ class PerfApparatusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             perf.compare_reports(three_iter_cand, bool_samples)
 
-        str_samples = _make_report(
+        str_samples = _make_workflow_report(
             "2014", {"edit_calculate": 1.0, "total_workflow": 10.0}, warmup=0, iterations=3
         )
         str_samples["cases"]["2014"]["phases"]["edit_calculate"]["samples_ms"] = [
@@ -386,15 +474,19 @@ class PerfApparatusTests(unittest.TestCase):
 
     def test_exact_80pct_gate_for_even_median_and_mean(self) -> None:
         # Even-count median: [0.6, 0.7] -> 0.65 vs [0.12, 0.14] -> 0.13 (exact 80%)
-        even_base = _make_report("2014", {"total_workflow": 0.65}, iterations=2)
+        even_base = _make_workflow_report("2014", {"total_workflow": 0.65}, iterations=2)
+        even_base["cases"]["2014"]["phases"]["save_pdf"]["samples_ms"] = [0.6, 0.7]
         even_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.6, 0.7]
-        even_cand = _make_report("2014", {"total_workflow": 0.13}, iterations=2)
+        even_cand = _make_workflow_report("2014", {"total_workflow": 0.13}, iterations=2)
+        even_cand["cases"]["2014"]["phases"]["save_pdf"]["samples_ms"] = [0.12, 0.14]
         even_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.12, 0.14]
 
         # Mean: [0.1, 0.2, 0.3] -> 0.2 vs [0.02, 0.04, 0.06] -> 0.04 (exact 80%)
-        mean_base = _make_report("2014", {"total_workflow": 0.2}, iterations=3)
+        mean_base = _make_workflow_report("2014", {"total_workflow": 0.2}, iterations=3)
+        mean_base["cases"]["2014"]["phases"]["save_pdf"]["samples_ms"] = [0.1, 0.2, 0.3]
         mean_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.1, 0.2, 0.3]
-        mean_cand = _make_report("2014", {"total_workflow": 0.04}, iterations=3)
+        mean_cand = _make_workflow_report("2014", {"total_workflow": 0.04}, iterations=3)
+        mean_cand["cases"]["2014"]["phases"]["save_pdf"]["samples_ms"] = [0.02, 0.04, 0.06]
         mean_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ms"] = [0.02, 0.04, 0.06]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -412,11 +504,34 @@ class PerfApparatusTests(unittest.TestCase):
                 perf.main(["compare", str(mb), str(mc), "--metric", "mean_ms", "--min-improvement-pct", "80"]),
                 0,
             )
+            # High-precision Decimal threshold above 80% must NOT be rounded down to float 80.0
+            self.assertEqual(
+                perf.main(
+                    [
+                        "compare",
+                        str(eb),
+                        str(ec),
+                        "--metric",
+                        "median_ms",
+                        "--min-improvement-pct",
+                        "80.000000000000001",
+                    ]
+                ),
+                1,
+            )
 
         # Integer nanosecond samples_ns avoid binary float drift (5,025,000 ns vs 1,005,000 ns = exact 80%)
-        ns_base = _make_report("2014", {"total_workflow": 5.025}, iterations=1)
+        ns_base = _make_workflow_report("2014", {"total_workflow": 5.025}, iterations=1)
+        for comp in ALL_WORKFLOW_COMPONENTS:
+            ns_base["cases"]["2014"]["phases"][comp]["samples_ns"] = (
+                [5_025_000] if comp == "save_pdf" else [0]
+            )
         ns_base["cases"]["2014"]["phases"]["total_workflow"]["samples_ns"] = [5_025_000]
-        ns_cand = _make_report("2014", {"total_workflow": 1.0050000000000001}, iterations=1)
+        ns_cand = _make_workflow_report("2014", {"total_workflow": 1.0050000000000001}, iterations=1)
+        for comp in ALL_WORKFLOW_COMPONENTS:
+            ns_cand["cases"]["2014"]["phases"][comp]["samples_ns"] = (
+                [1_005_000] if comp == "save_pdf" else [0]
+            )
         ns_cand["cases"]["2014"]["phases"]["total_workflow"]["samples_ns"] = [1_005_000]
         with tempfile.TemporaryDirectory() as tmp:
             nb, nc = Path(tmp) / "nb.json", Path(tmp) / "nc.json"
@@ -490,6 +605,32 @@ class PerfApparatusTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             perf.compare_reports(sub_us_base, sub_us_cand)
+
+        # Omitting a component phase while keeping total_workflow must also fail
+        missing_comp_base = {k: v for k, v in components.items() if k != "save_pdf"}
+        missing_comp_cand = {k: v for k, v in components.items() if k != "save_pdf"}
+        with self.assertRaises(ValueError):
+            perf.compare_reports(
+                _make_report("2014", missing_comp_base, iterations=1),
+                _make_report("2014", missing_comp_cand, iterations=1),
+            )
+
+    def test_run_rejects_duplicate_fixture_selections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "mpmb-reader"
+            fake_bin.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate --fixture"):
+                perf.main(
+                    [
+                        "run",
+                        "--binary",
+                        str(fake_bin),
+                        "--fixture",
+                        "synthetic",
+                        "--fixture",
+                        "synthetic",
+                    ]
+                )
 
 
 if __name__ == "__main__":

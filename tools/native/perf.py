@@ -11,11 +11,12 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +40,13 @@ DERIVED_PHASE_COMPONENTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _finite_float(value: str) -> float:
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        raise argparse.ArgumentTypeError(f"Expected a finite number, got {value!r}")
+def _finite_decimal(value: str) -> Decimal:
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"Expected a finite decimal number, got {value!r}") from exc
+    if not parsed.is_finite():
+        raise argparse.ArgumentTypeError(f"Expected a finite decimal number, got {value!r}")
     return parsed
 
 
@@ -113,8 +117,20 @@ def git_rev(root: Path = ROOT) -> str:
 
 def _write_exclusive(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as fh:
-        fh.write(text)
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
+    tmp = path.parent / f".{path.name}.mpmb-tmp-{os.getpid()}-{time.time_ns()}"
+    try:
+        with tmp.open("x", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def compare_reports(
@@ -152,10 +168,17 @@ def compare_reports(
             raise ValueError(
                 f"Incomparable fixture_sha256 for '{fixture}': baseline={b_sha}, candidate={c_sha}"
             )
-        if bool(b_report.get("skip_render", False)) != bool(c_report.get("skip_render", False)):
+        b_skip = b_report.get("skip_render")
+        c_skip = c_report.get("skip_render")
+        if not isinstance(b_skip, bool) or not isinstance(c_skip, bool):
+            raise ValueError(
+                f"Missing or non-boolean skip_render metadata for '{fixture}': "
+                f"baseline={b_skip!r}, candidate={c_skip!r}"
+            )
+        if b_skip != c_skip:
             raise ValueError(
                 f"Incomparable skip_render setting for '{fixture}': "
-                f"baseline={b_report.get('skip_render')}, candidate={c_report.get('skip_render')}"
+                f"baseline={b_skip}, candidate={c_skip}"
             )
         b_warmup = b_report.get("warmup")
         c_warmup = c_report.get("warmup")
@@ -325,8 +348,14 @@ def compare_reports(
             dec_map = side_dec_samples[side_name]
             ns_map = side_ns_samples[side_name]
             for derived_phase, components in DERIVED_PHASE_COMPONENTS.items():
-                if derived_phase not in dec_map or not all(c in dec_map for c in components):
+                if derived_phase not in dec_map:
                     continue
+                missing_components = [c for c in components if c not in dec_map]
+                if missing_components:
+                    raise ValueError(
+                        f"{side_name} includes derived phase '{derived_phase}' for '{fixture}' "
+                        f"but is missing component phases: {missing_components}"
+                    )
                 derived_ns = ns_map.get(derived_phase)
                 comp_ns = [ns_map.get(c) for c in components]
                 if derived_ns is not None and all(c is not None for c in comp_ns):
@@ -417,6 +446,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"Binary not found at {binary}. Build first with: cargo build --release --locked"
         )
     fixtures = args.fixture or ["synthetic"]
+    if len(fixtures) != len(set(fixtures)):
+        seen: set[str] = set()
+        dups = [f for f in fixtures if f in seen or seen.add(f)]
+        raise ValueError(f"Duplicate --fixture selection(s): {dups}")
     run_dir = ROOT / "output" / "testing" / f"perf-{time.time_ns()}"
     run_dir.mkdir(parents=True, exist_ok=True)
     save_dir = run_dir / "saves"
@@ -492,24 +525,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _meets_min_improvement(row: dict[str, Any], min_improvement_pct: float) -> bool:
+def _meets_min_improvement(row: dict[str, Any], min_improvement_pct: Decimal | float) -> bool:
     if row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
         return False
     b_num = Decimal(row["baseline_num"])
     b_den = Decimal(row["baseline_den"])
     c_num = Decimal(row["candidate_num"])
     c_den = Decimal(row["candidate_den"])
-    threshold_dec = Decimal(str(min_improvement_pct))
+    threshold_dec = (
+        min_improvement_pct
+        if isinstance(min_improvement_pct, Decimal)
+        else Decimal(str(min_improvement_pct))
+    )
     if b_num == 0:
         return Decimal(0) >= threshold_dec
     return Decimal(100) * (b_num * c_den - c_num * b_den) >= threshold_dec * (b_num * c_den)
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    if args.min_improvement_pct is not None and not math.isfinite(args.min_improvement_pct):
-        raise ValueError(f"--min-improvement-pct must be finite, got {args.min_improvement_pct!r}")
-    if args.max_regression_pct is not None and not math.isfinite(args.max_regression_pct):
-        raise ValueError(f"--max-regression-pct must be finite, got {args.max_regression_pct!r}")
+    min_imp: Decimal | None = None
+    if args.min_improvement_pct is not None:
+        min_imp = (
+            args.min_improvement_pct
+            if isinstance(args.min_improvement_pct, Decimal)
+            else Decimal(str(args.min_improvement_pct))
+        )
+        if not min_imp.is_finite():
+            raise ValueError(f"--min-improvement-pct must be finite, got {args.min_improvement_pct!r}")
+    max_reg: Decimal | None = None
+    if args.max_regression_pct is not None:
+        max_reg = (
+            args.max_regression_pct
+            if isinstance(args.max_regression_pct, Decimal)
+            else Decimal(str(args.max_regression_pct))
+        )
+        if not max_reg.is_finite():
+            raise ValueError(f"--max-regression-pct must be finite, got {args.max_regression_pct!r}")
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
     diff = compare_reports(baseline, candidate, metric=args.metric)
@@ -518,7 +569,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         _write_exclusive(args.json_out, json.dumps(diff, indent=2, allow_nan=False))
 
     failures: list[str] = []
-    if args.min_improvement_pct is not None:
+    if min_imp is not None:
         target_phase = args.gate_phase
         for fixture, info in diff["fixtures"].items():
             row = next((r for r in info["rows"] if r["phase"] == target_phase), None)
@@ -527,24 +578,24 @@ def cmd_compare(args: argparse.Namespace) -> int:
             elif row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
                 failures.append(
                     f"{fixture} {target_phase}: zero baseline regressed to {row['candidate_ms']:.3f} ms "
-                    f"(< target {args.min_improvement_pct:.2f}%)"
+                    f"(< target {min_imp:.2f}%)"
                 )
-            elif not _meets_min_improvement(row, args.min_improvement_pct):
+            elif not _meets_min_improvement(row, min_imp):
                 failures.append(
-                    f"{fixture} {target_phase}: {row['improvement_pct_exact']:.4f}% < target {args.min_improvement_pct:.2f}%"
+                    f"{fixture} {target_phase}: {row['improvement_pct_exact']:.4f}% < target {min_imp}%"
                 )
-    if args.max_regression_pct is not None:
+    if max_reg is not None:
         for fixture, info in diff["fixtures"].items():
             for row in info["rows"]:
                 if row.get("zero_baseline_regression") or row["improvement_pct_exact"] is None:
                     failures.append(
                         f"{fixture} {row['phase']}: regressed from 0.000 ms to {row['candidate_ms']:.3f} ms "
-                        f"(limit {args.max_regression_pct:.2f}%)"
+                        f"(limit {max_reg:.2f}%)"
                     )
-                elif not _meets_min_improvement(row, -args.max_regression_pct):
+                elif not _meets_min_improvement(row, -max_reg):
                     failures.append(
                         f"{fixture} {row['phase']}: regressed by {-row['improvement_pct_exact']:.4f}% "
-                        f"(limit {args.max_regression_pct:.2f}%)"
+                        f"(limit {max_reg}%)"
                     )
     if failures:
         print("\nGATE FAILED:", file=sys.stderr)
@@ -594,13 +645,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cmp_p.add_argument(
         "--min-improvement-pct",
-        type=_finite_float,
+        type=_finite_decimal,
         default=None,
         help="Require at least this percent reduction on --gate-phase",
     )
     cmp_p.add_argument(
         "--max-regression-pct",
-        type=_finite_float,
+        type=_finite_decimal,
         default=None,
         help="Fail if any phase regresses by more than this percent",
     )

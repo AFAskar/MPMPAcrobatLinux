@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../.."
-exec "${MPMB_PYTHON:-python3}" tools/native/perf.py "$@"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec "${MPMB_PYTHON:-python3}" "$SCRIPT_DIR/perf.py" "$@"

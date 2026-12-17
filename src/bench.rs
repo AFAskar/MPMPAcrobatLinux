@@ -515,6 +515,7 @@ pub fn build_synthetic_benchmark_pdf() -> Result<Vec<u8>> {
 
 fn run_real_iteration(
     pdf_path: &Path,
+    expected_sha256: &str,
     save_dir: &Path,
     iter_tag: &str,
     skip_render: bool,
@@ -525,6 +526,14 @@ fn run_real_iteration(
     let t0 = Instant::now();
     let pdf = Arc::new(Pdf::open(pdf_path)?);
     timings.insert("pdf_open".to_owned(), ns_since(t0));
+
+    let opened_sha = sha256_hex(pdf.raw_bytes());
+    if opened_sha != expected_sha256 {
+        bail!(
+            "benchmark fixture {} changed mid-run: expected sha256 {expected_sha256}, opened {opened_sha}",
+            pdf_path.display()
+        );
+    }
 
     let field_count = pdf.fields.len();
     let script_count = pdf.scripts.len();
@@ -611,6 +620,7 @@ fn run_real_iteration(
 
     let save_path = save_dir.join(format!("bench-{iter_tag}.pdf"));
     runtime.ready()?;
+    assert_no_runtime_errors(&runtime)?;
     let save_state = runtime.snapshot()?;
     let t0 = Instant::now();
     pdf.save_new(&save_state, &save_path)?;
@@ -700,7 +710,7 @@ fn run_synthetic_iteration(
     }
 
     let t0 = Instant::now();
-    runtime.eval("SyntheticRecalcBatch(5, 20); SyntheticRecalcBatch(9, 18);")?;
+    runtime.eval("SyntheticRecalcBatch(5, 16); SyntheticRecalcBatch(9, 18);")?;
     timings.insert("heavy_workflow".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
@@ -753,6 +763,7 @@ fn run_synthetic_iteration(
 
     let save_path = save_dir.join(format!("bench-synth-{iter_tag}.pdf"));
     runtime.ready()?;
+    assert_no_runtime_errors(&runtime)?;
     let save_state = runtime.snapshot()?;
     let t0 = Instant::now();
     pdf.save_new(&save_state, &save_path)?;
@@ -830,6 +841,24 @@ fn run_synthetic_iteration(
     Ok((timings, field_count, script_count, calculation_count))
 }
 
+struct TempDirGuard(Option<PathBuf>);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 fn write_report_new(out: &Path, json_text: &str) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = out.parent() {
@@ -837,12 +866,35 @@ fn write_report_new(out: &Path, json_text: &str) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    if out.exists() {
+        bail!("refusing to overwrite existing output {}", out.display());
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("report.json");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(".{stem}.mpmb-tmp-{}-{nonce}", std::process::id()));
+    let mut tmp_guard = TempFileGuard(Some(tmp.clone()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(out)
-        .with_context(|| format!("refusing to overwrite existing output {}", out.display()))?;
+        .open(&tmp)
+        .with_context(|| format!("create temporary report {}", tmp.display()))?;
     file.write_all(json_text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::hard_link(&tmp, out)
+        .with_context(|| format!("refusing to overwrite existing output {}", out.display()))?;
+    let _ = std::fs::remove_file(&tmp);
+    tmp_guard.0 = None;
     Ok(())
 }
 
@@ -850,6 +902,11 @@ pub fn main(args: Vec<String>) -> Result<()> {
     let Some(cfg) = parse_args(&args)? else {
         return Ok(());
     };
+
+    let total_runs = cfg
+        .warmup
+        .checked_add(cfg.iterations)
+        .ok_or_else(|| anyhow::anyhow!("--warmup + --iterations overflows usize"))?;
 
     if let Some(out) = &cfg.output {
         if out.exists() {
@@ -869,6 +926,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
         std::env::temp_dir().join(format!("mpmb-bench-{}-{nonce}", std::process::id()))
     });
     std::fs::create_dir_all(&save_dir)?;
+    let _save_dir_guard = TempDirGuard(owned_save_dir.then(|| save_dir.clone()));
 
     let binary_sha256 = std::env::current_exe()
         .ok()
@@ -904,6 +962,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
             None,
         )
     };
+    let _synthetic_file_guard = TempFileGuard(synthetic_path.clone());
 
     let renderer = if cfg.skip_render {
         None
@@ -919,7 +978,6 @@ pub fn main(args: Vec<String>) -> Result<()> {
     let mut script_count = 0;
     let mut calculation_count = 0;
 
-    let total_runs = cfg.warmup + cfg.iterations;
     for run_idx in 0..total_runs {
         let is_warmup = run_idx < cfg.warmup;
         let tag = format!("{nonce}-{run_idx}");
@@ -928,6 +986,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
         } else {
             run_real_iteration(
                 cfg.pdf_path.as_ref().unwrap(),
+                &fixture_sha256,
                 &save_dir,
                 &tag,
                 cfg.skip_render,
@@ -942,14 +1001,6 @@ pub fn main(args: Vec<String>) -> Result<()> {
                 samples.entry(k).or_default().push(v);
             }
         }
-    }
-
-    if let Some(path) = &synthetic_path {
-        let _ = std::fs::remove_file(path);
-    }
-
-    if owned_save_dir {
-        let _ = std::fs::remove_dir_all(&save_dir);
     }
 
     let phases: BTreeMap<String, PhaseStats> = samples

@@ -75,9 +75,9 @@ var __host = (function () {
     let dot=n.indexOf('.');
     while(dot>=0){
       const p=n.slice(0,dot);
-      let list=prefixIndex[p];
-      if(!list)prefixIndex[p]=list=[];
-      list.push(n);
+      let set=prefixIndex[p];
+      if(!set)prefixIndex[p]=set=new Set();
+      set.add(n);
       dot=n.indexOf('.',dot+1);
     }
   }
@@ -85,11 +85,10 @@ var __host = (function () {
     let dot=n.indexOf('.');
     while(dot>=0){
       const p=n.slice(0,dot);
-      const list=prefixIndex[p];
-      if(list){
-        const idx=list.indexOf(n);
-        if(idx>=0)list.splice(idx,1);
-        if(!list.length)delete prefixIndex[p];
+      const set=prefixIndex[p];
+      if(set){
+        set.delete(n);
+        if(!set.size)delete prefixIndex[p];
       }
       dot=n.indexOf('.',dot+1);
     }
@@ -161,7 +160,7 @@ var __host = (function () {
     get valueAsString(){return String(this._raw)},
     get numItems(){return this.items.length},
     getItemAt(i,exportValue){let v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v},
-    setItems(items){const next=items.slice();if(!sameJson(this.items,next)){dirtyFields.add(this.name);revision++;}this.items=next},
+    setItems(items){const next=items.slice();const nextJson=JSON.stringify(next);if(JSON.stringify(this.items)!==nextJson){dirtyFields.add(this.name);revision++;}this.items=next},
     clearItems(){if(this.items.length){dirtyFields.add(this.name);revision++;}this.items=[]},
     insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);dirtyFields.add(this.name);revision++},
     deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length){dirtyFields.add(this.name);revision++}},
@@ -229,7 +228,7 @@ var __host = (function () {
     },
     rect:{get(){return widgetRect(this,0)},set(r){setWidgetRect(this,0,r)}},
     currentValueIndices:{
-      get(){const items=this.items;if(!items.length)return this._exportFlags&2097152?[]:-1;const values=Array.isArray(this.value)?this.value:[this.value];const found=[];for(let i=0;i<items.length;i++){const exp=String(this.getItemAt(i,true));for(let j=0;j<values.length;j++){if(String(values[j])===exp){found.push(i);break;}}}return this._exportFlags&2097152?found:found.length?found[0]:-1},
+      get(){const items=this.items;if(!items.length)return this._exportFlags&2097152?[]:-1;const values=Array.isArray(this.value)?this.value:[this.value];const found=[];for(let i=0;i<items.length;i++){if(!(i in items))continue;const exp=String(this.getItemAt(i,true));for(let j=0;j<values.length;j++){if(!(j in values))continue;if(String(values[j])===exp){found.push(i);break;}}}return this._exportFlags&2097152?found:found.length?found[0]:-1},
       set(v){const ids=Array.isArray(v)?v:[v];if(ids.some(i=>!Number.isInteger(Number(i))||Number(i)<0||Number(i)>=this.items.length))throw Error('Invalid choice index');this.value=this._exportFlags&2097152?ids.map(i=>this.getItemAt(Number(i),true)):this.getItemAt(Number(ids[0]),true)}
     },
     page:{get(){const w=this._widgets;if(w.length===1)return w[0].page;if(!w.length)return -1;return w.map(x=>x.page)}},
@@ -341,8 +340,9 @@ var __host = (function () {
     let richDataLoaded=false,richData=null;
     function getRichData(){
       if(!richDataLoaded){
+        const loaded=richInput===undefined?((key==='K'||key==='V')?(String(value)?richChanges(value):null):copyData(initialRichRaw||[])):copyData(richInput);
+        richData=loaded;
         richDataLoaded=true;
-        richData=richInput===undefined?((key==='K'||key==='V')?(String(value)?richChanges(value):null):copyData(initialRichRaw||[])):copyData(richInput);
       }
       return richData;
     }
@@ -350,7 +350,7 @@ var __host = (function () {
       get value(){return eventValue},
       set value(v){if(isValueEvent){if(typeof v!=='string'&&typeof v!=='number'){const error=new Error('Set not possible, invalid or unknown.');error.name='InvalidSetError';throw error;}v=String(v);}eventValue=v;valueWritten=true;},
       get richValue(){if(f.type!=='text'||!f._richText||!isValueEvent)return invalidFieldGet();return copyData(getRichData())},
-      set richValue(v){if(f.type!=='text'||!f._richText)return unsupported('Event.richValue on plain field');if(v!==null&&!Array.isArray(v))return unsupported('Event.richValue non-array assignment');richDataLoaded=true;richData=copyData(v);richWritten=true;},
+      set richValue(v){if(f.type!=='text'||!f._richText)return unsupported('Event.richValue on plain field');if(v!==null&&!Array.isArray(v))return unsupported('Event.richValue non-array assignment');const copied=copyData(v);richData=copied;richDataLoaded=true;richWritten=true;},
     };
     if(extra)Object.assign(e,extra);
     Object.defineProperties(e,{_valueWritten:{get(){return valueWritten}},_richWritten:{get(){return richWritten}},_richData:{get(){return f._richText?copyData(getRichData()):null}}});
@@ -487,7 +487,7 @@ var __host = (function () {
     }
     def.description.elements=items.map(build).filter(Boolean);const result=execDialog(def);return Object.prototype.hasOwnProperty.call(choices,result)?choices[result]:null;
   }
-  return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,prefixChildren(p){return prefixIndex[p]},get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
+  return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,prefixChildren(p){return prefixIndex[p]?Array.from(prefixIndex[p]):null},get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
     consoleView(){return copyData(consoleState)},
     consoleVisible(visible){consoleState.visible=!!visible},
     consolePrint(message){consoleState.messages.push({document:data.file,text:message});__log(message)},

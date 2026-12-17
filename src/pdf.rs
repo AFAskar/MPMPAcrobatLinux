@@ -1014,6 +1014,10 @@ impl Pdf {
             .unwrap_or_else(|| self.doc.get_pages().len())
     }
 
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.cache.raw_bytes
+    }
+
     fn font_index(&self) -> Result<&FontIndex> {
         if let Some(cached) = self.cache.font_index.get() {
             return Ok(cached);
@@ -1035,7 +1039,7 @@ impl Pdf {
             let Ok(base_font) = font.get(b"BaseFont").and_then(Object::as_name) else {
                 continue;
             };
-            let Some(stream) = font
+            let Some(cid) = font
                 .get(b"DescendantFonts")
                 .ok()
                 .and_then(|value| resolved(&self.doc, value).ok())
@@ -1043,10 +1047,23 @@ impl Pdf {
                 .and_then(|values| values.first())
                 .and_then(|value| resolved(&self.doc, value).ok())
                 .and_then(|value| value.as_dict().ok())
-                .and_then(|cid| cid.get(b"FontDescriptor").ok())
+            else {
+                continue;
+            };
+            let Some(stream) = cid
+                .get(b"FontDescriptor")
+                .ok()
                 .and_then(|value| resolved(&self.doc, value).ok())
                 .and_then(|value| value.as_dict().ok())
                 .and_then(|descriptor| descriptor.get(b"FontFile2").ok())
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_stream().ok())
+            else {
+                continue;
+            };
+            let Some(gidmap_stream) = cid
+                .get(b"CIDToGIDMap")
+                .ok()
                 .and_then(|value| resolved(&self.doc, value).ok())
                 .and_then(|value| value.as_stream().ok())
             else {
@@ -1060,6 +1077,32 @@ impl Pdf {
             } else {
                 stream.content.clone()
             };
+            let gidmap_bytes = if gidmap_stream.dict.has(b"Filter") {
+                match gidmap_stream.decompressed_content() {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            } else {
+                gidmap_stream.content.clone()
+            };
+            let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
+                continue;
+            };
+            if gidmap_bytes.len() != 65536 * 2 {
+                continue;
+            }
+            let mut expected_gids = vec![0u8; 65536 * 2];
+            for code in 0..65536u32 {
+                if let Some(ch) = char::from_u32(code) {
+                    if let Some(gid) = face.glyph_index(ch) {
+                        expected_gids[code as usize * 2..code as usize * 2 + 2]
+                            .copy_from_slice(&gid.0.to_be_bytes());
+                    }
+                }
+            }
+            if gidmap_bytes != expected_gids {
+                continue;
+            }
             let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
             let key = (String::from_utf8_lossy(base_font).into_owned(), digest);
             unicode.entry(key).or_insert(id);
