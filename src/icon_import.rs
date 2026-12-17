@@ -775,6 +775,7 @@ mod tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: p.join("sheet.pdf"),
             templates: std::collections::BTreeMap::new(),
+            cache: Default::default(),
         };
         let (w1, bytes1) =
             icon_stream_pdf(&pdf, &json!({"field":"SaveIMG.Patreon","face":0})).unwrap();

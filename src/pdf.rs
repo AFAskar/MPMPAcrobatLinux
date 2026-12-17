@@ -64,6 +64,31 @@ pub enum CalculationEntry {
     Preserved { reference: ObjectId },
 }
 
+type UnicodeFontIndex = HashMap<(Vec<u8>, [u8; 32]), ObjectId>;
+
+type FontIndex = (BTreeMap<String, EmbeddedFont>, UnicodeFontIndex);
+
+#[derive(Default)]
+pub struct PdfCache {
+    font_index: std::sync::OnceLock<FontIndex>,
+}
+
+pub(super) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    <sha2::Sha256 as sha2::Digest>::digest(bytes).into()
+}
+
+pub(super) fn insert_bounded<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+    max_entries: usize,
+) {
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
 pub struct Pdf {
     pub doc: Document,
     pub fields: BTreeMap<String, Field>,
@@ -73,6 +98,7 @@ pub struct Pdf {
     pub bookmarks: Value,
     pub path: PathBuf,
     pub templates: BTreeMap<String, Template>,
+    pub cache: PdfCache,
 }
 fn resolved<'a>(d: &'a Document, o: &'a Object) -> Result<&'a Object> {
     Ok(d.dereference(o)?.1)
@@ -744,22 +770,21 @@ fn bookmarks(
     }
     Ok(result)
 }
-fn find_existing_unicode_font(
-    doc: &Document,
-    name: &str,
-    expected_bytes: &[u8],
-) -> Option<ObjectId> {
+fn index_existing_unicode_fonts(doc: &Document) -> UnicodeFontIndex {
+    let mut index = UnicodeFontIndex::new();
     for (&id, obj) in &doc.objects {
         let Ok(dict) = obj.as_dict() else {
             continue;
         };
         if dict.get(b"Type").and_then(Object::as_name).ok() != Some(b"Font")
             || dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Type0")
-            || dict.get(b"BaseFont").and_then(Object::as_name).ok() != Some(name.as_bytes())
             || dict.get(b"Encoding").and_then(Object::as_name).ok() != Some(b"Identity-H")
         {
             continue;
         }
+        let Ok(base_font) = dict.get(b"BaseFont").and_then(Object::as_name) else {
+            continue;
+        };
         let Ok(descendants) = dict.get(b"DescendantFonts").and_then(Object::as_array) else {
             continue;
         };
@@ -784,26 +809,47 @@ fn find_existing_unicode_font(
         let raw = stream
             .decompressed_content()
             .unwrap_or_else(|_| stream.content.clone());
-        if raw.as_slice() == expected_bytes {
-            return Some(id);
-        }
+        index
+            .entry((base_font.to_vec(), sha256_bytes(&raw)))
+            .or_insert(id);
     }
-    None
+    index
 }
 
 fn ensure_unicode_font(
     doc: &mut Document,
+    index: &mut UnicodeFontIndex,
     bytes: Vec<u8>,
     name: &str,
 ) -> Result<(ObjectId, Vec<u8>)> {
-    if let Some(existing) = find_existing_unicode_font(doc, name, &bytes) {
+    let digest = sha256_bytes(&bytes);
+    let key = (name.as_bytes().to_vec(), digest);
+    if let Some(&existing) = index.get(&key) {
         return Ok((existing, bytes));
     }
-    unicode_font(doc, bytes, name)
+    let (id, bytes) = unicode_font_with_digest(doc, bytes, name, digest)?;
+    index.insert(key, id);
+    Ok((id, bytes))
 }
 
-fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(ObjectId, Vec<u8>)> {
-    let face = ttf_parser::Face::parse(&bytes, 0)?;
+#[derive(Clone)]
+struct UnicodeFontBlueprint {
+    file_stream: Stream,
+    descriptor_dict: Dictionary,
+    gidmap_stream: Stream,
+    widths: Vec<Object>,
+    unicode_stream: Stream,
+}
+
+const MAX_UNICODE_FONT_BLUEPRINTS: usize = 16;
+
+type UnicodeFontBlueprintCache = HashMap<(String, [u8; 32]), UnicodeFontBlueprint>;
+
+static UNICODE_FONT_BLUEPRINTS: std::sync::OnceLock<std::sync::Mutex<UnicodeFontBlueprintCache>> =
+    std::sync::OnceLock::new();
+
+fn build_unicode_font_blueprint(bytes: &[u8], name: &str) -> Result<UnicodeFontBlueprint> {
+    let face = ttf_parser::Face::parse(bytes, 0)?;
     let units = face.units_per_em() as f32;
     let scale = |n: i16| n as f32 * 1000. / units;
     let bbox = face.global_bounding_box();
@@ -822,19 +868,88 @@ fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(Objec
             }
         }
     }
-    let file = doc.add_object(Stream::new(
-        dictionary! {"Length1"=>bytes.len() as i64},
-        bytes.clone(),
-    ));
-    let descriptor=doc.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>name,"Flags"=>32,"FontBBox"=>vec![scale(bbox.x_min).into(),scale(bbox.y_min).into(),scale(bbox.x_max).into(),scale(bbox.y_max).into()],"ItalicAngle"=>0,"Ascent"=>scale(face.ascender()),"Descent"=>scale(face.descender()),"CapHeight"=>scale(face.capital_height().unwrap_or(face.ascender())),"StemV"=>80,"FontFile2"=>file});
-    let gidmap = doc.add_object(Stream::new(dictionary! {}, gids));
-    let cid=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name,"CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},"FontDescriptor"=>descriptor,"DW"=>1000,"W"=>widths,"CIDToGIDMap"=>gidmap});
-    let cmap=b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
-    let unicode = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
-    Ok((doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H","DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode}),bytes))
+    let mut file_stream = Stream::new(dictionary! {"Length1"=>bytes.len() as i64}, bytes.to_vec());
+    file_stream.compress()?;
+    let mut gidmap_stream = Stream::new(dictionary! {}, gids);
+    gidmap_stream.compress()?;
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
+    let mut unicode_stream = Stream::new(dictionary! {}, cmap.to_vec());
+    unicode_stream.compress()?;
+    let descriptor_dict = dictionary! {
+        "Type"=>"FontDescriptor",
+        "FontName"=>name,
+        "Flags"=>32,
+        "FontBBox"=>vec![scale(bbox.x_min).into(),scale(bbox.y_min).into(),scale(bbox.x_max).into(),scale(bbox.y_max).into()],
+        "ItalicAngle"=>0,
+        "Ascent"=>scale(face.ascender()),
+        "Descent"=>scale(face.descender()),
+        "CapHeight"=>scale(face.capital_height().unwrap_or(face.ascender())),
+        "StemV"=>80,
+    };
+    Ok(UnicodeFontBlueprint {
+        file_stream,
+        descriptor_dict,
+        gidmap_stream,
+        widths,
+        unicode_stream,
+    })
+}
+
+#[cfg(test)]
+fn cached_unicode_font_blueprint(
+    cache: &mut UnicodeFontBlueprintCache,
+    bytes: &[u8],
+    name: &str,
+    digest: [u8; 32],
+) -> Result<UnicodeFontBlueprint> {
+    let key = (name.to_owned(), digest);
+    if let Some(cached) = cache.get(&key) {
+        return Ok(cached.clone());
+    }
+    let built = build_unicode_font_blueprint(bytes, name)?;
+    insert_bounded(cache, key, built.clone(), MAX_UNICODE_FONT_BLUEPRINTS);
+    Ok(built)
+}
+
+fn unicode_font_with_digest(
+    doc: &mut Document,
+    bytes: Vec<u8>,
+    name: &str,
+    digest: [u8; 32],
+) -> Result<(ObjectId, Vec<u8>)> {
+    let cache = UNICODE_FONT_BLUEPRINTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (name.to_owned(), digest);
+    let cached = cache.lock().ok().and_then(|g| g.get(&key).cloned());
+    let bp = if let Some(cached) = cached {
+        cached
+    } else {
+        let built = build_unicode_font_blueprint(&bytes, name)?;
+        if let Ok(mut guard) = cache.lock() {
+            insert_bounded(&mut guard, key, built.clone(), MAX_UNICODE_FONT_BLUEPRINTS);
+        }
+        built
+    };
+    let file = doc.add_object(bp.file_stream);
+    let mut descriptor_dict = bp.descriptor_dict;
+    descriptor_dict.set("FontFile2", file);
+    let descriptor = doc.add_object(descriptor_dict);
+    let gidmap = doc.add_object(bp.gidmap_stream);
+    let cid = doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name,"CIDSystemInfo"=>dictionary! {"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},"FontDescriptor"=>descriptor,"DW"=>1000,"W"=>bp.widths,"CIDToGIDMap"=>gidmap});
+    let unicode = doc.add_object(bp.unicode_stream);
+    Ok((
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H","DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode}),
+        bytes,
+    ))
+}
+
+#[cfg(test)]
+fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(ObjectId, Vec<u8>)> {
+    let digest = sha256_bytes(&bytes);
+    unicode_font_with_digest(doc, bytes, name, digest)
 }
 // Reuse embedded TrueType faces and their actual metrics when the field's
 // requested font covers its text. Paid font bytes stay inside disposable PDFs.
+#[derive(Clone)]
 struct EmbeddedFont {
     bytes: Vec<u8>,
     metrics: appearance::RichFontMetrics,
@@ -866,6 +981,16 @@ impl Pdf {
         )
         .context("read PDF")?;
         Self::from_document(path, doc, false)
+    }
+
+    fn font_index(&self) -> Result<&FontIndex> {
+        if let Some(cached) = self.cache.font_index.get() {
+            return Ok(cached);
+        }
+        let embedded = embedded_fonts::collect(&self.doc)?;
+        let unicode = index_existing_unicode_fonts(&self.doc);
+        let _ = self.cache.font_index.set((embedded, unicode));
+        Ok(self.cache.font_index.get().expect("font_index initialized"))
     }
 
     fn from_document(path: PathBuf, doc: Document, canonicalize_path: bool) -> Result<Self> {
@@ -989,6 +1114,7 @@ impl Pdf {
             } else {
                 path.to_owned()
             },
+            cache: PdfCache::default(),
         })
     }
     // Serialization is a projection of the JS state; this document is never edited independently.
@@ -1022,7 +1148,9 @@ impl Pdf {
             doc.get_dictionary_mut(form)?.set("CO", ids);
         }
         let icon_source = doc.clone();
-        let mut embedded = embedded_fonts::collect(&doc)?;
+        let (base_embedded, base_unicode) = self.font_index()?;
+        let mut embedded = base_embedded.clone();
+        let mut unicode_index = base_unicode.clone();
         let mut installed_fonts = installed_fonts::Resolver::default();
         let mut font_cache = BTreeMap::new();
         let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
@@ -1332,6 +1460,7 @@ impl Pdf {
                             let fallback_bytes = installed_fonts::fallback_bytes()?;
                             fallback_font = Some(ensure_unicode_font(
                                 &mut doc,
+                                &mut unicode_index,
                                 fallback_bytes,
                                 "MPMBDejaVuSans",
                             )?);
@@ -1504,6 +1633,7 @@ impl Pdf {
                         let asset = &embedded[key];
                         let mapped = ensure_unicode_font(
                             &mut doc,
+                            &mut unicode_index,
                             asset.bytes.clone(),
                             &format!("MPMB{}", asset.font_name),
                         )?;
@@ -1516,6 +1646,7 @@ impl Pdf {
                     let fallback_bytes = installed_fonts::fallback_bytes()?;
                     fallback_font = Some(ensure_unicode_font(
                         &mut doc,
+                        &mut unicode_index,
                         fallback_bytes,
                         "MPMBDejaVuSans",
                     )?);
@@ -1587,7 +1718,7 @@ impl Pdf {
         }
         for object in doc.objects.values_mut() {
             if let Object::Stream(stream) = object {
-                if stream.allows_compression {
+                if stream.allows_compression && !stream.dict.has(b"Filter") {
                     stream.compress()?;
                 }
             }
@@ -1827,6 +1958,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -1897,6 +2029,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bold_hi = "\u{1D407}\u{1D422} \u{1F525}";
         let bytes = pdf
@@ -2047,6 +2180,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic-icons.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -2570,5 +2704,78 @@ mod action_tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["destinationPage"], json!(0));
         assert_eq!(items[1]["destinationPage"], json!(1));
+    }
+
+    #[test]
+    fn unicode_font_blueprint_cache_keys_on_name_and_bytes_and_is_bounded() {
+        let regular = std::fs::read(installed_fonts::test_font_path("DejaVuSans")).unwrap();
+        let bold = std::fs::read(installed_fonts::test_font_path("DejaVuSans-Bold")).unwrap();
+        let mut cache = UnicodeFontBlueprintCache::new();
+        let bp_reg =
+            cached_unicode_font_blueprint(&mut cache, &regular, "MPMBTest", sha256_bytes(&regular))
+                .unwrap();
+        let bp_bold_same_name =
+            cached_unicode_font_blueprint(&mut cache, &bold, "MPMBTest", sha256_bytes(&bold))
+                .unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(bp_reg.file_stream.decompressed_content().unwrap(), regular);
+        assert_eq!(
+            bp_bold_same_name
+                .file_stream
+                .decompressed_content()
+                .unwrap(),
+            bold
+        );
+        assert_ne!(
+            bp_reg.file_stream.content,
+            bp_bold_same_name.file_stream.content
+        );
+
+        // Same bytes under a different PDF font name produce a separate entry.
+        cached_unicode_font_blueprint(&mut cache, &regular, "MPMBOther", sha256_bytes(&regular))
+            .unwrap();
+        assert_eq!(cache.len(), 3);
+
+        // Re-inserting an existing key at capacity does not clear the cache;
+        // inserting a new key past capacity clears and retains the new entry.
+        let mut bounded = HashMap::new();
+        for i in 0..MAX_UNICODE_FONT_BLUEPRINTS {
+            insert_bounded(&mut bounded, i, i, MAX_UNICODE_FONT_BLUEPRINTS);
+        }
+        assert_eq!(bounded.len(), MAX_UNICODE_FONT_BLUEPRINTS);
+        insert_bounded(&mut bounded, 0, 99, MAX_UNICODE_FONT_BLUEPRINTS);
+        assert_eq!(bounded.len(), MAX_UNICODE_FONT_BLUEPRINTS);
+        assert_eq!(bounded[&0], 99);
+        insert_bounded(
+            &mut bounded,
+            MAX_UNICODE_FONT_BLUEPRINTS,
+            123,
+            MAX_UNICODE_FONT_BLUEPRINTS,
+        );
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[&MAX_UNICODE_FONT_BLUEPRINTS], 123);
+    }
+
+    #[test]
+    fn unicode_font_index_reuses_exact_match_and_rejects_different_bytes() {
+        let regular = std::fs::read(installed_fonts::test_font_path("DejaVuSans")).unwrap();
+        let bold = std::fs::read(installed_fonts::test_font_path("DejaVuSans-Bold")).unwrap();
+        let mut doc = Document::with_version("1.7");
+        let (first_id, _) = unicode_font(&mut doc, regular.clone(), "MPMBShared").unwrap();
+        let mut index = index_existing_unicode_fonts(&doc);
+        let (reused_id, _) =
+            ensure_unicode_font(&mut doc, &mut index, regular.clone(), "MPMBShared").unwrap();
+        assert_eq!(reused_id, first_id);
+
+        // Same BaseFont name with different font bytes must not reuse first_id.
+        let (different_id, _) =
+            ensure_unicode_font(&mut doc, &mut index, bold, "MPMBShared").unwrap();
+        assert_ne!(different_id, first_id);
+
+        // Same bytes with a different BaseFont name must also allocate a new font.
+        let (renamed_id, _) =
+            ensure_unicode_font(&mut doc, &mut index, regular, "MPMBShared2").unwrap();
+        assert_ne!(renamed_id, first_id);
+        assert_ne!(renamed_id, different_id);
     }
 }

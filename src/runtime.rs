@@ -1723,6 +1723,7 @@ mod tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("Cargo.toml"),
             templates: std::collections::BTreeMap::new(),
+            cache: Default::default(),
         });
         let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         assert_eq!(rt.eval("started").unwrap(), json!(0));

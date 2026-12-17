@@ -642,6 +642,7 @@ mod tests {
             info: json!({}),
             bookmarks: json!({}),
             path: PathBuf::new(),
+            cache: Default::default(),
         }
     }
     #[test]

@@ -3580,6 +3580,7 @@ mod dialog_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("Cargo.toml"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let rt = Runtime::new(&Arc::new(pdf), vec![], vec![], false, None, None).unwrap();
         rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).unwrap();
