@@ -2812,6 +2812,28 @@ mod tests {
             "Rect" => vec![110.into(), 490.into(), 150.into(), 510.into()],
             "P" => page, "F" => 4,
         });
+        let multi_w0 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 450.into(), 60.into(), 470.into()],
+            "P" => page, "F" => 4,
+        });
+        let multi_w1 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget",
+            "Rect" => vec![70.into(), 450.into(), 120.into(), 470.into()],
+            "P" => page, "F" => 4,
+        });
+        let multi_parent = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Multi"),
+            "V" => Object::string_literal("m"),
+            "Kids" => vec![multi_w0.into(), multi_w1.into()],
+        });
+        doc.get_dictionary_mut(multi_w0)
+            .unwrap()
+            .set("Parent", multi_parent);
+        doc.get_dictionary_mut(multi_w1)
+            .unwrap()
+            .set("Parent", multi_parent);
         doc.get_dictionary_mut(page).unwrap().set(
             "Annots",
             vec![
@@ -2826,6 +2848,8 @@ mod tests {
                 rem_a.into(),
                 rem_b.into(),
                 rem_c.into(),
+                multi_w0.into(),
+                multi_w1.into(),
             ],
         );
         let form = doc.add_object(dictionary! {
@@ -2841,6 +2865,7 @@ mod tests {
                 rem_a.into(),
                 rem_b.into(),
                 rem_c.into(),
+                multi_parent.into(),
             ],
         });
         let root = doc.add_object(dictionary! {
@@ -2865,7 +2890,17 @@ mod tests {
                     calculateNow();
                     g.setFocus();
                     g.setAction('Validate', 'event.rc = true;');
-                    var w = getField('Group.A.0');
+                    var w1 = getField('Multi.1');
+                    w1.getArray()[0].display = display.hidden;
+                    // Stale field reference calling setAction('Format', '') must not disable a replacement field.
+                    var oldRef = Object.create(Object.getPrototypeOf(getField('Group.B')));
+                    Object.defineProperty(oldRef, 'name', { value: 'Group.B' });
+                    oldRef._actions = { F: "event.value = '$' + event.value;" };
+                    oldRef._widgets = [];
+                    getField('Group.B').setAction('Calculate', 'event.value = 2;');
+                    getField('Group.B').setAction('Format', "event.value = '$' + event.value;");
+                    oldRef.setAction('Format', '');
+                    calculateNow();
                     getField('Checks').checkThisBox(0, true);
                     getField('Lists').clearItems();
                     var clearedA = getField('Lists.A').numItems;
@@ -2881,7 +2916,8 @@ mod tests {
                     return JSON.stringify({
                         a: getField('Group.A').value,
                         b: getField('Group.B').value,
-                        widgetArrayMatchesBase: w.getArray()[0] === getField('Group.A'),
+                        multiFlags: getField('Multi')._widgets.map(function(x){ return x.flags; }),
+                        bFormatted: getField('Group.B')._formatted,
                         boxA: getField('Checks.A').value,
                         boxB: getField('Checks.B').value,
                         clearedA: clearedA,
@@ -2901,7 +2937,8 @@ mod tests {
         let ok: Value = serde_json::from_str(&ok_str).unwrap();
         assert_eq!(ok["a"], json!(3));
         assert_eq!(ok["b"], json!(2));
-        assert_eq!(ok["widgetArrayMatchesBase"], json!(true));
+        assert_eq!(ok["multiFlags"], json!([4, 6]));
+        assert_eq!(ok["bFormatted"], json!("$2"));
         assert_eq!(ok["boxA"], json!("Yes"));
         assert_eq!(ok["boxB"], json!("Yes"));
         assert_eq!(ok["clearedA"], json!(0));
@@ -2915,7 +2952,7 @@ mod tests {
         assert_eq!(ok["remC"], json!("new"));
 
         let snap = rt.snapshot().unwrap();
-        assert_eq!(snap["__order"], json!(["Group.A"]));
+        assert_eq!(snap["__order"], json!(["Group.A", "Group.B"]));
         assert_eq!(snap["Group.A"]["value"], json!("3"));
         assert_eq!(snap["Checks.A"]["value"], json!("Yes"));
         assert_eq!(snap["Checks.B"]["value"], json!("Yes"));
