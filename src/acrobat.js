@@ -12,9 +12,9 @@ String.prototype.replace=function(pattern,replacement){
   });
 };
 var __host = (function () {
-  const data=JSON.parse(__initial), fields={}, names=[], journal=[];
+  const data=JSON.parse(__initial), fields=Object.create(null), names=[], journal=[], prefixIndex=Object.create(null), formatFields=new Set();
   const timers=new Map(), menus={}, gaps=[], errors=[], printJobs=[], attachmentExports=[], xfdfImports=[], launchedUrls=[], assigning=new Set(), formatDirty=new Set(), formatting=new Set();
-  let clock=0, timerId=0, calculating=false, pending=false, revision=0, importBatch=0, importActive=0, paneState='', startupLoad=true;
+  let clock=0, timerId=0, calculating=false, pending=false, revision=0, orderRev=0, importBatch=0, importActive=0, paneState='', startupLoad=true;
   const applicationState=globalThis.__nativeApplicationState||(globalThis.__nativeApplicationState={});
   const iconTokens=applicationState.iconTokens||(applicationState.iconTokens=new WeakSet());
   const assetIcons=applicationState.assetIcons||(applicationState.assetIcons=new WeakMap());
@@ -30,17 +30,32 @@ var __host = (function () {
   // Serialized state is stored in PDF text fields, which normalize literal
   // NBSP and line separators. Quote UTF-16 units so evaluating saved state
   // restores string values and property names without transport damage.
-  function sourceString(value){return JSON.stringify(value).replace(/[\u007f-\uffff]/g,ch=>'\\u'+ch.charCodeAt(0).toString(16).padStart(4,'0'));}
+  const NON_ASCII_RE=/[\u007f-\uffff]/,NON_ASCII_G=/[\u007f-\uffff]/g;
+  function sourceString(value){const s=JSON.stringify(value);return NON_ASCII_RE.test(s)?__nativeReplace.call(s,NON_ASCII_G,ch=>'\\u'+ch.charCodeAt(0).toString(16).padStart(4,'0')):s;}
   function source(v, seen) {
     if(v===undefined)return 'undefined'; if(v===null)return 'null';
-    if(typeof v==='string')return sourceString(v);
-    if(typeof v==='function')return v.toString();
+    const t=typeof v;
+    if(t==='string')return sourceString(v);
+    if(t==='boolean')return v?'true':'false';
+    if(t==='number')return JSON.stringify(v);
+    if(t==='function')return v.toString();
     if(v instanceof RegExp)return v.toString();
     if(v instanceof Date)return '(new Date('+v.getTime()+'))';
     if(v instanceof Error){errors.push({stage:'original-caught-exception',error:String(v),stack:v.stack});return '(new '+v.name+'('+sourceString(v.message)+'))'}
-    if(typeof v!=='object')return JSON.stringify(v);
-    seen=seen||[];if(seen.indexOf(v)>=0)throw Error('cyclic toSource');
-    seen.push(v);let s=Array.isArray(v)?'['+v.map(x=>source(x,seen)).join(',')+']':'({'+Object.keys(v).map(k=>sourceString(k)+':'+source(v[k],seen)).join(',')+'})';seen.pop();return s;
+    if(t!=='object')return JSON.stringify(v);
+    seen=seen||new Set();if(seen.has(v))throw Error('cyclic toSource');
+    seen.add(v);
+    let out;
+    if(Array.isArray(v)){
+      const n=v.length,parts=new Array(n);
+      for(let i=0;i<n;i++)if(i in v)parts[i]=source(v[i],seen);
+      out='['+parts.join(',')+']';
+    }else{
+      const keys=Object.keys(v),n=keys.length,parts=new Array(n);
+      for(let i=0;i<n;i++){const k=keys[i];parts[i]=sourceString(k)+':'+source(v[k],seen);}
+      out='({'+parts.join(',')+'})';
+    }
+    seen.delete(v);return out;
   }
   Object.defineProperty(Object.prototype,'toSource',{value:function(){return source(this)},configurable:true});
   function displayFlags(value,old){value=Number(value);if(![0,1,2,3].includes(value))throw Error('Invalid field display');return (old&~(2|4|32))|({0:4,1:6,2:0,3:36})[value];}
@@ -49,6 +64,28 @@ var __host = (function () {
   function widgetRect(f,index){const w=f._widgets[index],r=w&&w.rect;if(!w||w.page<0||!r||r.length!==4)return invalidFieldGet();const fixed=v=>Math.round(v*65536)/65536;return [fixed(r[0]),fixed(Math.max(r[1],r[3])),fixed(r[2]),fixed(Math.min(r[1],r[3]))];}
   function setWidgetRect(f,index,r){if(!Array.isArray(r)||r.length!==4||r.some(v=>!Number.isFinite(Number(v))))throw Error('Invalid field rectangle');const w=f._widgets[index];if(!w)throw Error('Invalid widget index');if(w.page<0){const e=new Error('Set not possible, invalid or unknown.');e.name='InvalidSetError';throw e;}const next=[Number(r[0]),Math.min(Number(r[1]),Number(r[3])),Number(r[2]),Math.max(Number(r[1]),Number(r[3]))];if(JSON.stringify(w.rect)!==JSON.stringify(next)){w.rect=next;revision++;}}
   function copyData(v){return v===undefined?undefined:JSON.parse(JSON.stringify(v));}
+  function indexFieldName(n){
+    let dot=n.indexOf('.');
+    while(dot>=0){
+      const p=n.slice(0,dot);
+      let set=prefixIndex[p];
+      if(!set)prefixIndex[p]=set=new Set();
+      set.add(n);
+      dot=n.indexOf('.',dot+1);
+    }
+  }
+  function unindexFieldName(n){
+    let dot=n.indexOf('.');
+    while(dot>=0){
+      const p=n.slice(0,dot);
+      const set=prefixIndex[p];
+      if(set){
+        set.delete(n);
+        if(!set.size)delete prefixIndex[p];
+      }
+      dot=n.indexOf('.',dot+1);
+    }
+  }
   function sameRich(a,b){
     if(a===b)return true;
     const al=a?a.length:0,bl=b?b.length:0;
@@ -96,74 +133,128 @@ var __host = (function () {
     f._formatSignature=signature;f._formatted=e.value;f._formattedRichValue=rich;
   }
   function reformat(f,duringCalculation=false){if(!f._actions.F||(calculating&&!duringCalculation)||formatting.has(f.name))return;formatting.add(f.name);formatDirty.delete(f.name);try{formatResult(f,eventRun(f,'F',f.value));}finally{formatting.delete(f.name);}}
+  function fieldFontInfo(f,font){if(font===f._xTextFont)return {family:f._initialStyle.fontFamily[0],weight:f._initialStyle.fontWeight,style:f._initialStyle.fontStyle};const suffix=/(?:-)?(BoldItalic|BoldOblique|Bold|Italic|Oblique)$/.exec(font);let family=suffix?font.slice(0,suffix.index):font;family=({'SegoeUI':'Segoe UI','Times-Roman':'Times'})[family]||family;return {family,weight:suffix&&/Bold/.test(suffix[1])?700:400,style:suffix&&/Italic|Oblique/.test(suffix[1])?'italic':'normal'};}
+  function fieldFontName(f,style){const family=style.fontFamily[0],bold=Number(style.fontWeight)>=600,italic=/italic|oblique/i.test(style.fontStyle);if(family===f._initialStyle.fontFamily[0]&&Number(style.fontWeight)===Number(f._initialStyle.fontWeight)&&style.fontStyle===f._initialStyle.fontStyle)return f._xTextFont;if(family==='Helvetica'||family==='Courier')return family+(bold||italic?'-'+(bold?'Bold':'')+(italic?'Oblique':''):'');if(family==='Times')return 'Times-'+(bold?(italic?'BoldItalic':'Bold'):(italic?'Italic':'Roman'));const base=family==='Segoe UI'?'SegoeUI':family;if(bold||italic)gap('Field.defaultStyle nonstandard font face mapping');return base+(bold||italic?'-'+(bold?'Bold':'')+(italic?'Italic':''):'');}
+  function ensureStyleOwned(f){if(f._defaultStyle===f._initialStyle)f._defaultStyle=copyData(f._initialStyle);return f._defaultStyle;}
+  const NUM_RE=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+  const FieldProto={
+    get numItems(){return this.items.length},
+    getItemAt(i,exportValue){let v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v},
+    setItems(items){const next=items.slice();if(JSON.stringify(this.items)!==JSON.stringify(next))revision++;this.items=next},
+    clearItems(){if(this.items.length)revision++;this.items=[]},
+    insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);revision++},
+    deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length)revision++},
+    checkThisBox(i,on){this.value=on?(this.exportValues[i]||'Yes'):'Off'},
+    isBoxChecked(i){return String(this.value)===(this.exportValues[i]||'Yes')?1:0},
+    setAction(type,code){
+      const key=({Calculate:'C',Validate:'V',Keystroke:'K',Format:'F',MouseUp:'U',MouseDown:'D',OnFocus:'Fo',OnBlur:'Bl'})[type];
+      if(!key)return unsupported('Field.setAction '+type);
+      code=String(code);
+      const n=this.name;
+      if(key==='C'){const index=data.order.indexOf(n);if(code&&index<0){data.order.push(n);orderRev++;revision++;}else if(!code&&index>=0){data.order.splice(index,1);orderRev++;revision++;}}
+      if(key==='F'&&fields[n]===this){if(code)formatFields.add(n);else formatFields.delete(n);}
+      if(this._actions[key]!==code){this._actions[key]=code;this._modifiedActions=this._modifiedActions||{};this._modifiedActions[key]=code;revision++;}
+      for(const w of this._widgets)if(w.actions&&Object.prototype.hasOwnProperty.call(w.actions,key)){delete w.actions[key];revision++;}
+    },
+    setFocus(){focusField(this.name);},
+    getArray(){return [this]},
+    browseForFileToSubmit(){if(this.type!=='text'||!(this._exportFlags&1048576))throw Error('File selection requires a file-select text field');if(typeof __browsePdf!=='function')return unsupported('Field.browseForFileToSubmit');const path=__browsePdf();if(path!==null)this.value=path;},
+    buttonGetIcon(face=0){if(face!==0)return unsupported('Field.buttonGetIcon non-normal face');if(this._icon)return this._icon;return docIconToken(this._xIconKey?('hash:'+this._xIconKey):('field:'+this.name),this.name)},
+    buttonSetIcon(icon,face=0){if(face!==0)return unsupported('Field.buttonSetIcon non-normal face');if(icon&&icon.asset&&iconTokens.has(icon.asset)){this._icon=assetIconToken(icon.asset);globalThis.dirty=true;revision++;return;}if(!icon||typeof icon.field!=='string')return unsupported('Field.buttonSetIcon external icon');this._icon=Object.isFrozen(icon)?icon:Object.freeze(Object.assign({},icon));revision++},
+    buttonImportIcon(cPath,nPage=0){if(this.type!=='button')return unsupported('Field.buttonImportIcon on non-pushbutton');if(typeof __iconImport!=='function')return unsupported('Field.buttonImportIcon');if(cPath&&typeof cPath==='object'){nPage=cPath.nPage===undefined?0:cPath.nPage;cPath=cPath.cPath;}const result=JSON.parse(__iconImport(JSON.stringify({path:cPath===undefined?null:String(cPath),page:Number(nPage)})));iconImports.push({field:this.name,code:result.code,reason:result.reason});if(result.code===0){const asset=Object.freeze(result.asset);iconTokens.add(asset);this._icon=assetIconToken(asset);globalThis.dirty=true;revision++;}return result.code;},
+    buttonSetCaption(c,face=0){if(![0,1,2].includes(face))throw Error('Invalid button face');this._captions=this._captions||{};this._captions[face]=String(c);if(face===0)this._caption=String(c);revision++},
+    buttonGetCaption(face=0){return this._captions&&this._captions[face]!==undefined?this._captions[face]:this._caption===undefined?this._xCaption:this._caption},
+  };
+  Object.defineProperties(FieldProto,{
+    defaultStyle:{enumerable:true,
+      get(){if(this._kind!=='Tx'||!this._richText)return invalidFieldGet();return copyData(this._defaultStyle)},
+      set(v){if(this._kind!=='Tx'||!this._richText)return unsupported('Field.defaultStyle assignment on plain field');if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid default style');const next=Object.assign({alignment:'left',fontFamily:['Helvetica'],fontStretch:'normal',fontStyle:'normal',fontWeight:400,textColor:['RGB',0,0,0],textSize:12},copyData(v));if(!Array.isArray(next.fontFamily)||!next.fontFamily.length||!Number.isFinite(Number(next.textSize))||Number(next.textSize)<0||!['left','center','right'].includes(next.alignment))throw Error('Invalid default style');next.textColor=richStyleColor(next.textColor);for(const key of ['underline','strikethrough']){if(next[key]===true||typeof next[key]==='number'&&next[key]!==0||next[key]==='true'||next[key]==='1')next[key]=key==='underline'?'underline':true;else delete next[key];}const prevStyle=JSON.stringify(this._defaultStyle);const font=fieldFontName(this,next);this._styleBatch=true;try{this.textSize=Object.prototype.hasOwnProperty.call(v,'textSize')?Number(next.textSize):0;this.textFont=font;this.textColor=Object.prototype.hasOwnProperty.call(v,'textColor')?next.textColor:['G',0];this.alignment=next.alignment;this._defaultStyle=next;}finally{this._styleBatch=false;}if(prevStyle!==JSON.stringify(next))revision++;reformat(this);}
+    },
+    textSize:{enumerable:true,get(){return this._textSize},set(v){const next=Number(v);if(!Number.isFinite(next)||next<0)throw Error('Invalid text size');if(next!==this._textSize)revision++;this._textSize=next;ensureStyleOwned(this).textSize=next;if(!this._styleBatch)reformat(this);}},
+    textFont:{enumerable:true,get(){return this._textFont},set(v){const next=String(v);if(next!==this._textFont)revision++;this._textFont=next;const info=fieldFontInfo(this,next),st=ensureStyleOwned(this);st.fontFamily=[info.family,...st.fontFamily.slice(1)];st.fontWeight=info.weight;st.fontStyle=info.style;if(!this._styleBatch)reformat(this);}},
+    richText:{enumerable:true,get(){return this._richText},set(v){const next=!!v;if(next!==this._richText)revision++;this._richText=next;if(next)this.value=this.valueAsString;else reformat(this);}},
+    textColor:{enumerable:true,get(){return copyData(this._colors.textColor)},set(v){const next=copyData(v);const styleColor=richStyleColor(next);if(JSON.stringify(next)!==JSON.stringify(this._colors.textColor))revision++;this._colors.textColor=next;ensureStyleOwned(this).textColor=styleColor;if(!this._styleBatch)reformat(this);}},
+    fillColor:{enumerable:true,get(){return copyData(this._colors.fillColor)},set(v){const next=copyData(v);if(JSON.stringify(next)!==JSON.stringify(this._colors.fillColor))revision++;this._colors.fillColor=next;}},
+    strokeColor:{enumerable:true,get(){return copyData(this._colors.strokeColor)},set(v){const next=copyData(v);if(JSON.stringify(next)!==JSON.stringify(this._colors.strokeColor))revision++;this._colors.strokeColor=next;}},
+    alignment:{enumerable:true,get(){return this._alignment},set(v){const next=String(v);if(!['left','center','right'].includes(next))throw Error('Invalid alignment');if(next!==this._alignment)revision++;this._alignment=next;ensureStyleOwned(this).alignment=next;if(!this._styleBatch)reformat(this);}},
+    lineWidth:{enumerable:true,get(){return this._lineWidth},set(v){const next=Number(v);if(!Number.isFinite(next)||next<0)throw Error('Invalid line width');if(next!==this._lineWidth)revision++;this._lineWidth=next;}},
+    borderStyle:{enumerable:true,get(){return this._borderStyle},set(v){const next=String(v);if(next!==this._borderStyle)revision++;this._borderStyle=next;}},
+    userName:{enumerable:true,get(){return this._userName},set(v){const next=String(v);if(this._userName!==next)revision++;this._userName=next;}},
+    submitName:{enumerable:true,get(){return this._submitName},set(v){const next=String(v);if(this._submitName!==next)revision++;this._submitName=next;}},
+    display:{enumerable:true,get(){return widgetDisplay(this,0)},set(v){displayFlags(v,4);const next=Number(v);if(!this._widgets.length&&this._fallbackDisplay!==next)revision++;this._fallbackDisplay=next;for(let i=0;i<this._widgets.length;i++)setWidgetDisplay(this,i,v);}},
+    readonly:{enumerable:true,get(){return this._readonly},set(v){const next=!!v;if(this._readonly!==next)revision++;this._readonly=next;}},
+    multiline:{enumerable:true,get(){return this._multiline},set(v){const next=!!v;if(this._multiline!==next)revision++;this._multiline=next;}},
+    editable:{enumerable:true,get(){return this.type==='combobox'&&!!(this._exportFlags&262144)},set(v){if(this.type!=='combobox')return unsupported('Field.editable on non-combobox');const next=v?(this._exportFlags|262144):(this._exportFlags&~262144);if(next!==this._exportFlags){this._exportFlags=next;revision++;}}},
+    richValue:{enumerable:true,
+      get(){if(this._kind!=='Tx'||!this._richText)return invalidFieldGet();return copyData(this._richRaw)},
+      set(v){if(this._kind!=='Tx'||!this._richText)return unsupported('Field.richValue assignment on plain field');if(typeof v==='string'){reformat(this);return;}if(!Array.isArray(v))return unsupported('Field.richValue non-array assignment');const previous=this._richInput,wasSetting=this._settingRich;this._richInput=copyData(v);this._settingRich=true;try{this.value=v.map(span=>textValue(this,span.text===undefined?'':span.text)).join('');}finally{this._richInput=previous;this._settingRich=wasSetting;}}
+    },
+    value:{enumerable:true,
+      get(){return this._kind!=='Btn'&&typeof this._raw==='string'&&NUM_RE.test(this._raw)?Number(this._raw):this._raw},
+      set(v){
+        const f=this,n=f.name,xKind=f._kind,xFlags=f._exportFlags;
+        // Reader converts null/undefined to text, then runs the commit keystroke
+        // and validation actions. Numeric MPMB fields reject that text themselves.
+        // Text fields stringify arrays as comma-separated text, never JSON.
+        if(v===undefined||v===null||(typeof v==='object'&&!(xKind==='Ch'&&xFlags&2097152&&Array.isArray(v))))v=String(v);
+        if(xKind==='Btn'&&!(xFlags&65536)&&v==='')v='Off';
+        if(typeof v==='string'&&xKind==='Tx')v=textValue(f,v);
+        // Explicit unchanged assignments to another field inside Calculate still
+        // run its Format action synchronously in Reader (e.g. CalcAC display).
+        // Internal calculation commits retain the existing end-of-pass refresh.
+        if(!f._richText&&!f._importInput&&String(f._raw)===String(v)){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
+        if(data.trace&&data.trace.includes(n))__log(n+': '+String(f._raw)+' -> '+String(v)+'\n'+new Error().stack);
+        // Calculated mirrors can validate back into an active primary setter.
+        // Preserve its guard until the outer commit returns, but run nested K/V/F.
+        const nested=assigning.has(n),crossCalculation=calculating&&globalThis.event&&event.type==='Field'&&event.target!==f;
+        if(nested&&!crossCalculation){const nextRich=f._richText?normalizeRich(f,[{text:String(v)}]):null;const changed=f._raw!==v||!!(nextRich&&JSON.stringify(nextRich)!==JSON.stringify(f._richRaw));if(changed){formatDirty.add(n);revision++;f._raw=v;if(nextRich)f._richRaw=nextRich;f._formatted=undefined;f._formattedRichValue=undefined;}return}
+        assigning.add(n);
+        try {const original=v,text=String(v),input=f._settingRich?copyData(f._richInput):null;let k=eventRun(f,'K',text,undefined,f._richText?(f._importInput?(f._importInput.spans!==null?copyData(f._importInput.spans):(text?richChanges(text):null)):(f._settingRich?copyData(f._richRaw):(text?richChanges(text):null))):null);if(!k.rc){reformat(f);return;}let e=eventRun(f,'V',k.value,undefined,k._richData);if(e.rc){let committed=(f.type==='text'&&!f._richText&&f._actions.V&&!e._valueWritten)||String(e.value)===text?original:e.value;let spans;if(f._richText){if(e._valueWritten||k._valueWritten){spans=normalizeRich(f,[{text:String(e.value)}]);}else if(e._richWritten){spans=normalizeRich(f,e._richData);committed=textValue(f,richText(spans));}else if(f._importInput&&f._importInput.spans!==null){spans=copyData(f._importInput.spans);committed=textValue(f,richImportText(spans));}else {spans=normalizeRich(f,f._settingRich?input:[{text:String(e.value)}]);if(f._settingRich)committed=textValue(f,richText(spans));}}if(String(f._raw)!==String(committed))formatDirty.add(n);if(f._raw!==committed||spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))revision++;if(spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))gap('Field.richValue appearance/persistence');f._raw=committed;if(spans)f._richRaw=spans;f._formatted=undefined;f._formattedRichValue=undefined;if(globalThis.event&&event.target===f&&event.name==='Calculate')event.value=committed;if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch)calculateNow();reformat(f,crossCalculation);}else if(formatDirty.has(n)){reformat(f,crossCalculation);}} finally{if(!nested)assigning.delete(n)}
+      }
+    },
+    _importValue:{value(value,spans){const previous=this._importInput;this._importInput={spans};try{this.value=value}finally{this._importInput=previous}}},
+    valueAsString:{get(){return String(this._raw)}},
+    rect:{get(){return widgetRect(this,0)},set(r){setWidgetRect(this,0,r)}},
+    currentValueIndices:{
+      get(){const items=this.items;if(!items.length)return this._exportFlags&2097152?[]:-1;const values=Array.isArray(this.value)?this.value:[this.value];const found=[];for(let i=0;i<items.length;i++){if(!(i in items))continue;const exp=String(this.getItemAt(i,true));for(let j=0;j<values.length;j++){if(!(j in values))continue;if(String(values[j])===exp){found.push(i);break;}}}return this._exportFlags&2097152?found:found.length?found[0]:-1},
+      set(v){const ids=Array.isArray(v)?v:[v];if(ids.some(i=>!Number.isInteger(Number(i))||Number(i)<0||Number(i)>=this.items.length))throw Error('Invalid choice index');this.value=this._exportFlags&2097152?ids.map(i=>this.getItemAt(Number(i),true)):this.getItemAt(Number(ids[0]),true)}
+    },
+    page:{get(){const w=this._widgets;if(w.length===1)return w[0].page;if(!w.length)return -1;return w.map(x=>x.page)}},
+    calcOrderIndex:{
+      get(){return data.order.indexOf(this.name)},
+      set(i){const before=data.order.slice();const old=data.order.indexOf(this.name);if(old>=0)data.order.splice(old,1);data.order.splice(Math.max(0,Number(i)||0),0,this.name);if(JSON.stringify(before)!==JSON.stringify(data.order)){orderRev++;revision++;}}
+    }
+  });
+  const hostFieldMethods=Object.create(null);
+  for(const k of Object.getOwnPropertyNames(FieldProto)){const d=Object.getOwnPropertyDescriptor(FieldProto,k);if(d&&typeof d.value==='function')hostFieldMethods[k]=d.value;}
   function addField(n,x) {
     const xKind=x.kind,xFlags=x.flags,xTextFont=x.text_font||'Helvetica',xCaption=x.caption||'',xIconKey=x.icon_key;
-    const f={name:n,value:x.value,defaultValue:x.default_value,userName:x.user_name,submitName:x.submit_name,_exportFlags:xFlags,
-      type:({Tx:'text',Ch:xFlags&131072?'combobox':'listbox',Btn:xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox'})[xKind],
-      readonly:!!(xFlags&1),display:x.display,textSize:x.text_size,textFont:xTextFont,multiline:!!(xFlags&4096),
-      richText:xKind==='Tx'&&!!(xFlags&33554432),richValue:x.rich_value||[],textColor:copyData(x.text_color)||['G',0],fillColor:copyData(x.fill_color)||['T'],strokeColor:copyData(x.stroke_color)||['T'],
-      alignment:['left','center','right'][x.alignment||0],lineWidth:x.line_width===undefined?1:x.line_width,borderStyle:x.border_style||'solid',buttonPosition:0,buttonAlignX:50,buttonAlignY:50,
-      calcOrderIndex:data.order.indexOf(n),items:x.items,exportValues:x.export_values||['Yes'],currentValueIndices:-1,
-      page:x.widgets.length===1?x.widgets[0].page:x.widgets.map(w=>w.page),
-      rect:x.widgets.length?x.widgets[0].rect:[],_widgets:x.widgets.map(w=>Object.assign({flags:displayFlags(x.display,4)},w)),_fallbackDisplay:x.display,_actions:Object.assign({},x.actions),
-      get valueAsString(){return String(this.value)}, get numItems(){return this.items.length},
-      getItemAt(i,exportValue){let v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v},
-      setItems(items){const next=items.slice();if(JSON.stringify(this.items)!==JSON.stringify(next))revision++;this.items=next}, clearItems(){if(this.items.length)revision++;this.items=[]},
-      insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);revision++},
-      deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length)revision++},
-      checkThisBox(i,on){this.value=on?(this.exportValues[i]||'Yes'):'Off'},isBoxChecked(i){return String(this.value)===(this.exportValues[i]||'Yes')?1:0},
-      setAction(type,code){const key=({Calculate:'C',Validate:'V',Keystroke:'K',Format:'F',MouseUp:'U',MouseDown:'D',OnFocus:'Fo',OnBlur:'Bl'})[type];if(!key)return unsupported('Field.setAction '+type);code=String(code);if(key==='C'){const index=data.order.indexOf(n);if(code&&index<0){data.order.push(n);revision++;}else if(!code&&index>=0){data.order.splice(index,1);revision++;}}if(this._actions[key]!==code){this._actions[key]=code;this._modifiedActions=this._modifiedActions||{};this._modifiedActions[key]=code;revision++;}for(const w of this._widgets)if(w.actions&&Object.prototype.hasOwnProperty.call(w.actions,key)){delete w.actions[key];revision++;}},
-      setFocus(){focusField(n);},getArray(){return [this]},
-      browseForFileToSubmit(){if(this.type!=='text'||!(xFlags&1048576))throw Error('File selection requires a file-select text field');if(typeof __browsePdf!=='function')return unsupported('Field.browseForFileToSubmit');const path=__browsePdf();if(path!==null)this.value=path;},
-      buttonGetIcon(face=0){if(face!==0)return unsupported('Field.buttonGetIcon non-normal face');if(this._icon)return this._icon;return docIconToken(xIconKey?('hash:'+xIconKey):('field:'+n),n)},
-      buttonSetIcon(icon,face=0){if(face!==0)return unsupported('Field.buttonSetIcon non-normal face');if(icon&&icon.asset&&iconTokens.has(icon.asset)){this._icon=assetIconToken(icon.asset);globalThis.dirty=true;revision++;return;}if(!icon||typeof icon.field!=='string')return unsupported('Field.buttonSetIcon external icon');this._icon=Object.isFrozen(icon)?icon:Object.freeze(Object.assign({},icon));revision++},
-      buttonImportIcon(cPath,nPage=0){if(this.type!=='button')return unsupported('Field.buttonImportIcon on non-pushbutton');if(typeof __iconImport!=='function')return unsupported('Field.buttonImportIcon');if(cPath&&typeof cPath==='object'){nPage=cPath.nPage===undefined?0:cPath.nPage;cPath=cPath.cPath;}const result=JSON.parse(__iconImport(JSON.stringify({path:cPath===undefined?null:String(cPath),page:Number(nPage)})));iconImports.push({field:n,code:result.code,reason:result.reason});if(result.code===0){const asset=Object.freeze(result.asset);iconTokens.add(asset);this._icon=assetIconToken(asset);globalThis.dirty=true;revision++;}return result.code;},
-      buttonSetCaption(c,face=0){if(![0,1,2].includes(face))throw Error('Invalid button face');this._captions=this._captions||{};this._captions[face]=String(c);if(face===0)this._caption=String(c);revision++},buttonGetCaption(face=0){return this._captions&&this._captions[face]!==undefined?this._captions[face]:this._caption===undefined?xCaption:this._caption},
-    };
-    const initialStyle=copyData(x.rich_metadata&&x.rich_metadata.defaultStyle)||{alignment:f.alignment,fontFamily:[f.textFont,'sans-serif'],fontStretch:'normal',fontStyle:'normal',fontWeight:400,textColor:['RGB',0,0,0],textSize:f.textSize};
-    f._defaultStyle=copyData(initialStyle);let styleBatch=false;
-    f._colors={textColor:f.textColor,fillColor:f.fillColor,strokeColor:f.strokeColor};
-    function fontInfo(font){if(font===xTextFont)return {family:initialStyle.fontFamily[0],weight:initialStyle.fontWeight,style:initialStyle.fontStyle};const suffix=/(?:-)?(BoldItalic|BoldOblique|Bold|Italic|Oblique)$/.exec(font);let family=suffix?font.slice(0,suffix.index):font;family=({'SegoeUI':'Segoe UI','Times-Roman':'Times'})[family]||family;return {family,weight:suffix&&/Bold/.test(suffix[1])?700:400,style:suffix&&/Italic|Oblique/.test(suffix[1])?'italic':'normal'};}
-    function fontName(style){const family=style.fontFamily[0],bold=Number(style.fontWeight)>=600,italic=/italic|oblique/i.test(style.fontStyle);if(family===initialStyle.fontFamily[0]&&Number(style.fontWeight)===Number(initialStyle.fontWeight)&&style.fontStyle===initialStyle.fontStyle)return xTextFont;if(family==='Helvetica'||family==='Courier')return family+(bold||italic?'-'+(bold?'Bold':'')+(italic?'Oblique':''):'');if(family==='Times')return 'Times-'+(bold?(italic?'BoldItalic':'Bold'):(italic?'Italic':'Roman'));const base=family==='Segoe UI'?'SegoeUI':family;if(bold||italic)gap('Field.defaultStyle nonstandard font face mapping');return base+(bold||italic?'-'+(bold?'Bold':'')+(italic?'Italic':''):'');}
-    Object.defineProperty(f,'defaultStyle',{enumerable:true,get(){if(xKind!=='Tx'||!f.richText)return invalidFieldGet();return copyData(f._defaultStyle)},set(v){if(xKind!=='Tx'||!f.richText)return unsupported('Field.defaultStyle assignment on plain field');if(!v||typeof v!=='object'||Array.isArray(v))throw Error('Invalid default style');const next=Object.assign({alignment:'left',fontFamily:['Helvetica'],fontStretch:'normal',fontStyle:'normal',fontWeight:400,textColor:['RGB',0,0,0],textSize:12},copyData(v));if(!Array.isArray(next.fontFamily)||!next.fontFamily.length||!Number.isFinite(Number(next.textSize))||Number(next.textSize)<0||!['left','center','right'].includes(next.alignment))throw Error('Invalid default style');next.textColor=richStyleColor(next.textColor);for(const key of ['underline','strikethrough']){if(next[key]===true||typeof next[key]==='number'&&next[key]!==0||next[key]==='true'||next[key]==='1')next[key]=key==='underline'?'underline':true;else delete next[key];}const prevStyle=JSON.stringify(f._defaultStyle);const font=fontName(next);styleBatch=true;try{f.textSize=Object.prototype.hasOwnProperty.call(v,'textSize')?Number(next.textSize):0;f.textFont=font;f.textColor=Object.prototype.hasOwnProperty.call(v,'textColor')?next.textColor:['G',0];f.alignment=next.alignment;f._defaultStyle=next;}finally{styleBatch=false;}if(prevStyle!==JSON.stringify(next))revision++;reformat(f);}});
-    for(const prop of ['textSize','textFont','richText','textColor','fillColor','strokeColor','alignment','lineWidth','borderStyle']){
-
-      let stored=f[prop];Object.defineProperty(f,prop,{enumerable:true,get(){return (prop==='textColor'||prop==='fillColor'||prop==='strokeColor')?copyData(stored):stored},set(v){let next=prop==='richText'?!!v:v;let styleUpdate=null;if(prop==='textSize'){next=Number(v);if(!Number.isFinite(next)||next<0)throw Error('Invalid text size');styleUpdate={textSize:next};}else if(prop==='textFont'){next=String(v);const info=fontInfo(next);styleUpdate={fontFamily:[info.family,...f._defaultStyle.fontFamily.slice(1)],fontWeight:info.weight,fontStyle:info.style};}else if(prop==='textColor'){next=copyData(v);styleUpdate={textColor:richStyleColor(next)};}else if(prop==='fillColor'||prop==='strokeColor'){next=copyData(v);}else if(prop==='lineWidth'){next=Number(v);if(!Number.isFinite(next)||next<0)throw Error('Invalid line width');}else if(prop==='borderStyle'){next=String(v);}else if(prop==='alignment'){next=String(v);if(!['left','center','right'].includes(next))throw Error('Invalid alignment');styleUpdate={alignment:next};}if(JSON.stringify(next)!==JSON.stringify(stored)){revision++;}stored=next;if(prop==='textColor'||prop==='fillColor'||prop==='strokeColor')f._colors[prop]=stored;if(styleUpdate){Object.assign(f._defaultStyle,styleUpdate);if(!styleBatch)reformat(f);}if(prop==='richText'){if(stored)f.value=f.valueAsString;else reformat(f);}}});
+    const align=['left','center','right'][x.alignment||0];
+    const widgets=x.widgets;
+    if(widgets.length){
+      const defaultWFlags=displayFlags(x.display,4);
+      for(let i=0;i<widgets.length;i++){if(widgets[i].flags===undefined)widgets[i].flags=defaultWFlags;}
     }
-    for(const prop of ['userName','submitName']){let stored=f[prop];Object.defineProperty(f,prop,{enumerable:true,get(){return stored},set(v){const next=String(v);if(stored!==next)revision++;stored=next}})}
-    Object.defineProperty(f,'display',{enumerable:true,get(){return widgetDisplay(f,0)},set(v){displayFlags(v,4);const next=Number(v);if(!f._widgets.length&&f._fallbackDisplay!==next)revision++;f._fallbackDisplay=next;for(let i=0;i<f._widgets.length;i++)setWidgetDisplay(f,i,v);}});
-    for(const prop of ['readonly','multiline']){let stored=f[prop];Object.defineProperty(f,prop,{enumerable:true,get(){return stored},set(v){const next=!!v;if(stored!==next)revision++;stored=next}})}
-    Object.defineProperty(f,'editable',{enumerable:true,get(){return this.type==='combobox'&&!!(this._exportFlags&262144)},set(v){if(this.type!=='combobox')return unsupported('Field.editable on non-combobox');const next=v?(this._exportFlags|262144):(this._exportFlags&~262144);if(next!==this._exportFlags){this._exportFlags=next;revision++;}}});
-    let raw=x.value,richInput,settingRich=false,importInput;
-    f._richRaw=copyData(x.rich_value||(x.rich_metadata&&x.rich_metadata.spans)||[]);if(f.richText&&!f._richRaw.length&&String(raw))f._richRaw=normalizeRich(f,[{text:String(raw)}]);
-    f._initialRichRaw=copyData(f._richRaw);
-    Object.defineProperty(f,'richValue',{enumerable:true,get(){if(xKind!=='Tx'||!f.richText)return invalidFieldGet();return copyData(f._richRaw)},set(v){if(xKind!=='Tx'||!f.richText)return unsupported('Field.richValue assignment on plain field');if(typeof v==='string'){reformat(f);return;}if(!Array.isArray(v))return unsupported('Field.richValue non-array assignment');const previous=richInput,wasSetting=settingRich;richInput=copyData(v);settingRich=true;try{f.value=v.map(span=>textValue(f,span.text===undefined?'':span.text)).join('');}finally{richInput=previous;settingRich=wasSetting;}}});
-    Object.defineProperty(f,'value',{enumerable:true,get(){return xKind!=='Btn'&&typeof raw==='string'&&/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw)?Number(raw):raw},set(v){
-      // Reader converts null/undefined to text, then runs the commit keystroke
-      // and validation actions. Numeric MPMB fields reject that text themselves.
-      // Text fields stringify arrays as comma-separated text, never JSON.
-      if(v===undefined||v===null||(typeof v==='object'&&!(xKind==='Ch'&&xFlags&2097152&&Array.isArray(v))))v=String(v);
-      if(xKind==='Btn'&&!(xFlags&65536)&&v==='')v='Off';
-      if(typeof v==='string'&&xKind==='Tx')v=textValue(f,v);
-      // Explicit unchanged assignments to another field inside Calculate still
-      // run its Format action synchronously in Reader (e.g. CalcAC display).
-      // Internal calculation commits retain the existing end-of-pass refresh.
-      if(!f.richText&&!importInput&&String(raw)===String(v)){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
-      if(data.trace&&data.trace.includes(n))__log(n+': '+String(raw)+' -> '+String(v)+'\n'+new Error().stack);
-      // Calculated mirrors can validate back into an active primary setter.
-      // Preserve its guard until the outer commit returns, but run nested K/V/F.
-      const nested=assigning.has(n),crossCalculation=calculating&&globalThis.event&&event.type==='Field'&&event.target!==f;
-      if(nested&&!crossCalculation){const nextRich=f.richText?normalizeRich(f,[{text:String(v)}]):null;const changed=raw!==v||!!(nextRich&&JSON.stringify(nextRich)!==JSON.stringify(f._richRaw));if(changed){formatDirty.add(n);revision++;raw=v;if(nextRich)f._richRaw=nextRich;f._formatted=undefined;f._formattedRichValue=undefined;}return}
-      assigning.add(n);
-      try {const original=v,text=String(v),input=settingRich?copyData(richInput):null;let k=eventRun(f,'K',text,undefined,f.richText?(importInput?(importInput.spans!==null?copyData(importInput.spans):(text?richChanges(text):null)):(settingRich?copyData(f._richRaw):(text?richChanges(text):null))):null);if(!k.rc){reformat(f);return;}let e=eventRun(f,'V',k.value,undefined,k._richData);if(e.rc){let committed=(f.type==='text'&&!f.richText&&f._actions.V&&!e._valueWritten)||String(e.value)===text?original:e.value;let spans;if(f.richText){if(e._valueWritten||k._valueWritten){spans=normalizeRich(f,[{text:String(e.value)}]);}else if(e._richWritten){spans=normalizeRich(f,e._richData);committed=textValue(f,richText(spans));}else if(importInput&&importInput.spans!==null){spans=copyData(importInput.spans);committed=textValue(f,richImportText(spans));}else {spans=normalizeRich(f,settingRich?input:[{text:String(e.value)}]);if(settingRich)committed=textValue(f,richText(spans));}}if(String(raw)!==String(committed))formatDirty.add(n);if(raw!==committed||spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))revision++;if(spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))gap('Field.richValue appearance/persistence');raw=committed;if(spans)f._richRaw=spans;f._formatted=undefined;f._formattedRichValue=undefined;if(globalThis.event&&event.target===f&&event.name==='Calculate')event.value=committed;if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch)calculateNow();reformat(f,crossCalculation);}else if(formatDirty.has(n)){reformat(f,crossCalculation);}} finally{if(!nested)assigning.delete(n)}
-    }});
-    Object.defineProperty(f,'_importValue',{value(value,spans){const previous=importInput;importInput={spans};try{f.value=value}finally{importInput=previous}}});
-    Object.defineProperty(f,'valueAsString',{get(){return String(raw)}});
-    Object.defineProperty(f,'rect',{get(){return widgetRect(f,0)},set(r){setWidgetRect(f,0,r)}});
-    Object.defineProperty(f,'currentValueIndices',{get(){const values=Array.isArray(f.value)?f.value:[f.value];const found=f.items.map((_,i)=>i).filter(i=>values.some(v=>String(v)===String(f.getItemAt(i,true))));return xFlags&2097152?found:found.length?found[0]:-1},set(v){const ids=Array.isArray(v)?v:[v];if(ids.some(i=>!Number.isInteger(Number(i))||Number(i)<0||Number(i)>=f.items.length))throw Error('Invalid choice index');f.value=xFlags&2097152?ids.map(i=>f.getItemAt(Number(i),true)):f.getItemAt(Number(ids[0]),true)}});
-    Object.defineProperty(f,'page',{get(){const pages=f._widgets.map(w=>w.page);return pages.length>1?pages:pages.length?pages[0]:-1}});
-    Object.defineProperty(f,'calcOrderIndex',{get(){return data.order.indexOf(n)},set(i){const before=data.order.slice();const old=data.order.indexOf(n);if(old>=0)data.order.splice(old,1);data.order.splice(Math.max(0,Number(i)||0),0,n);if(JSON.stringify(before)!==JSON.stringify(data.order))revision++;}});
-    fields[n]=f;names.push(n);return f;
+    const initialStyle=(x.rich_metadata&&x.rich_metadata.defaultStyle)||{alignment:align,fontFamily:[xTextFont,'sans-serif'],fontStretch:'normal',fontStyle:'normal',fontWeight:400,textColor:['RGB',0,0,0],textSize:x.text_size};
+    const f=Object.create(FieldProto);
+    Object.defineProperty(f,'name',{value:n,enumerable:true,writable:false,configurable:false});
+    f._raw=x.value;f.defaultValue=x.default_value;f._userName=x.user_name;f._submitName=x.submit_name;
+    f._kind=xKind;f._exportFlags=xFlags;
+    f.type=xKind==='Tx'?'text':xKind==='Ch'?(xFlags&131072?'combobox':'listbox'):xKind==='Btn'?(xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox'):undefined;
+    f._readonly=!!(xFlags&1);f._fallbackDisplay=x.display;f._textSize=x.text_size;f._textFont=xTextFont;f._xTextFont=xTextFont;
+    f._xCaption=xCaption;f._xIconKey=xIconKey;f._multiline=!!(xFlags&4096);f._richText=xKind==='Tx'&&!!(xFlags&33554432);
+    f._alignment=align;f._lineWidth=x.line_width===undefined?1:x.line_width;f._borderStyle=x.border_style||'solid';
+    f.buttonPosition=0;f.buttonAlignX=50;f.buttonAlignY=50;
+    f.items=x.items||[];f.exportValues=x.export_values||['Yes'];
+    f._widgets=widgets;f._actions=x.actions||{};
+    f._colors={textColor:x.text_color||['G',0],fillColor:x.fill_color||['T'],strokeColor:x.stroke_color||['T']};
+    f._initialStyle=initialStyle;f._defaultStyle=initialStyle;f._styleBatch=false;
+    f._richInput=undefined;f._settingRich=false;f._importInput=undefined;
+    let richRaw=x.rich_value||(x.rich_metadata&&x.rich_metadata.spans)||[];
+    if(f._richText&&!richRaw.length&&String(f._raw))richRaw=normalizeRich(f,[{text:String(f._raw)}]);
+    f._richRaw=richRaw;f._initialRichRaw=richRaw;
+    if(f._actions.F)formatFields.add(n);
+    fields[n]=f;names.push(n);indexFieldName(n);return f;
   }
   for(const n of Object.keys(data.fields))addField(n,data.fields[n]);
   function spawn(template,index,rename,overlay){
@@ -189,18 +280,18 @@ var __host = (function () {
       fields[prefix+n]._appearanceDirty=true;
 
     }
-    for(const n of t.order)if(!data.order.includes(prefix+n))data.order.push(prefix+n);
+    for(const n of t.order)if(!data.order.includes(prefix+n)){data.order.push(prefix+n);orderRev++;}
     journal.push({op:'spawn',template,index,rename});globalThis.numPages++;globalThis.numFields=names.length;revision++;
   }
   function removeField(name){
-    for(let i=names.length-1;i>=0;i--){let n=names[i];if(n===name||n.startsWith(name+'.')){names.splice(i,1);delete fields[n];let c=data.order.indexOf(n);if(c>=0)data.order.splice(c,1);}}
+    for(let i=names.length-1;i>=0;i--){let n=names[i];if(n===name||n.startsWith(name+'.')){names.splice(i,1);delete fields[n];unindexFieldName(n);formatFields.delete(n);let c=data.order.indexOf(n);if(c>=0){data.order.splice(c,1);orderRev++;}}}
     journal.push({op:'removeField',name});globalThis.numFields=names.length;revision++;
   }
   function deletePages(first,last){
     const start=Number(typeof first==='object'?first.nStart:first===undefined?0:first),end=Number(typeof first==='object'?(first.nEnd===undefined?start:first.nEnd):last===undefined?start:last);
     if(!Number.isInteger(start)||!Number.isInteger(end)||start<0||end<start||end>=globalThis.numPages||end-start+1>=globalThis.numPages)throw Error('Invalid page deletion');
     for(let i=names.length-1;i>=0;i--){const n=names[i],f=fields[n],hadWidgets=f._widgets.length>0;f._widgets=f._widgets.filter(w=>w.page<start||w.page>end);for(const w of f._widgets)if(w.page>end)w.page-=end-start+1;
-      if(hadWidgets&&!f._widgets.length){names.splice(i,1);delete fields[n];let c=data.order.indexOf(n);if(c>=0)data.order.splice(c,1);}}
+      if(hadWidgets&&!f._widgets.length){names.splice(i,1);delete fields[n];unindexFieldName(n);formatFields.delete(n);let c=data.order.indexOf(n);if(c>=0){data.order.splice(c,1);orderRev++;}}}
     journal.push({op:'deletePages',start,end});globalThis.numPages-=end-start+1;globalThis.pageNum=Math.min(globalThis.pageNum,globalThis.numPages-1);globalThis.numFields=names.length;revision++;
   }
   function choiceItemMatch(f,value){
@@ -216,23 +307,43 @@ var __host = (function () {
     }
     return null;
   }
+  const EVENT_NAMES={C:'Calculate',V:'Validate',K:'Keystroke',F:'Format',U:'Mouse Up',D:'Mouse Down',Fo:'Focus',Bl:'Blur'};
   function eventRun(f,key,value,extra,richInput,widgetIndex) {
-    let previous=globalThis.event;
-    let e=Object.assign({target:f,targetName:f.name,source:importActive?null:(fields[data.focus]||f),name:({C:'Calculate',V:'Validate',K:'Keystroke',F:'Format',U:'Mouse Up',D:'Mouse Down',Fo:'Focus',Bl:'Blur'})[key]||key,type:'Field',value:['K','V','C','F'].includes(key)?String(value):value,rc:true,willCommit:key==='K',change:'',selStart:0,selEnd:0},extra||{});
-    let eventValue=e.value,valueWritten=false,richWritten=false;
-    let richData=richInput===undefined?((key==='K'||key==='V')?(String(value)?richChanges(value):null):copyData(f._richRaw||[])):copyData(richInput);
-    Object.defineProperty(e,'value',{enumerable:true,get(){return eventValue},set(v){if(['K','V','C','F'].includes(key)){if(typeof v!=='string'&&typeof v!=='number'){const error=new Error('Set not possible, invalid or unknown.');error.name='InvalidSetError';throw error;}v=String(v);}eventValue=v;valueWritten=true;}});
-    Object.defineProperty(e,'richValue',{enumerable:true,get(){if(f.type!=='text'||!f.richText||!['K','V','C','F'].includes(key))return invalidFieldGet();return copyData(richData)},set(v){if(f.type!=='text'||!f.richText)return unsupported('Event.richValue on plain field');if(v!==null&&!Array.isArray(v))return unsupported('Event.richValue non-array assignment');richData=copyData(v);richWritten=true;}});
-    Object.defineProperties(e,{_valueWritten:{get(){return valueWritten}},_richWritten:{get(){return richWritten}},_richData:{get(){return copyData(richData)}}});
-    globalThis.event=e;
     let actionCode=f._actions[key];
-    if(['D','U','Fo','Bl','E','X'].includes(key)){
+    if(key==='D'||key==='U'||key==='Fo'||key==='Bl'||key==='E'||key==='X'){
       const idx=widgetIndex!==undefined?widgetIndex:(data.focus===f.name?(data.focusWidget||0):0);
       const w=f._widgets[idx];
       if(w&&w.actions&&Object.prototype.hasOwnProperty.call(w.actions,key))actionCode=w.actions[key];
     }
-    try {if(actionCode) (0,eval)(actionCode);return e;}
-    catch(err){let stack;try{stack=err==null?undefined:err.stack}catch(error){stack={getter_error:safeExceptionText(error)}}errors.push({stage:'field',field:f.name,event:key,error:safeExceptionText(err),stack:stack});if(['K','V','F'].includes(key)&&!unsupportedErrors.has(err))return e;throw err}
+    const isValueEvent=key==='K'||key==='V'||key==='C'||key==='F';
+    if(!actionCode){
+      const evVal=isValueEvent?String(value):value;
+      const rd=f._richText?(richInput===undefined?((key==='K'||key==='V')?(String(value)?richChanges(value):null):copyData(f._richRaw||[])):copyData(richInput)):null;
+      return {rc:true,value:evVal,_valueWritten:false,_richWritten:false,_richData:rd};
+    }
+    let previous=globalThis.event;
+    let eventValue=isValueEvent?String(value):value,valueWritten=false,richWritten=false;
+    const initialRichRaw=f._richRaw;
+    let richDataLoaded=false,richData=null;
+    function getRichData(){
+      if(!richDataLoaded){
+        const loaded=richInput===undefined?((key==='K'||key==='V')?(String(value)?richChanges(value):null):copyData(initialRichRaw||[])):copyData(richInput);
+        richData=loaded;
+        richDataLoaded=true;
+      }
+      return richData;
+    }
+    let e={target:f,targetName:f.name,source:importActive?null:(fields[data.focus]||f),name:EVENT_NAMES[key]||key,type:'Field',rc:true,willCommit:key==='K',change:'',selStart:0,selEnd:0,
+      get value(){return eventValue},
+      set value(v){if(isValueEvent){if(typeof v!=='string'&&typeof v!=='number'){const error=new Error('Set not possible, invalid or unknown.');error.name='InvalidSetError';throw error;}v=String(v);}eventValue=v;valueWritten=true;},
+      get richValue(){if(f.type!=='text'||!f._richText||!isValueEvent)return invalidFieldGet();return copyData(getRichData())},
+      set richValue(v){if(f.type!=='text'||!f._richText)return unsupported('Event.richValue on plain field');if(v!==null&&!Array.isArray(v))return unsupported('Event.richValue non-array assignment');const copied=copyData(v);richData=copied;richDataLoaded=true;richWritten=true;},
+    };
+    if(extra)Object.assign(e,extra);
+    Object.defineProperties(e,{_valueWritten:{get(){return valueWritten}},_richWritten:{get(){return richWritten}},_richData:{get(){return f._richText?copyData(getRichData()):null}}});
+    globalThis.event=e;
+    try {(0,eval)(actionCode);return e;}
+    catch(err){let stack;try{stack=err==null?undefined:err.stack}catch(error){stack={getter_error:safeExceptionText(error)}}errors.push({stage:'field',field:f.name,event:key,error:safeExceptionText(err),stack:stack});if((key==='K'||key==='V'||key==='F')&&!unsupportedErrors.has(err))return e;throw err}
     finally {globalThis.event=previous;}
   }
   function calculateNow() {
@@ -243,7 +354,7 @@ var __host = (function () {
     calculating=true;
     // A setter refreshes its own Format action. Calculation commits defer that
     // refresh until the pass finishes; unchanged fields do not run commit hooks.
-    try {let passes=0; do {pending=false;for(const n of data.order){if(n&&typeof n==='object'&&Array.isArray(n.reference))continue;let f=fields[n];if(!f)throw Error('Missing calculation target '+n);if(f._actions.C){const e=eventRun(f,'C',f.value);if(e.rc)f.value=e.value;}}if(++passes>8)throw Error('calculation did not settle');}while(pending);for(const n of names.slice()){const f=fields[n];if(f&&f._actions.F&&(data.order.includes(n)||(formatDirty.has(n)&&typeof f.value==='number'&&!f.richText)))formatResult(f,eventRun(f,'F',f.value));}formatDirty.clear();}finally{calculating=false}
+    try {let passes=0; do {pending=false;for(const n of data.order){if(n&&typeof n==='object'&&Array.isArray(n.reference))continue;let f=fields[n];if(!f)throw Error('Missing calculation target '+n);if(f._actions.C){const e=eventRun(f,'C',f.value);if(e.rc)f.value=e.value;}}if(++passes>8)throw Error('calculation did not settle');}while(pending);if(formatFields.size){let builtOrderRev=orderRev,orderSet=new Set(data.order);for(const n of names.slice()){if(!formatFields.has(n))continue;if(builtOrderRev!==orderRev){builtOrderRev=orderRev;orderSet=new Set(data.order);}const f=fields[n];if(f&&f._actions.F&&(orderSet.has(n)||(formatDirty.has(n)&&typeof f.value==='number'&&!f._richText)))formatResult(f,eventRun(f,'F',f.value));}}formatDirty.clear();}finally{calculating=false}
   }
   // XFDF supplies incoming spans to K/V; direct richValue assignments expose
   // the previous spans instead. Validate each input shape before committing,
@@ -363,7 +474,7 @@ var __host = (function () {
     }
     def.description.elements=items.map(build).filter(Boolean);const result=execDialog(def);return Object.prototype.hasOwnProperty.call(choices,result)?choices[result]:null;
   }
-  return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
+  return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,prefixChildren(p){return prefixIndex[p]?Array.from(prefixIndex[p]):null},get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
     consoleView(){return copyData(consoleState)},
     consoleVisible(visible){consoleState.visible=!!visible},
     consolePrint(message){consoleState.messages.push({document:data.file,text:message});__log(message)},
@@ -397,6 +508,7 @@ var __host = (function () {
     timer(code,ms){let id=++timerId;timers.set(id,{id,code:String(code),at:clock+Math.max(1,Number(ms)||1),startup:startupLoad});return id},clear(id){timers.delete(id)},
     launchURL(url,newFrame=false){const target=String(url||'');if(!/^https?:\/\/[^\s\x00-\x1f]{1,4080}$/i.test(target))throw Error('Unsupported URL scheme: '+target);const record=typeof __launchUrl==='function'?JSON.parse(__launchUrl(target,!!newFrame)):{url:target,new_frame:!!newFrame,launched:false};launchedUrls.push(record);return undefined;},
     get pane(){return paneState},set pane(v){const next=String(v||'').toLowerCase();if(!['','bookmarks','thumbnails','layers','attachments','signatures'].includes(next))throw Error('Invalid document pane: '+v);paneState=next;},
+    hostFieldMethods,
     diagnostics(){return JSON.stringify({gaps,errors,repairs:[],printJobs,attachmentExports,xfdfImports,iconImports,launchedUrls,pane:paneState,console:consoleState,timers:timers.size,field_count:names.length,menus:Object.keys(menus)})}
   };
 })();
@@ -591,7 +703,7 @@ Object.assign(globalThis,{
   bringToFront(){if(typeof __frontDocument!=='function')return __host.unsupported('Doc.bringToFront');return __frontDocument()},
   info:__docInfo(__host.data.info),documentFileName:__host.data.file,path:__host.data.path,
   numPages:__host.data.pages,numFields:__host.names.length,calculate:true,delay:false,dirty:false,pageNum:0,
-  getField(n){if(globalThis.__nativeDocumentClosed)throw Error('Document is closed');n=String(n).replace(/\.{2,}/g,'.');if(__host.fields[n])return __host.fields[n];const selected=/^(.*)\.(\d+)$/.exec(n);if(selected&&__host.fields[selected[1]]){const base=__host.fields[selected[1]],index=Number(selected[2]);if(!base._widgets[index])return null;return new Proxy(base,{get(target,key){if(key==='page')return target._widgets[index].page;if(key==='display')return __host.widgetDisplay(target,index);if(key==='rect')return __host.widgetRect(target,index);if(key==='setFocus')return function(){__host.focusField(target.name,index);};return target[key]},set(target,key,value){if(key==='display')__host.setWidgetDisplay(target,index,value);else if(key==='rect')__host.setWidgetRect(target,index,value);else target[key]=value;return true}})}const prefix=String(n)+'.';let children=__host.names.filter(x=>x.startsWith(prefix));return children.length?new Proxy({name:n,getArray(){return children.map(x=>__host.fields[x])}},{get(o,k){return k in o?o[k]:__host.fields[children[0]][k]},set(o,k,v){for(const child of children)__host.fields[child][k]=v;return true}}):null},
+  getField(n){if(globalThis.__nativeDocumentClosed)throw Error('Document is closed');n=String(n).replace(/\.{2,}/g,'.');if(__host.fields[n])return __host.fields[n];const selected=/^(.*)\.(\d+)$/.exec(n);if(selected&&__host.fields[selected[1]]){const base=__host.fields[selected[1]],index=Number(selected[2]);if(!base._widgets[index])return null;return new Proxy(base,{get(target,key,receiver){if(key==='page')return target._widgets[index].page;if(key==='display')return __host.widgetDisplay(target,index);if(key==='rect')return __host.widgetRect(target,index);const v=target[key];const isHost=typeof v==='function'&&typeof key==='string'&&v===__host.hostFieldMethods[key];if(key==='setFocus'&&isHost)return function(){__host.focusField(target.name,index);};if(key==='getArray'&&isHost)return function(){return [receiver];};return isHost?v.bind(target):v},set(target,key,value){if(key==='display')__host.setWidgetDisplay(target,index,value);else if(key==='rect')__host.setWidgetRect(target,index,value);else target[key]=value;return true}})}const children=__host.prefixChildren(n);return children&&children.length?new Proxy({name:n,getArray(){return children.map(x=>__host.fields[x]).filter(Boolean)}},{get(o,k){if(k in o)return o[k];const first=__host.fields[children[0]];if(!first)return undefined;const v=first[k];const isHost=typeof v==='function'&&typeof k==='string'&&v===__host.hostFieldMethods[k];if(!isHost)return v;if(k==='checkThisBox')return function(i,on){const val=on?(first.exportValues[i]||'Yes'):'Off';for(const child of children.slice())if(__host.fields[child])__host.fields[child].value=val;};if(k==='setItems')return function(items){const next=items.slice();for(const child of children.slice())if(__host.fields[child])__host.fields[child].setItems(next);};if(k==='clearItems')return function(){for(const child of children.slice())if(__host.fields[child])__host.fields[child].clearItems();};if(k==='buttonSetCaption')return function(c,face=0){for(const child of children.slice())if(__host.fields[child])__host.fields[child].buttonSetCaption(c,face);};if(k==='buttonSetIcon')return function(icon,face=0){let res;for(const child of children.slice())if(__host.fields[child])res=__host.fields[child].buttonSetIcon(icon,face);return res;};if(k==='buttonImportIcon')return function(cPath,nPage=0){const code=first.buttonImportIcon(cPath,nPage);if(code===0){const icon=first.buttonGetIcon(0);for(let i=1;i<children.length;i++)if(__host.fields[children[i]])__host.fields[children[i]].buttonSetIcon(icon,0);}return code;};if(k==='browseForFileToSubmit')return function(){if(first.type!=='text'||!(first._exportFlags&1048576))throw Error('File selection requires a file-select text field');if(typeof __browsePdf!=='function')return __host.unsupported('Field.browseForFileToSubmit');const path=__browsePdf();if(path!==null)for(const child of children.slice())if(__host.fields[child])__host.fields[child].value=path;};return v.bind(first)},set(o,k,v){for(const child of children.slice())if(__host.fields[child])__host.fields[child][k]=v;return true}}):null},
   getDataObject(name){const found=__host.dataObjects().filter(d=>d.name===name);if(!found.length)throw Error('Unknown data object '+name);return found[0]},
   exportDataObject:__host.exportDataObject,
   exportAsXFDFStr(options={}){if(globalThis.__nativeDocumentClosed)throw Error('Document is closed');if(!options||typeof options!=='object'||Array.isArray(options))return __host.unsupported('Doc.exportAsXFDFStr positional options');return __xfdfExport(JSON.stringify({options,href:String(path||documentFileName||''),fields:__host.names.map(name=>{const f=__host.fields[name];return {name,type:f.type,flags:f._exportFlags,value:Array.isArray(f.value)?f.value:f.valueAsString,rich:f.richText?f._richRaw:null,defaultStyle:f._defaultStyle}})}))},
