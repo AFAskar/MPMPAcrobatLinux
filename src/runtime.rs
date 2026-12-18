@@ -861,13 +861,58 @@ impl Runtime {
                 },
             )?,
         )?;
+        let template_pdf = Arc::clone(pdf);
+        ctx.globals().set(
+            "__templateData",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx, name: String| -> rquickjs::Result<String> {
+                    let Some(tpl) = template_pdf.templates.get(&name) else {
+                        return Err(Exception::throw_message(
+                            &ctx,
+                            &format!("Unknown template {name}"),
+                        ));
+                    };
+                    serde_json::to_string(tpl)
+                        .map_err(|e| Exception::throw_message(&ctx, &format!("{e:#}")))
+                },
+            )?,
+        )?;
         let exposed_file = pdf.path.file_name().unwrap_or_default().to_string_lossy();
         let exposed_path: Value = if capabilities.allow_host_fs {
             json!(pdf.path)
         } else {
             json!(format!("/{exposed_file}"))
         };
-        let initial = json!({"attachments":attachment_metadata,"templates":pdf.templates,"trace":std::env::var("MPMB_TRACE_FIELDS").unwrap_or_default().split(',').collect::<Vec<_>>(),"bookmarks":pdf.bookmarks,"fields":pdf.fields,"order":pdf.order,"info":pdf.info,"file":exposed_file,"path":exposed_path,"pages":pdf.doc.get_pages().len()});
+        let trace_env = std::env::var("MPMB_TRACE_FIELDS").unwrap_or_default();
+        let trace_list: Vec<&str> = trace_env.split(',').collect();
+        let template_flags: std::collections::BTreeMap<&str, bool> =
+            pdf.templates.keys().map(|k| (k.as_str(), true)).collect();
+        #[derive(serde::Serialize)]
+        struct InitialPayload<'a, A: serde::Serialize> {
+            attachments: &'a [A],
+            templates: &'a std::collections::BTreeMap<&'a str, bool>,
+            trace: &'a [&'a str],
+            bookmarks: &'a Value,
+            fields: &'a std::collections::BTreeMap<String, crate::pdf::Field>,
+            order: &'a [crate::pdf::CalculationEntry],
+            info: &'a Value,
+            file: &'a str,
+            path: &'a Value,
+            pages: usize,
+        }
+        let initial_json = serde_json::to_string(&InitialPayload {
+            attachments: &attachment_metadata,
+            templates: &template_flags,
+            trace: &trace_list,
+            bookmarks: &pdf.bookmarks,
+            fields: &pdf.fields,
+            order: &pdf.order,
+            info: &pdf.info,
+            file: &exposed_file,
+            path: &exposed_path,
+            pages: pdf.doc.get_pages().len(),
+        })?;
         ctx.globals().set(
             "__roundRichMetric",
             Function::new(ctx.clone(), round_rich_metric)?,
@@ -876,7 +921,7 @@ impl Runtime {
             "__normalizePdfText",
             Function::new(ctx.clone(), normalize_pdf_text)?,
         )?;
-        ctx.globals().set("__initial", initial.to_string())?;
+        ctx.globals().set("__initial", initial_json)?;
         ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
             .map_err(|e| anyhow!("Acrobat host: {e}: {:?}", ctx.catch()))?;
         ctx.globals().remove("__initial")?;
@@ -913,9 +958,15 @@ impl Runtime {
     }
     fn eval_in(ctx: &Ctx<'_>, s: &str) -> Result<Value> {
         // Preserve stack traces, including exceptions caught by original sheet code in diagnostics.
-        let quoted = serde_json::to_string(s)?;
-        let wrapped=format!("(function(){{try{{let v=(0,eval)({quoted});return JSON.stringify({{ok:true,value:v===undefined?null:v}})}}catch(e){{return JSON.stringify({{ok:false,error:String(e),stack:e.stack}})}}}})()");
-        let reply: String = Self::raw_in(ctx, &wrapped)?;
+        // Pass the script as an argument instead of JSON-escaping it into a wrapper literal so
+        // QuickJS parses each script once rather than lexing a multi-megabyte string literal first.
+        const RUNNER: &str = "s => { try { let v = (0, eval)(s); return JSON.stringify({ok: true, value: v === undefined ? null : v}); } catch (e) { return JSON.stringify({ok: false, error: String(e), stack: e.stack}); } }";
+        let runner: Function = ctx
+            .eval(RUNNER)
+            .map_err(|e| anyhow!("JavaScript engine: {e}: {:?}", ctx.catch()))?;
+        let reply: String = runner
+            .call((s,))
+            .map_err(|e| anyhow!("JavaScript engine: {e}: {:?}", ctx.catch()))?;
         let v: Value = serde_json::from_str(&reply)?;
         if v["ok"] != true {
             return Err(anyhow!("{}\n{}", v["error"], v["stack"]));
@@ -2308,4 +2359,5 @@ mod tests {
         // Subsequent valid evaluation still works on the same runtime.
         assert_eq!(rt.eval("1 + 2").unwrap(), json!(3));
     }
+
 }

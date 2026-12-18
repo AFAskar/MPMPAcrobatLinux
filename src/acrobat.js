@@ -167,7 +167,8 @@ var __host = (function () {
   }
   for(const n of Object.keys(data.fields))addField(n,data.fields[n]);
   function spawn(template,index,rename,overlay){
-    const t=data.templates&&data.templates[template];if(!t)throw Error('Unknown template '+template);
+    let t=data.templates&&data.templates[template];if(!t)throw Error('Unknown template '+template);
+    if(t===true&&typeof __templateData==='function'){t=JSON.parse(__templateData(template));data.templates[template]=t;}
     if(overlay)return unsupported('Template.spawn overlay');
     index=index===undefined?0:Number(index);rename=rename===undefined?true:!!rename;
     if(!Number.isInteger(index)||index<0||index>globalThis.numPages)throw Error('Invalid spawn page index');
