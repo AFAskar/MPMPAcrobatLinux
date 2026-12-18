@@ -76,6 +76,7 @@ pub fn main() -> Result<()> {
              Usage:\n\
                mpmb-reader [<sheet.pdf>] [--probe <scenario.json> <report.json>]\n\
                mpmb-reader serve [--bind 127.0.0.1:8080] [--dir ./sheets] [--git-repo <url>]\n\
+               mpmb-reader bench [<sheet.pdf> | --synthetic] [--iterations N] [--warmup N] [--skip-render] [--out report.json]\n\
              PDFium: auto-discovered (MPMB_PDFIUM overrides)\n\
              Theme: MPMB_THEME=dark|light",
             env!("CARGO_PKG_VERSION")

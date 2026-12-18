@@ -1,4 +1,5 @@
 mod attachments;
+mod bench;
 mod combat;
 mod icon_import;
 mod pdf;
@@ -10,8 +11,9 @@ mod serve;
 mod storage;
 mod ui;
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("serve") {
-        return serve::main(std::env::args().skip(2).collect());
+    match std::env::args().nth(1).as_deref() {
+        Some("serve") => serve::main(std::env::args().skip(2).collect()),
+        Some("bench") => bench::main(std::env::args().skip(2).collect()),
+        _ => ui::main(),
     }
-    ui::main()
 }
