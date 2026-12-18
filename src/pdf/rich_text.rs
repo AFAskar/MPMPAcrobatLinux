@@ -134,20 +134,6 @@ pub fn metadata(ds: &str, rv: &str, font: &str, size: f64, alignment: i64) -> Re
         2 => "right",
         _ => "left",
     };
-    if ds.is_empty() && rv.is_empty() {
-        return Ok(json!({
-            "defaultStyle": {
-                "alignment": align,
-                "fontFamily": [font],
-                "fontStretch": "normal",
-                "fontStyle": "normal",
-                "fontWeight": 400,
-                "textColor": ["RGB", 0, 0, 0],
-                "textSize": size,
-            },
-            "spans": [],
-        }));
-    }
     let mut defaults = match json!({
         "alignment": align,
         "fontFamily": [font],

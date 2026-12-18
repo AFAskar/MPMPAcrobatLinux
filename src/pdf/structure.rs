@@ -43,20 +43,6 @@ pub(super) fn templates(
     let mut entries = Vec::new();
     name_entries(d, tree, &mut entries)?;
     let form = resolved(d, d.catalog()?.get(b"AcroForm")?)?.as_dict()?;
-    let mut widget_to_field: HashMap<ObjectId, &str> = HashMap::with_capacity(fields.len());
-    let mut shared_widgets: HashMap<ObjectId, Vec<&str>> = HashMap::new();
-    for (n, f) in fields {
-        for w in &f.widgets {
-            if let Some(&first) = widget_to_field.get(&w.id) {
-                let extra = shared_widgets.entry(w.id).or_default();
-                if first != n.as_str() && !extra.contains(&n.as_str()) {
-                    extra.push(n.as_str());
-                }
-            } else {
-                widget_to_field.insert(w.id, n.as_str());
-            }
-        }
-    }
     let co_refs: Vec<ObjectId> = form
         .get(b"CO")
         .and_then(Object::as_array)
@@ -72,7 +58,6 @@ pub(super) fn templates(
         let mut owned = BTreeSet::from([page]);
         let mut roots = BTreeSet::new();
         let mut widget_ids = HashSet::new();
-        let mut matched_field_names = BTreeSet::new();
         for annot in annots {
             let mut id = annot.as_reference()?;
             owned.insert(id);
@@ -81,12 +66,6 @@ pub(super) fn templates(
                 continue;
             }
             widget_ids.insert(id);
-            if let Some(&fname) = widget_to_field.get(&id) {
-                matched_field_names.insert(fname);
-                if let Some(extra) = shared_widgets.get(&id) {
-                    matched_field_names.extend(extra.iter().copied());
-                }
-            }
             let mut visited = BTreeSet::new();
             loop {
                 if !visited.insert(id) {
@@ -104,18 +83,18 @@ pub(super) fn templates(
             }
         }
         let mut tf = BTreeMap::new();
-        for fname in matched_field_names {
-            if let Some(orig) = fields.get(fname) {
-                let mut f = orig.clone();
-                f.widgets.retain(|w| widget_ids.contains(&w.id));
-                if f.widgets.is_empty() {
-                    continue;
-                }
-                for w in &mut f.widgets {
-                    w.page = 0;
-                }
-                tf.insert(fname.to_owned(), f);
+        for (n, f) in fields {
+            // Most fields belong to other pages. Skip them before copying rich
+            // metadata, actions and widget dictionaries for this template.
+            if !f.widgets.iter().any(|w| widget_ids.contains(&w.id)) {
+                continue;
             }
+            let mut f = f.clone();
+            f.widgets.retain(|w| widget_ids.contains(&w.id));
+            for w in &mut f.widgets {
+                w.page = 0;
+            }
+            tf.insert(n.clone(), f);
         }
         let mut ids: HashMap<ObjectId, &str> = HashMap::with_capacity(tf.len());
         for f in tf.values() {
@@ -753,6 +732,7 @@ mod tests {
             "0"
         );
     }
+
     #[test]
     fn templates_match_only_template_widgets_and_handle_shared_widget_ids() {
         let pdf = fixture();
