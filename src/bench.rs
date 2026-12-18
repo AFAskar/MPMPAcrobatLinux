@@ -280,8 +280,10 @@ fn widget_appearance_text(pdf: &Pdf, field_name: &str) -> Result<String> {
     let mut push_pdf_str = |bytes: &[u8], fmt: lopdf::StringFormat| {
         if matches!(fmt, lopdf::StringFormat::Hexadecimal) && bytes.len().is_multiple_of(2) {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
                 .collect();
             text.push_str(&String::from_utf16_lossy(&units));
         } else {
