@@ -6,8 +6,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
+import tempfile
 import time
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -18,13 +20,13 @@ ROOT = Path(__file__).resolve().parents[2]
 BINARY_NAME = "mpmb-reader.exe" if sys.platform == "win32" else "mpmb-reader"
 
 
-def _finite_pct(value: str) -> Fraction:
+def _non_negative_pct(value: str) -> Fraction:
     try:
         dec = Decimal(value)
     except InvalidOperation as exc:
         raise argparse.ArgumentTypeError(f"expected finite number, got {value!r}") from exc
-    if not dec.is_finite():
-        raise argparse.ArgumentTypeError(f"expected finite number, got {value!r}")
+    if not dec.is_finite() or dec < 0:
+        raise argparse.ArgumentTypeError(f"expected finite non-negative number, got {value!r}")
     return Fraction(dec)
 
 
@@ -58,8 +60,10 @@ def resolve_fixture_pdf(fixture: str, root: Path = ROOT) -> Path:
 
 
 def _extract_case_pairs(
-    baseline: dict[str, Any], candidate: dict[str, Any]
+    baseline: Any, candidate: Any
 ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
+        raise ValueError("benchmark report root must be a JSON object")
     b_multi = isinstance(baseline.get("cases"), dict)
     c_multi = isinstance(candidate.get("cases"), dict)
     if not b_multi and not c_multi and "phases" in baseline and "phases" in candidate:
@@ -83,10 +87,18 @@ def _extract_case_pairs(
     extra = [k for k in cand_cases if k not in base_cases]
     if missing or extra:
         raise ValueError(f"fixture set mismatch: missing={missing}, extra={extra}")
-    return [(k, base_cases[k], cand_cases[k]) for k in base_cases]
+    pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for k in base_cases:
+        b_case, c_case = base_cases[k], cand_cases[k]
+        if not isinstance(b_case, dict) or not isinstance(c_case, dict):
+            raise ValueError(f"report entry for fixture '{k}' must be a JSON object")
+        pairs.append((k, b_case, c_case))
+    return pairs
 
 
-def _median_ns(entry: dict[str, Any], iterations: int, ctx: str) -> Fraction:
+def _median_ns(entry: Any, iterations: int, ctx: str) -> Fraction:
+    if not isinstance(entry, dict):
+        raise ValueError(f"{ctx}: phase entry must be a JSON object")
     samples = entry.get("samples_ns")
     if not isinstance(samples, list) or len(samples) != iterations:
         raise ValueError(f"{ctx}: expected {iterations} samples_ns entries")
@@ -100,43 +112,53 @@ def _median_ns(entry: dict[str, Any], iterations: int, ctx: str) -> Fraction:
     return Fraction(ordered[mid - 1] + ordered[mid], 2)
 
 
-def _check_parity(fixture: str, base: dict[str, Any], cand: dict[str, Any]) -> int:
+def _require_same_str(fixture: str, base: dict[str, Any], cand: dict[str, Any], key: str) -> str:
+    bv, cv = base.get(key), cand.get(key)
+    if not isinstance(bv, str) or not bv or not isinstance(cv, str) or not cv:
+        raise ValueError(f"missing {key} for '{fixture}'")
+    if bv != cv:
+        raise ValueError(f"{key} mismatch for '{fixture}': {bv} != {cv}")
+    return bv
+
+
+def _require_same_int(
+    fixture: str, base: dict[str, Any], cand: dict[str, Any], key: str, minimum: int = 0
+) -> int:
+    bv, cv = base.get(key), cand.get(key)
+    if not _is_strict_int(bv) or not _is_strict_int(cv) or bv < minimum or cv < minimum:
+        raise ValueError(f"invalid {key} for '{fixture}': {bv!r} vs {cv!r}")
+    if bv != cv:
+        raise ValueError(f"{key} mismatch for '{fixture}': {bv} != {cv}")
+    return bv
+
+
+def _check_parity(fixture: str, base: dict[str, Any], cand: dict[str, Any]) -> tuple[int, bool]:
     if base.get("passed") is not True or cand.get("passed") is not True:
         raise ValueError(
             f"cannot compare failed report for '{fixture}': "
             f"baseline={base.get('passed')}, candidate={cand.get('passed')}"
         )
-    b_sha, c_sha = base.get("fixture_sha256"), cand.get("fixture_sha256")
-    if not isinstance(b_sha, str) or not b_sha or not isinstance(c_sha, str) or not c_sha:
-        raise ValueError(f"missing fixture_sha256 for '{fixture}'")
-    if b_sha != c_sha:
-        raise ValueError(f"fixture_sha256 mismatch for '{fixture}': {b_sha} != {c_sha}")
-
-    b_iters, c_iters = base.get("iterations"), cand.get("iterations")
-    if not _is_strict_int(b_iters) or not _is_strict_int(c_iters) or b_iters < 1 or c_iters < 1:
-        raise ValueError(f"invalid iterations for '{fixture}': {b_iters!r} vs {c_iters!r}")
-    if b_iters != c_iters:
-        raise ValueError(f"iterations mismatch for '{fixture}': {b_iters} != {c_iters}")
-
-    b_warm, c_warm = base.get("warmup"), cand.get("warmup")
-    if not _is_strict_int(b_warm) or not _is_strict_int(c_warm) or b_warm < 0 or c_warm < 0:
-        raise ValueError(f"invalid warmup for '{fixture}': {b_warm!r} vs {c_warm!r}")
-    if b_warm != c_warm:
-        raise ValueError(f"warmup mismatch for '{fixture}': {b_warm} != {c_warm}")
+    _require_same_int(fixture, base, cand, "schema_version", minimum=1)
+    _require_same_str(fixture, base, cand, "fixture_mode")
+    _require_same_str(fixture, base, cand, "fixture_sha256")
+    iters = _require_same_int(fixture, base, cand, "iterations", minimum=1)
+    _require_same_int(fixture, base, cand, "warmup", minimum=0)
+    for count_key in ("field_count", "script_count", "calculation_count"):
+        _require_same_int(fixture, base, cand, count_key, minimum=0)
 
     b_skip, c_skip = base.get("skip_render"), cand.get("skip_render")
     if not isinstance(b_skip, bool) or not isinstance(c_skip, bool):
         raise ValueError(f"invalid skip_render for '{fixture}': {b_skip!r} vs {c_skip!r}")
     if b_skip != c_skip:
         raise ValueError(f"skip_render mismatch for '{fixture}': {b_skip} != {c_skip}")
-    return b_iters
+    return iters, b_skip
 
 
-def compare_reports(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+def compare_reports(baseline: Any, candidate: Any) -> dict[str, Any]:
     """Validate workload parity and compute per-phase median deltas."""
     fixtures: dict[str, list[dict[str, Any]]] = {}
     for fixture, b_rep, c_rep in _extract_case_pairs(baseline, candidate):
-        iters = _check_parity(fixture, b_rep, c_rep)
+        iters, skip_render = _check_parity(fixture, b_rep, c_rep)
         b_phases, c_phases = b_rep.get("phases"), c_rep.get("phases")
         if not isinstance(b_phases, dict) or not isinstance(c_phases, dict) or not b_phases:
             raise ValueError(f"invalid or empty phases map for '{fixture}'")
@@ -144,6 +166,11 @@ def compare_reports(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
             missing = sorted(set(b_phases) - set(c_phases))
             extra = sorted(set(c_phases) - set(b_phases))
             raise ValueError(f"phase set mismatch for '{fixture}': missing={missing}, extra={extra}")
+        has_render = "render_page" in b_phases
+        if skip_render and has_render:
+            raise ValueError(f"'{fixture}': skip_render is true but render_page phase is present")
+        if not skip_render and not has_render:
+            raise ValueError(f"'{fixture}': skip_render is false but render_page phase is missing")
 
         order = [p for p in (b_rep.get("phase_order") or []) if p in b_phases]
         if len(order) != len(b_phases) or len(set(order)) != len(b_phases):
@@ -212,16 +239,42 @@ def format_comparison_table(diff: dict[str, Any]) -> str:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.iterations < 1:
+        raise ValueError(f"--iterations must be >= 1, got {args.iterations}")
+    if args.warmup < 0:
+        raise ValueError(f"--warmup must be >= 0, got {args.warmup}")
+    if args.timeout <= 0:
+        raise ValueError(f"--timeout must be > 0, got {args.timeout}")
     binary = args.binary.resolve()
-    if not binary.exists():
+    if not binary.is_file():
         raise FileNotFoundError(
-            f"binary not found at {binary}; build with: cargo build --release --locked -j 1"
+            f"binary is not an existing file: {binary}; build with: cargo build --release --locked -j 1"
         )
     fixtures = args.fixture or ["synthetic"]
     if len(fixtures) != len(set(fixtures)):
         raise ValueError(f"duplicate --fixture selection: {fixtures}")
-    out_dir = args.out_dir or (ROOT / "output" / "testing" / f"perf-{time.time_ns()}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Resolve caller-supplied paths against caller's CWD without following symlinks.
+    save_baseline = Path(os.path.abspath(args.save_baseline)) if args.save_baseline is not None else None
+    if save_baseline is not None and os.path.lexists(save_baseline):
+        raise FileExistsError(f"--save-baseline already exists: {save_baseline}")
+
+    if args.out_dir is not None:
+        out_dir = Path(os.path.abspath(args.out_dir))
+        if os.path.lexists(out_dir) and (out_dir.is_symlink() or not out_dir.is_dir()):
+            raise FileExistsError(f"--out-dir is not a directory: {out_dir}")
+        for target in (
+            [out_dir / "summary.json"]
+            + [out_dir / f"{f}.json" for f in fixtures]
+            + [out_dir / f"{f}.log" for f in fixtures]
+        ):
+            if os.path.lexists(target):
+                raise FileExistsError(f"target output already exists: {target}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        base_dir = ROOT / "output" / "testing"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(tempfile.mkdtemp(prefix="perf-", dir=base_dir)).resolve()
 
     cases: dict[str, Any] = {}
     for fixture in fixtures:
@@ -246,7 +299,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         if args.skip_render:
             cmd.append("--skip-render")
-        with log_path.open("w", encoding="utf-8") as log_file:
+        with log_path.open("x", encoding="utf-8") as log_file:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=log_file, stderr=log_file, timeout=args.timeout)
         if proc.returncode != 0 or not out_json.exists():
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
@@ -257,17 +310,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     summary_text = json.dumps(summary, indent=2, allow_nan=False)
     summary_path = out_dir / "summary.json"
     _write_new(summary_path, summary_text)
-    if args.save_baseline:
-        _write_new(args.save_baseline, summary_text)
+    if save_baseline is not None:
+        _write_new(save_baseline, summary_text)
     print(format_run_table(cases))
     print(f"Summary: {summary_path}")
     return 0
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-    candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
-    diff = compare_reports(baseline, candidate)
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+        candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
+        diff = compare_reports(baseline, candidate)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(format_comparison_table(diff))
 
     failures: list[str] = []
@@ -281,7 +338,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
             b_ns, c_ns = row["baseline_ns"], row["candidate_ns"]
             if b_ns == 0:
                 if c_ns > 0 or min_imp > 0:
-                    failures.append(f"{fixture} {args.gate_phase}: zero baseline cannot meet {float(min_imp)}% improvement")
+                    failures.append(
+                        f"{fixture} {args.gate_phase}: 0 ns baseline cannot meet {float(min_imp)}% improvement "
+                        f"(candidate {c_ns} ns)"
+                    )
             elif (b_ns - c_ns) * 100 < min_imp * b_ns:
                 failures.append(
                     f"{fixture} {args.gate_phase}: delta {row['delta_pct']:+.4f}% misses -{float(min_imp):.4f}% target"
@@ -293,10 +353,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
             for row in rows:
                 b_ns, c_ns = row["baseline_ns"], row["candidate_ns"]
                 if b_ns == 0 and c_ns > 0:
-                    failures.append(f"{fixture} {row['phase']}: regressed from 0 ms to {row['candidate_ms']:.3f} ms")
-                elif b_ns > 0 and (c_ns - b_ns) * 100 > max_reg * b_ns:
                     failures.append(
-                        f"{fixture} {row['phase']}: delta {row['delta_pct']:+.4f}% exceeds +{float(max_reg):.4f}% limit"
+                        f"{fixture} {row['phase']}: regressed from 0 ns to {c_ns} ns ({row['candidate_ms']:.6f} ms)"
+                    )
+                elif b_ns > 0 and (c_ns - b_ns) * 100 > max_reg * b_ns:
+                    detail = f" ({b_ns} ns -> {c_ns} ns)" if b_ns < 1_000_000 or c_ns < 1_000_000 else ""
+                    failures.append(
+                        f"{fixture} {row['phase']}: delta {row['delta_pct']:+.4f}% exceeds +{float(max_reg):.4f}% limit{detail}"
                     )
 
     if failures:
@@ -325,9 +388,13 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p = sub.add_parser("compare", help="Compare baseline and candidate JSON reports")
     cmp_p.add_argument("baseline", type=Path)
     cmp_p.add_argument("candidate", type=Path)
-    cmp_p.add_argument("--gate-phase", default="total_workflow")
-    cmp_p.add_argument("--min-improvement-pct", type=_finite_pct, default=None)
-    cmp_p.add_argument("--max-regression-pct", type=_finite_pct, default=None)
+    cmp_p.add_argument(
+        "--gate-phase",
+        default="total_workflow",
+        help="Phase checked by --min-improvement-pct only (--max-regression-pct checks all phases)",
+    )
+    cmp_p.add_argument("--min-improvement-pct", type=_non_negative_pct, default=None)
+    cmp_p.add_argument("--max-regression-pct", type=_non_negative_pct, default=None)
     cmp_p.set_defaults(func=cmd_compare)
     return parser
 
