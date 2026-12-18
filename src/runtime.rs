@@ -2360,4 +2360,711 @@ mod tests {
         assert_eq!(rt.eval("1 + 2").unwrap(), json!(3));
     }
 
+    #[test]
+    fn optimized_host_preserves_format_order_lazy_rich_event_color_validation_and_tosource() {
+        host(
+            r#"
+            // 1. Format execution order follows canonical field order even when B is installed before A.
+            var trace = [];
+            getField('A').setAction('Calculate', 'event.value = event.value;');
+            getField('B').setAction('Format', "trace.push('B');");
+            getField('A').setAction('Format', "trace.push('A');");
+            calculateNow();
+            var orderOk = trace.join(',') === 'A,B';
+
+            // 2. Lazy event.richValue observes pre-event spans even if action mutates target.value first.
+            var rf = getField('A');
+            rf.setAction('Calculate', '');
+            rf.setAction('Format', '');
+            rf.richText = true;
+            var defaultFamilyOk = JSON.stringify(rf.defaultStyle.fontFamily) === '["Helvetica","sans-serif"]';
+            rf.value = 'trigger';
+            var observed = [];
+            rf.setAction('Format', "event.target.value = 'changed'; observed.push(event.value, event.richValue[0].text);");
+            rf.value = 'trigger';
+            var richOk = observed[0] === 'trigger' && observed[1] === 'trigger';
+
+            // 3. Rejected textColor assignment must not mutate stored color or increment revision.
+            var prevColor = JSON.stringify(rf.textColor), prevRev = __host.revision, threw = false;
+            try { rf.textColor = ['RGB', 1, 0]; } catch (e) { threw = true; }
+            var colorOk = threw && JSON.stringify(rf.textColor) === prevColor && __host.revision === prevRev;
+
+            // 4. toSource preserves sparse array holes, Infinity/NaN, non-ASCII escapes, and cycle checks.
+            var sparse = [1, , 3];
+            var cyc = {}; cyc.self = cyc;
+            var cycThrew = false;
+            try { cyc.toSource(); } catch (e) { cycThrew = /cyclic/.test(e.message); }
+            var nonAscii = ({k: 'a\u00e9\u2028'}).toSource();
+            var toSourceOk = sparse.toSource() === '[1,,3]'
+                && [Infinity, NaN, -0, true, false].toSource() === '[null,null,0,true,false]'
+                && cycThrew
+                && nonAscii === '({"k":"a\\u00e9\\u2028"})';
+
+            // 5. Prototype property names on Object.prototype do not resolve as fields.
+            var nullProtoOk = getField('toString') === null && getField('constructor') === null;
+
+            orderOk && defaultFamilyOk && richOk && colorOk && toSourceOk && nullProtoOk
+            "#,
+        );
+    }
+
+    #[test]
+    fn parent_field_proxy_methods_and_widget_proxy_receivers() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let page2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into(), page2.into()],
+            "Count" => 2,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        doc.get_dictionary_mut(page2).unwrap().set("Parent", pages);
+        let child_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Group.A"),
+            "V" => Object::string_literal("1"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let child_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Group.B"),
+            "V" => Object::string_literal("2"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page, "F" => 4,
+        });
+        let box_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.A"),
+            "V" => "Off",
+            "Rect" => vec![10.into(), 640.into(), 30.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        let box_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.B"),
+            "V" => "Off",
+            "Rect" => vec![40.into(), 640.into(), 60.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        let list_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch",
+            "T" => Object::string_literal("Lists.A"),
+            "Opt" => vec![Object::string_literal("oldA")],
+            "Rect" => vec![10.into(), 600.into(), 120.into(), 620.into()],
+            "P" => page, "F" => 4,
+        });
+        let list_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch",
+            "T" => Object::string_literal("Lists.B"),
+            "Opt" => vec![Object::string_literal("oldB")],
+            "Rect" => vec![10.into(), 570.into(), 120.into(), 590.into()],
+            "P" => page, "F" => 4,
+        });
+        let btn_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn", "Ff" => 65536,
+            "T" => Object::string_literal("Btns.A"),
+            "Rect" => vec![10.into(), 530.into(), 60.into(), 550.into()],
+            "P" => page, "F" => 4,
+        });
+        let btn_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn", "Ff" => 65536,
+            "T" => Object::string_literal("Btns.B"),
+            "Rect" => vec![70.into(), 530.into(), 120.into(), 550.into()],
+            "P" => page, "F" => 4,
+        });
+        let rem_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Rem.A"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![10.into(), 490.into(), 50.into(), 510.into()],
+            "P" => page, "F" => 4,
+        });
+        let rem_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Rem.B"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![60.into(), 490.into(), 100.into(), 510.into()],
+            "P" => page, "F" => 4,
+        });
+        let p2_only = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("PageTwo.Only"),
+            "V" => Object::string_literal("x"),
+            "Rect" => vec![10.into(), 700.into(), 100.into(), 720.into()],
+            "P" => page2, "F" => 4,
+        });
+        let multi_w0 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 450.into(), 60.into(), 470.into()],
+            "P" => page, "F" => 4,
+        });
+        let multi_w1 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget",
+            "Rect" => vec![70.into(), 450.into(), 120.into(), 470.into()],
+            "P" => page, "F" => 4,
+        });
+        let multi_parent = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Multi"),
+            "V" => Object::string_literal("m"),
+            "Kids" => vec![multi_w0.into(), multi_w1.into()],
+        });
+        doc.get_dictionary_mut(multi_w0)
+            .unwrap()
+            .set("Parent", multi_parent);
+        doc.get_dictionary_mut(multi_w1)
+            .unwrap()
+            .set("Parent", multi_parent);
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![
+                child_a.into(),
+                child_b.into(),
+                box_a.into(),
+                box_b.into(),
+                list_a.into(),
+                list_b.into(),
+                btn_a.into(),
+                btn_b.into(),
+                rem_a.into(),
+                rem_b.into(),
+                multi_w0.into(),
+                multi_w1.into(),
+            ],
+        );
+        doc.get_dictionary_mut(page2)
+            .unwrap()
+            .set("Annots", vec![p2_only.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![
+                child_a.into(),
+                child_b.into(),
+                box_a.into(),
+                box_b.into(),
+                list_a.into(),
+                list_b.into(),
+                btn_a.into(),
+                btn_b.into(),
+                rem_a.into(),
+                rem_b.into(),
+                p2_only.into(),
+                multi_parent.into(),
+            ],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-parent-proxy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let ok_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    var g = getField('Group');
+                    g.setAction('Calculate', 'event.value = 3;');
+                    calculateNow();
+                    g.setFocus();
+                    g.setAction('Validate', 'event.rc = true;');
+                    var w1 = getField('Multi.1');
+                    w1.getArray()[0].display = display.hidden;
+                    getField('Multi').showOnly = function() { this.display = display.visible; };
+                    getField('Multi').hideOnly = function() { this.display = display.hidden; };
+                    getField('Multi.1').showOnly();
+                    var afterShow = getField('Multi')._widgets.map(function(x){ return x.flags; });
+                    getField('Multi.1').hideOnly();
+                    getField('Checks.A').hideAll = function() { this.display = display.hidden; };
+                    getField('Checks').hideAll();
+                    var checkDisplays = [getField('Checks.A').display, getField('Checks.B').display];
+                    // Stale field reference calling setAction('Format', '') must not disable a live field.
+                    var oldRef = Object.create(Object.getPrototypeOf(getField('Group.B')));
+                    Object.defineProperty(oldRef, 'name', { value: 'Group.B' });
+                    oldRef._actions = { F: "event.value = '$' + event.value;" };
+                    oldRef._widgets = [];
+                    getField('Group.B').setAction('Calculate', 'event.value = 2;');
+                    getField('Group.B').setAction('Format', "event.value = '$' + event.value;");
+                    oldRef.setAction('Format', '');
+                    calculateNow();
+                    getField('Checks').checkThisBox(0, true);
+                    getField('Lists').clearItems();
+                    var clearedA = getField('Lists.A').numItems;
+                    var clearedB = getField('Lists.B').numItems;
+                    getField('Lists').setItems(['a', 'b']);
+                    getField('Lists').insertItemAt('c');
+                    getField('Lists').deleteItemAt(0);
+                    var icon = getField('Btns.A').buttonGetIcon(0);
+                    getField('Btns').buttonSetCaption('Update');
+                    getField('Btns').buttonSetIcon(icon);
+                    getField('Rem.A').setAction('Validate', "removeField('Rem.A');");
+                    getField('Rem').value = 'new';
+                    var remLeft = getField('Rem').getArray().map(function(f){ return f.name; });
+                    var p2Before = getField('PageTwo') !== null;
+                    deletePages(1);
+                    var p2After = getField('PageTwo') === null;
+                    return JSON.stringify({
+                        a: getField('Group.A').value,
+                        b: getField('Group.B').value,
+                        multiFlags: getField('Multi')._widgets.map(function(x){ return x.flags; }),
+                        afterShow: afterShow,
+                        checkDisplays: checkDisplays,
+                        bFormatted: getField('Group.B')._formatted,
+                        boxA: getField('Checks.A').value,
+                        boxB: getField('Checks.B').value,
+                        clearedA: clearedA,
+                        clearedB: clearedB,
+                        listA: getField('Lists.A').items,
+                        listB: getField('Lists.B').items,
+                        capA: getField('Btns.A').buttonGetCaption(0),
+                        capB: getField('Btns.B').buttonGetCaption(0),
+                        iconB: getField('Btns.B').buttonGetIcon(0).field,
+                        remB: getField('Rem.B').value,
+                        remLeft: remLeft,
+                        p2Before: p2Before,
+                        p2After: p2After
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let ok: Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok["a"], json!(3));
+        assert_eq!(ok["b"], json!(2));
+        assert_eq!(ok["multiFlags"], json!([4, 6]));
+        assert_eq!(ok["afterShow"], json!([4, 4]));
+        assert_eq!(ok["checkDisplays"], json!([1, 1]));
+        assert_eq!(ok["bFormatted"], json!("$2"));
+        assert_eq!(ok["boxA"], json!("Yes"));
+        assert_eq!(ok["boxB"], json!("Yes"));
+        assert_eq!(ok["clearedA"], json!(0));
+        assert_eq!(ok["clearedB"], json!(0));
+        assert_eq!(ok["listA"], json!(["b", "c"]));
+        assert_eq!(ok["listB"], json!(["a", "b"]));
+        assert_eq!(ok["capA"], json!("Update"));
+        assert_eq!(ok["capB"], json!("Update"));
+        assert_eq!(ok["iconB"], json!("Btns.A"));
+        assert_eq!(ok["remB"], json!("new"));
+        assert_eq!(ok["remLeft"], json!(["Rem.B"]));
+        assert_eq!(ok["p2Before"], json!(true));
+        assert_eq!(ok["p2After"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_dispatch_preserves_inherited_and_overridden_methods() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let multi = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Multi"),
+        });
+        let w0 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "Parent" => multi,
+            "Rect" => vec![10.into(), 700.into(), 100.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let w1 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "Parent" => multi,
+            "Rect" => vec![110.into(), 700.into(), 200.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(multi)
+            .unwrap()
+            .set("Kids", vec![w0.into(), w1.into()]);
+        let chk_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.A"),
+            "Rect" => vec![10.into(), 660.into(), 30.into(), 680.into()],
+            "P" => page, "F" => 4,
+        });
+        let chk_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.B"),
+            "Rect" => vec![40.into(), 660.into(), 60.into(), 680.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![w0.into(), w1.into(), chk_a.into(), chk_b.into()],
+        );
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![multi.into(), chk_a.into(), chk_b.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-proxy-methods-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("proxy_methods.pdf");
+        doc.save(&src).unwrap();
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let res_str = rt
+            .eval(
+                r#"
+                Object.prototype.hideThis = function() { this.display = display.hidden; };
+                try {
+                  getField("Multi.1").hideThis();
+                } finally {
+                  delete Object.prototype.hideThis;
+                }
+                getField("Checks.A").checkThisBox = function() { this.value = "custom"; };
+                getField("Checks").checkThisBox(0, true);
+                JSON.stringify({
+                  multiFlags: getField("Multi")._widgets.map(function(w) { return w.flags; }),
+                  checkValues: [getField("Checks.A").value, getField("Checks.B").value]
+                });
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(res_str.as_str().unwrap()).unwrap();
+        assert_eq!(res["multiFlags"], json!([4, 6]));
+        assert_eq!(res["checkValues"], json!(["custom", "custom"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_field_activation_and_immutable_field_name_roundtrip_through_save() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let sig_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig",
+            "T" => Object::string_literal("SignHere"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let text_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("A"),
+            "V" => Object::string_literal("initial"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![sig_field.into(), text_field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![sig_field.into(), text_field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-sig-name-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let res_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    var sig = getField('SignHere');
+                    __host.activate('SignHere', 0);
+                    var a = getField('A');
+                    var strictThrew = false;
+                    try { a.name = 'B'; } catch (e) { strictThrew = true; }
+                    (0, eval)("var a2 = getField('A'); a2.name = 'B'; a2.value = 'edited';");
+                    return JSON.stringify({
+                        sigType: typeof sig.type,
+                        sigValue: sig.valueAsString,
+                        strictThrew: strictThrew,
+                        aName: a.name,
+                        aValue: a.valueAsString
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["sigType"], json!("undefined"));
+        assert_eq!(res["sigValue"], json!(""));
+        assert_eq!(res["strictThrew"], json!(true));
+        assert_eq!(res["aName"], json!("A"));
+        assert_eq!(res["aValue"], json!("edited"));
+
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["SignHere"]["value"], json!(""));
+        assert_eq!(snap["A"]["value"], json!("edited"));
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened.fields["SignHere"].value, json!(""));
+        assert_eq!(reopened.fields["A"].value, json!("edited"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rich_value_boxed_strings_and_undefined_style_props_preserve_json_copy_semantics() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let rf = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "Ff" => 33554432,
+            "T" => Object::string_literal("RichNote"),
+            "Rect" => vec![10.into(), 700.into(), 180.into(), 730.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![rf.into()]);
+        let helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![rf.into()],
+            "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } },
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-rich-boxed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let res_str: String = rt
+            .raw(
+                r#"
+                (function() {
+                    globalThis.seenValidate = null;
+                    var f = getField('RichNote');
+                    f.setAction('Validate', 'globalThis.seenValidate = event.value;');
+                    f.defaultStyle = { textSize: 10, alignment: { toJSON() { return undefined; } } };
+                    f.richValue = [{ text: new String('Hello'), fontFamily: undefined }];
+                    var boxedVal = f.valueAsString;
+                    f.richValue = [{ text: 'Hello', toJSON(key) { return { text: key === '0' ? this.text : 'wrong' }; } }];
+                    var keyVal = f.valueAsString;
+                    var selfObj = { text: 'Self', toJSON() { return this; } };
+                    f.richValue = [selfObj];
+                    var selfVal = f.valueAsString;
+                    f.richValue = [{ text: 'Hello', toJSON(key) { return { text: key === '0' ? this.text : 'wrong' }; } }];
+                    return JSON.stringify({
+                        validated: globalThis.seenValidate,
+                        boxedVal: boxedVal,
+                        keyVal: keyVal,
+                        selfVal: selfVal,
+                        value: f.valueAsString,
+                        spanText: f.richValue[0].text,
+                        alignment: f.defaultStyle.alignment,
+                        textSize: f.defaultStyle.textSize,
+                        exportValuesLen: f.exportValues.length
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["validated"], json!("Hello"));
+        assert_eq!(res["boxedVal"], json!("Hello"));
+        assert_eq!(res["keyVal"], json!("Hello"));
+        assert_eq!(res["selfVal"], json!("Self"));
+        assert_eq!(res["value"], json!("Hello"));
+        assert_eq!(res["spanText"], json!("Hello"));
+        assert_eq!(res["alignment"], json!("left"));
+        assert_eq!(res["textSize"], json!(10));
+        assert_eq!(res["exportValuesLen"], json!(0));
+
+        let snap = rt.snapshot().unwrap();
+        assert_eq!(snap["RichNote"]["value"], json!("Hello"));
+        assert_eq!(snap["RichNote"]["rawRichValue"][0]["text"], json!("Hello"));
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened = Pdf::open(&saved).unwrap();
+        assert_eq!(reopened.fields["RichNote"].value, json!("Hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_template_loading_and_eval_in_indirect_scope() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let tpl_page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let tpl_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Note"),
+            "V" => Object::string_literal("tpl-default"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => tpl_page, "F" => 4,
+        });
+        doc.get_dictionary_mut(tpl_page)
+            .unwrap()
+            .set("Annots", vec![tpl_field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![tpl_field.into()],
+        });
+        let templates_tree = doc.add_object(dictionary! {
+            "Names" => vec![Object::string_literal("Extra"), Object::Reference(tpl_page)],
+        });
+        let s1 = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("const dupConst = 1; var fromS1 = 'a\\nb\\u2028\"c\"';"),
+        });
+        let s2 = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("const dupConst = 2; globalSloppy = true;"),
+        });
+        let js_tree = doc.add_object(dictionary! {
+            "Names" => vec![
+                Object::string_literal("01_First"), Object::Reference(s1),
+                Object::string_literal("02_Second"), Object::Reference(s2),
+            ],
+        });
+        let names = doc.add_object(dictionary! {
+            "Templates" => templates_tree,
+            "JavaScript" => js_tree,
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form, "Names" => names,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-lazy-tpl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        assert_eq!(rt.loaded, 2);
+        let res = rt
+            .eval(
+                r#"
+                var before = __host.data.templates.Extra === true;
+                var listed = templates.map(function(t) { return t.name; }).join(',');
+                var calls = 0;
+                var orig = globalThis.__templateData;
+                globalThis.__templateData = function(n) { calls++; return orig(n); };
+                getTemplate('Extra').spawn(1, true, false);
+                getTemplate('Extra').spawn(2, true, false);
+                var afterObj = typeof __host.data.templates.Extra === 'object';
+                var unknownThrew = false;
+                try { __host.spawn('Missing', 1, true, false); } catch (e) { unknownThrew = true; }
+                ({
+                    before: before,
+                    listed: listed,
+                    calls: calls,
+                    afterObj: afterObj,
+                    unknownThrew: unknownThrew,
+                    p1: getField('P1.Extra.Note').valueAsString,
+                    p2: getField('P2.Extra.Note').valueAsString,
+                    fromS1: fromS1,
+                    globalSloppy: globalSloppy
+                })
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res["before"], json!(true));
+        assert_eq!(res["listed"], json!("Extra"));
+        assert_eq!(res["calls"], json!(1));
+        assert_eq!(res["afterObj"], json!(true));
+        assert_eq!(res["unknownThrew"], json!(true));
+        assert_eq!(res["p1"], json!("tpl-default"));
+        assert_eq!(res["p2"], json!("tpl-default"));
+        assert_eq!(res["fromS1"], json!("a\nb\u{2028}\"c\""));
+        assert_eq!(res["globalSloppy"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
