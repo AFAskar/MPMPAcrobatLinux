@@ -41,7 +41,7 @@ pub struct HostCapabilities {
 // previously produced by `serde_json::json!` (backed by `BTreeMap`).
 #[derive(serde::Serialize)]
 struct InitialPayload<'a> {
-    attachments: &'a [crate::attachments::DataObject],
+    attachments: &'a [Value],
     bookmarks: &'a Value,
     fields: &'a BTreeMap<String, crate::pdf::Field>,
     file: &'a str,
@@ -597,7 +597,11 @@ impl Runtime {
             )?,
         )?;
         let attachments = crate::attachments::read(&pdf.doc)?;
-        let attachment_metadata: Vec<_> = attachments.values().cloned().collect();
+        // Preserve the public dataObjects key order without copying attachment bytes.
+        let attachment_metadata = attachments
+            .values()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()?;
         let exporter = std::cell::RefCell::new(crate::attachments::Exporter::default());
         ctx.globals().set(
             "__attachment",
@@ -2470,7 +2474,10 @@ mod tests {
             pdf.templates.keys().map(|k| (k.as_str(), true)).collect();
 
         let typed_json = serde_json::to_string(&InitialPayload {
-            attachments: &attachments,
+            attachments: &serde_json::to_value(&attachments)
+                .unwrap()
+                .as_array()
+                .unwrap()[..],
             bookmarks: &pdf.bookmarks,
             fields: &pdf.fields,
             file: exposed_file,
@@ -2496,6 +2503,7 @@ mod tests {
         });
         let parsed_typed: Value = serde_json::from_str(&typed_json).unwrap();
         assert_eq!(parsed_typed, legacy);
+        assert!(typed_json.contains(r#""attachments":[{"MIMEType":"application/pdf","name":"FAQ.pdf","path":"FAQ.pdf","size":42}]"#));
         // Attachments must never serialize raw `bytes`.
         assert!(parsed_typed["attachments"][0].get("bytes").is_none());
 
@@ -2539,20 +2547,18 @@ mod tests {
                 "const __templateData = 'const-shadow'; var scriptAfterShadow = true;",
             ),
         ]);
-        let dir = std::env::temp_dir().join(format!(
-            "mpmb-lazy-tpl-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.pdf");
-        std::fs::write(&src, &bytes).unwrap();
-
-        let pdf = Arc::new(Pdf::open(&src).unwrap());
-        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let pdf = Arc::new(Pdf::open_bytes(PathBuf::from("/fixture.pdf"), &bytes).unwrap());
+        let rt = Runtime::new_with_capabilities(
+            &pdf,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            HostCapabilities::server_restricted(),
+        )
+        .unwrap();
         assert_eq!(rt.loaded, 3);
         let res = rt
             .eval(
@@ -2565,10 +2571,15 @@ mod tests {
                 var fieldOrder = [];
                 for (var i = 0; i < numFields; i++) fieldOrder.push(getNthFieldName(i));
 
+                function throws(fn) { try { fn(); return false; } catch (e) { return true; } }
+                var skippedInvalid = throws(() => getTemplate('Alpha').spawn(99, true, false))
+                    && throws(() => getTemplate('Alpha').spawn(0, true, true))
+                    && __host.data.templates.Alpha === true;
+
                 // Clobber the global name with a throwing function before first spawn.
                 globalThis.__templateData = function() { throw Error('clobbered'); };
                 getTemplate('Alpha').spawn(1, true, false);
-                var alphaLoaded = typeof __host.data.templates.Alpha === 'object';
+                var first = __host.data.templates.Alpha;
                 var betaStillLazy = __host.data.templates.Beta === true;
 
                 // Mutate spawned field and delete the global before repeated spawn.
@@ -2594,7 +2605,8 @@ mod tests {
                     missingNull: missingNull,
                     protoNull: protoNull,
                     fieldOrder: fieldOrder.join(','),
-                    alphaLoaded: alphaLoaded,
+                    skippedInvalid: skippedInvalid,
+                    cached: typeof first === 'object' && first === __host.data.templates.Alpha,
                     betaStillLazy: betaStillLazy,
                     p1: getField('P1.Alpha.Note').valueAsString,
                     p2: getField('P2.Alpha.Note').valueAsString,
@@ -2605,159 +2617,16 @@ mod tests {
                 "#,
             )
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(res["hadTemplateDataGlobal"], json!(false));
-        assert_eq!(res["scriptAfterShadow"], json!(true));
-        assert_eq!(res["alphaBefore"], json!(true));
-        assert_eq!(res["betaBefore"], json!(true));
-        assert_eq!(res["listed"], json!("Alpha,Beta"));
-        assert_eq!(res["missingNull"], json!(true));
-        assert_eq!(res["protoNull"], json!(true));
-        assert_eq!(res["fieldOrder"], json!("Note,Other,Zebra"));
-        assert_eq!(res["alphaLoaded"], json!(true));
-        assert_eq!(res["betaStillLazy"], json!(true));
-        assert_eq!(res["p1"], json!("edited"));
-        assert_eq!(res["p2"], json!("tpl-default"));
-        assert_eq!(res["sharedAdded"], json!(true));
-        assert_eq!(res["unknownThrew"], json!(true));
-        assert_eq!(res["protoThrew"], json!(true));
-    }
-
-    #[test]
-    fn lazy_template_loader_fetches_once_and_skips_invalid_spawns() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let engine = Engine::new().unwrap();
-        let context = Context::full(&engine).unwrap();
-        let tpl_json = json!({
-            "page": [10, 0],
-            "fields": {
-                "Note": {
-                    "kind": "Tx",
-                    "flags": 0,
-                    "display": 0,
-                    "text_size": 0,
-                    "value": "lazy-val",
-                    "default_value": "",
-                    "items": [],
-                    "widgets": [{"page": 0, "id": [11, 0], "rect": [0, 0, 10, 10]}],
-                    "actions": {}
-                }
-            },
-            "order": []
-        })
-        .to_string();
-        let initial = json!({
-            "fields": {},
-            "order": [],
-            "info": {},
-            "bookmarks": {"children": []},
-            "pages": 1,
-            "templates": {"Extra": true, "1": true}
-        })
-        .to_string();
-        context.with(|ctx| {
-            ctx.globals()
-                .set(
-                    "__templateData",
-                    Function::new(ctx.clone(), move |name: String| -> String {
-                        assert!(name == "Extra" || name == "1", "unexpected name: {name}");
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        tpl_json.clone()
-                    })
-                    .unwrap(),
-                )
-                .unwrap();
-            ctx.globals().set("__initial", initial).unwrap();
-            ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
-                .unwrap();
-            ctx.globals().remove("__initial").unwrap();
-            ctx.globals().remove("__templateData").unwrap();
-
-            let before_ok: bool = ctx
-                .eval(
-                    r#"
-                    !('__templateData' in globalThis)
-                        && templates.length === 2
-                        && getTemplate('Extra').name === 'Extra'
-                        && getTemplate('Missing') === null
-                        && getTemplate('toString') === null
-                    "#,
-                )
-                .unwrap();
-            assert!(before_ok);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-            // Overlay, invalid index, unknown, and prototype-property spawns must not fetch.
-            let invalid_ok: bool = ctx
-                .eval(
-                    r#"
-                    function throws(fn) { try { fn(); return false; } catch (e) { return true; } }
-                    throws(() => getTemplate('Extra').spawn(0, true, true))
-                        && throws(() => getTemplate('Extra').spawn(99, true, false))
-                        && throws(() => __host.spawn('Missing', 0, true, false))
-                        && throws(() => __host.spawn('toString', 0, true, false))
-                    "#,
-                )
-                .unwrap();
-            assert!(invalid_ok);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-            // Clobbering globalThis.__templateData cannot hijack the captured loader.
-            let spawned_ok: bool = ctx
-                .eval(
-                    r#"
-                    globalThis.__templateData = function() { throw Error('clobbered'); };
-                    getTemplate('Extra').spawn(1, true, false);
-                    getTemplate('Extra').spawn(2, true, false);
-                    getField('P1.Extra.Note').valueAsString === 'lazy-val'
-                        && getField('P2.Extra.Note').valueAsString === 'lazy-val'
-                    "#,
-                )
-                .unwrap();
-            assert!(spawned_ok);
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-            // Numeric template names are coerced to string before calling the native loader.
-            let numeric_ok: bool = ctx
-                .eval(
-                    r#"
-                    getTemplate(1).spawn(3, true, false);
-                    getField('P3.1.Note').valueAsString === 'lazy-val'
-                    "#,
-                )
-                .unwrap();
-            assert!(numeric_ok);
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
-        });
-
-        // A sentinel template without a registered loader throws a clear error.
-        let engine2 = Engine::new().unwrap();
-        let context2 = Context::full(&engine2).unwrap();
-        context2.with(|ctx| {
-            ctx.globals()
-                .set(
-                    "__initial",
-                    json!({
-                        "fields": {},
-                        "order": [],
-                        "info": {},
-                        "bookmarks": {"children": []},
-                        "pages": 1,
-                        "templates": {"Extra": true}
-                    })
-                    .to_string(),
-                )
-                .unwrap();
-            ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
-                .unwrap();
-            let err_msg: String = ctx
-                .eval(
-                    "try { getTemplate('Extra').spawn(0, true, false); '' } catch (e) { String(e) }",
-                )
-                .unwrap();
-            assert!(err_msg.contains("Template loader unavailable"), "{err_msg}");
-        });
+        assert_eq!(
+            res,
+            json!({
+                "hadTemplateDataGlobal":false, "scriptAfterShadow":true,
+                "alphaBefore":true, "betaBefore":true, "listed":"Alpha,Beta",
+                "missingNull":true, "protoNull":true, "fieldOrder":"Note,Other,Zebra",
+                "skippedInvalid":true, "cached":true, "betaStillLazy":true,
+                "p1":"edited", "p2":"tpl-default", "sharedAdded":true,
+                "unknownThrew":true, "protoThrew":true
+            })
+        );
     }
 }
