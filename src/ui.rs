@@ -75,6 +75,7 @@ pub fn main() -> Result<()> {
             "mpmb-reader {} — native desktop & web reader for MPMB Character Record Sheets\n\
              Usage:\n\
                mpmb-reader [<sheet.pdf>] [--probe <scenario.json> <report.json>]\n\
+               mpmb-reader bench [<sheet.pdf> | --synthetic] [options]\n\
                mpmb-reader serve [--bind 127.0.0.1:8080] [--dir ./sheets] [--git-repo <url>]\n\
              PDFium: auto-discovered (MPMB_PDFIUM overrides)\n\
              Theme: MPMB_THEME=dark|light",
@@ -151,15 +152,18 @@ pub fn main() -> Result<()> {
                                 .as_object()
                                 .ok_or_else(|| anyhow::anyhow!("assert needs values"))?
                             {
-                                if state[k]["value"]
+                                let actual_val = crate::pdf::snapshot_field_state(&state, k)
+                                    .and_then(|entry| entry.get("value"))
+                                    .unwrap_or(&Value::Null);
+                                if actual_val
                                     .as_str()
                                     .map(str::to_owned)
-                                    .unwrap_or_else(|| state[k]["value"].to_string())
+                                    .unwrap_or_else(|| actual_val.to_string())
                                     != v.as_str()
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| v.to_string())
                                 {
-                                    bail!("field {k}: got {}, expected {v}", state[k]["value"])
+                                    bail!("field {k}: got {actual_val}, expected {v}")
                                 }
                             }
                             Ok(Value::Null)
@@ -3579,6 +3583,7 @@ mod dialog_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("Cargo.toml"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let rt = Runtime::new(&Arc::new(pdf), vec![], vec![], false, None, None).unwrap();
         rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).unwrap();

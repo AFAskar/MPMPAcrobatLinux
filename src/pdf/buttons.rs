@@ -24,10 +24,11 @@ pub(super) fn project(
     let width = (rect[2] - rect[0]).abs() as f32;
     let height = (rect[3] - rect[1]).abs() as f32;
     let mut mk = doc
-        .get_dictionary(widget.id)?
+        .get_dictionary(widget.id)
+        .or_else(|_| source_doc.get_dictionary(widget.id))?
         .get(b"MK")
         .ok()
-        .and_then(|v| resolved(doc, v).ok())
+        .and_then(|v| resolved(doc, v).or_else(|_| resolved(source_doc, v)).ok())
         .and_then(|v| v.as_dict().ok())
         .cloned()
         .unwrap_or_default();
@@ -66,7 +67,9 @@ pub(super) fn project(
                 .cloned()
         };
         if let Some(source_icon) = source_icon {
-            let stream = resolved(doc, &source_icon)?.as_stream()?;
+            let stream = resolved(doc, &source_icon)
+                .or_else(|_| resolved(source_doc, &source_icon))?
+                .as_stream()?;
             let bounds = stream.dict.get(b"BBox")?.as_array()?;
             let b: Vec<f32> = bounds.iter().map(|x| x.as_float().unwrap_or(0.)).collect();
             if b.len() != 4 || b[2] <= b[0] || b[3] <= b[1] {
@@ -115,7 +118,14 @@ pub(super) fn project(
     }
     let effective_caption = caption.map(str::to_owned).or_else(|| {
         if rebuild_style {
-            mk.get(b"CA").ok().map(|v| text(doc, v))
+            mk.get(b"CA").ok().map(|v| {
+                let s = text(doc, v);
+                if s.is_empty() {
+                    text(source_doc, v)
+                } else {
+                    s
+                }
+            })
         } else {
             None
         }

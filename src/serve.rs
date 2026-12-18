@@ -1482,7 +1482,7 @@ impl SheetWorker {
         let (publish_bytes, disk_sha256, projected, initial_dirty_since_save, startup_sidecar) =
             if startup_dirty && self.autosave {
                 let snap = rt.snapshot()?;
-                let projected_bytes = pdf.project(&snap)?;
+                let projected_bytes = pdf.project_full(&snap)?;
                 let projected_sha = crate::storage::sha256_hex(&projected_bytes);
                 let sidecar = build_state_sidecar(&dest_norm, &extracted_obj, &projected_sha);
                 (
@@ -2167,7 +2167,7 @@ impl SheetWorker {
         }
 
         let snap = sh.rt.snapshot()?;
-        let pdf_bytes = sh.pdf.project(&snap)?;
+        let pdf_bytes = sh.pdf.project_full(&snap)?;
         let post_rev = sh
             .rt
             .eval("__host.revision")

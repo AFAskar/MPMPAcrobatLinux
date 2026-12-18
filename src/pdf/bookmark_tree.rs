@@ -3,10 +3,14 @@ use anyhow::{bail, Context, Result};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId};
 use serde_json::Value;
 
-pub(super) fn project(doc: &mut Document, root: &Value) -> Result<()> {
+pub(super) fn project(
+    doc: &mut Document,
+    source_doc: Option<&Document>,
+    root: &Value,
+) -> Result<()> {
     let outline = doc.new_object_id();
     let mut dictionary = dictionary! {"Type"=>"Outlines"};
-    let count = children(doc, outline, root, &mut dictionary, 0)?;
+    let count = children(doc, source_doc, outline, root, &mut dictionary, 0)?;
     dictionary.set("Count", count as i64);
     doc.objects.insert(outline, Object::Dictionary(dictionary));
     doc.catalog_mut()?.set("Outlines", outline);
@@ -17,6 +21,7 @@ pub(super) fn project(doc: &mut Document, root: &Value) -> Result<()> {
 // a closed item's magnitude describes what opening that item would reveal.
 fn children(
     doc: &mut Document,
+    source_doc: Option<&Document>,
     parent: ObjectId,
     node: &Value,
     dictionary: &mut Dictionary,
@@ -54,7 +59,11 @@ fn children(
                 ))
             });
         let mut entry = original
-            .and_then(|id| doc.get_dictionary(id).ok())
+            .and_then(|id| {
+                doc.get_dictionary(id)
+                    .ok()
+                    .or_else(|| source_doc.and_then(|s| s.get_dictionary(id).ok()))
+            })
             .cloned()
             .unwrap_or_default();
         entry.remove(b"Prev");
@@ -103,7 +112,7 @@ fn children(
                 entry.set("A", dictionary! {"S"=>"JavaScript","JS"=>pdf_string(code)});
             }
         }
-        let descendants = children(doc, ids[index], child, &mut entry, depth + 1)?;
+        let descendants = children(doc, source_doc, ids[index], child, &mut entry, depth + 1)?;
         if descendants > 0 {
             let open = child["open"].as_bool().unwrap_or(false);
             entry.set(
@@ -134,7 +143,7 @@ mod tests {
         doc.trailer.set("Root", catalog);
         let original=doc.add_object(dictionary!{"Title"=>"Old", "Dest"=>vec![Object::Integer(0),Object::Name(b"Fit".to_vec())],"Extra"=>true});
         let state = json!({"children":[{"id":original,"name":"Retained","open":true,"style":2,"color":["RGB",1,0,0],"children":[{"name":"Child","code":"pageNum=2","actionChanged":true,"children":[]}]},{"name":"Second","children":[]}]});
-        project(&mut doc, &state).unwrap();
+        project(&mut doc, None, &state).unwrap();
         let root = doc
             .catalog()
             .unwrap()

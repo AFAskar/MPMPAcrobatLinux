@@ -27,14 +27,21 @@ pub struct Widget {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, String>,
 }
+fn is_empty_json_string(v: &Value) -> bool {
+    v.as_str() == Some("")
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Field {
     pub name: String,
     pub id: ObjectId,
     pub value: Value,
+    #[serde(default, skip_serializing_if = "is_empty_json_string")]
     pub default_value: Value,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub submit_name: String,
     pub flags: i64,
     pub alignment: i64,
@@ -46,13 +53,18 @@ pub struct Field {
     pub stroke_color: Value,
     pub line_width: f64,
     pub border_style: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub rich_metadata: Value,
     pub widgets: Vec<Widget>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub export_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caption: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_key: Option<String>,
 }
 // Non-leaf field entries can occupy real /CO slots without an executable
@@ -64,6 +76,18 @@ pub enum CalculationEntry {
     Preserved { reference: ObjectId },
 }
 
+type FontIndex = (
+    BTreeMap<String, EmbeddedFont>,
+    BTreeMap<(String, [u8; 32]), ObjectId>,
+);
+
+#[derive(Default)]
+pub struct PdfCache {
+    pub(crate) raw_bytes: std::sync::Arc<Vec<u8>>,
+    pub(crate) page_count: Option<usize>,
+    font_index: std::sync::OnceLock<FontIndex>,
+}
+
 pub struct Pdf {
     pub doc: Document,
     pub fields: BTreeMap<String, Field>,
@@ -73,6 +97,7 @@ pub struct Pdf {
     pub bookmarks: Value,
     pub path: PathBuf,
     pub templates: BTreeMap<String, Template>,
+    pub cache: PdfCache,
 }
 fn resolved<'a>(d: &'a Document, o: &'a Object) -> Result<&'a Object> {
     Ok(d.dereference(o)?.1)
@@ -209,12 +234,6 @@ fn walk(
 ) -> Result<()> {
     let id = r.as_reference()?;
     let obj = resolved(d, r)?.as_dict()?;
-    let mut attrs = inherited.clone();
-    for (k, v) in obj {
-        if k != b"Kids" {
-            attrs.set(k.clone(), v.clone());
-        }
-    }
     let partial = obj.get(b"T").map(|v| text(d, v)).unwrap_or_default();
     let name = if prefix.is_empty() {
         partial.clone()
@@ -237,6 +256,12 @@ fn walk(
         })
         .collect();
     if !named.is_empty() {
+        let mut attrs = inherited.clone();
+        for (k, v) in obj {
+            if k != b"Kids" {
+                attrs.set(k.clone(), v.clone());
+            }
+        }
         for k in named {
             walk(d, k, &name, &attrs, page_map, out)?;
         }
@@ -245,17 +270,17 @@ fn walk(
     if name.is_empty() {
         return Ok(());
     }
-    let val = |key: &[u8]| attrs.get(key).map(|x| text(d, x)).unwrap_or_default();
+    let get_attr = |key: &[u8]| obj.get(key).ok().or_else(|| inherited.get(key).ok());
+    let val = |key: &[u8]| get_attr(key).map(|x| text(d, x)).unwrap_or_default();
     let mut actions = BTreeMap::new();
-    for node in [&attrs, obj] {
-        if let Ok(aa) = node
-            .get(b"AA")
-            .and_then(|v| resolved(d, v).map_err(|_| lopdf::Error::ObjectNotFound(id)))
-            .and_then(Object::as_dict)
-        {
-            for (k, v) in aa {
-                actions.insert(String::from_utf8_lossy(k).into(), action(d, v));
-            }
+    let aa_node = if obj.has(b"AA") { obj } else { inherited };
+    if let Ok(aa) = aa_node
+        .get(b"AA")
+        .and_then(|v| resolved(d, v).map_err(|_| lopdf::Error::ObjectNotFound(id)))
+        .and_then(Object::as_dict)
+    {
+        for (k, v) in aa {
+            actions.insert(String::from_utf8_lossy(k).into(), action(d, v));
         }
     }
     let mut export_values = Vec::new();
@@ -308,7 +333,12 @@ fn walk(
                 widget_actions.entry("U".into()).or_insert(code);
             }
         }
-        let flags = wd.get(b"F").and_then(Object::as_i64).unwrap_or(4);
+        let flags = wd
+            .get(b"F")
+            .ok()
+            .and_then(|v| resolved(d, v).ok())
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(4);
         display = if flags & 2 != 0 {
             1
         } else if flags & 32 != 0 {
@@ -335,9 +365,7 @@ fn walk(
             actions: widget_actions,
         });
     }
-    let items = attrs
-        .get(b"Opt")
-        .ok()
+    let items = get_attr(b"Opt")
         .and_then(|v| resolved(d, v).ok())
         .and_then(|v| v.as_array().ok())
         .map(|a| {
@@ -359,7 +387,7 @@ fn walk(
     let alignment = style_widget
         .and_then(|widget| widget.get(b"Q").ok())
         .and_then(|q| q.as_i64().ok())
-        .unwrap_or_else(|| attrs.get(b"Q").and_then(Object::as_i64).unwrap_or(0));
+        .unwrap_or_else(|| get_attr(b"Q").and_then(|v| v.as_i64().ok()).unwrap_or(0));
     let tokens: Vec<_> = da.split_whitespace().collect();
     let font_pos = tokens.iter().position(|t| *t == "Tf");
     let text_size = font_pos
@@ -392,9 +420,9 @@ fn walk(
         .map(|wd| widget_border(d, wd))
         .unwrap_or_else(|| (1.0, "solid".into()));
     let kind = val(b"FT");
-    let flags = attrs.get(b"Ff").and_then(Object::as_i64).unwrap_or(0);
+    let flags = get_attr(b"Ff").and_then(|v| v.as_i64().ok()).unwrap_or(0);
     let value: Value = if kind == "Ch" && flags & 2097152 != 0 {
-        match attrs.get(b"V").ok().and_then(|v| resolved(d, v).ok()) {
+        match get_attr(b"V").and_then(|v| resolved(d, v).ok()) {
             Some(Object::Array(arr)) => {
                 json!(arr.iter().map(|o| text(d, o)).collect::<Vec<_>>())
             }
@@ -415,6 +443,28 @@ fn walk(
     } else {
         None
     };
+    let ds = if kind == "Tx" {
+        val(b"DS")
+    } else {
+        String::new()
+    };
+    let rv = if kind == "Tx" {
+        val(b"RV")
+    } else {
+        String::new()
+    };
+    let rich_metadata =
+        if kind == "Tx" && (flags & 33554432 != 0 || !ds.is_empty() || !rv.is_empty()) {
+            rich_text::metadata(&ds, &rv, &text_font, text_size, alignment)
+                .with_context(|| format!("Rich-text metadata in {name}"))?
+        } else {
+            Value::Null
+        };
+    let caption = if kind == "Btn" {
+        widgets_caption(d, obj)
+    } else {
+        String::new()
+    };
     out.insert(
         name.clone(),
         Field {
@@ -429,14 +479,7 @@ fn walk(
             alignment,
             display,
             text_size,
-            rich_metadata: rich_text::metadata(
-                &val(b"DS"),
-                &val(b"RV"),
-                &text_font,
-                text_size,
-                alignment,
-            )
-            .with_context(|| format!("Rich-text metadata in {name}"))?,
+            rich_metadata,
             text_font,
             text_color,
             fill_color,
@@ -447,7 +490,7 @@ fn walk(
             actions,
             items,
             export_values,
-            caption: widgets_caption(d, obj),
+            caption,
             icon_key,
         },
     );
@@ -791,8 +834,24 @@ fn ensure_unicode_font(
     unicode_font(doc, bytes, name)
 }
 
-fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(ObjectId, Vec<u8>)> {
-    let face = ttf_parser::Face::parse(&bytes, 0)?;
+#[derive(Clone)]
+struct UnicodeFontBlueprint {
+    file_stream: Stream,
+    descriptor_dict: Dictionary,
+    gidmap_stream: Stream,
+    widths: Vec<Object>,
+    unicode_stream: Stream,
+}
+
+const MAX_UNICODE_FONT_BLUEPRINTS: usize = 16;
+
+type UnicodeFontCache = std::collections::HashMap<(String, [u8; 32]), UnicodeFontBlueprint>;
+
+static UNICODE_FONT_BLUEPRINTS: std::sync::OnceLock<std::sync::Mutex<UnicodeFontCache>> =
+    std::sync::OnceLock::new();
+
+fn build_unicode_font_blueprint(bytes: &[u8], name: &str) -> Result<UnicodeFontBlueprint> {
+    let face = ttf_parser::Face::parse(bytes, 0)?;
     let units = face.units_per_em() as f32;
     let scale = |n: i16| n as f32 * 1000. / units;
     let bbox = face.global_bounding_box();
@@ -811,37 +870,129 @@ fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(Objec
             }
         }
     }
-    let file = doc.add_object(Stream::new(
-        dictionary! {"Length1"=>bytes.len() as i64},
-        bytes.clone(),
-    ));
-    let descriptor=doc.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>name,"Flags"=>32,"FontBBox"=>vec![scale(bbox.x_min).into(),scale(bbox.y_min).into(),scale(bbox.x_max).into(),scale(bbox.y_max).into()],"ItalicAngle"=>0,"Ascent"=>scale(face.ascender()),"Descent"=>scale(face.descender()),"CapHeight"=>scale(face.capital_height().unwrap_or(face.ascender())),"StemV"=>80,"FontFile2"=>file});
-    let gidmap = doc.add_object(Stream::new(dictionary! {}, gids));
-    let cid=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name,"CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},"FontDescriptor"=>descriptor,"DW"=>1000,"W"=>widths,"CIDToGIDMap"=>gidmap});
-    let cmap=b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
-    let unicode = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
-    Ok((doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H","DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode}),bytes))
+    let mut file_stream = Stream::new(
+        dictionary! {"Length1" => bytes.len() as i64},
+        bytes.to_vec(),
+    );
+    let _ = file_stream.compress();
+    let mut gidmap_stream = Stream::new(dictionary! {}, gids);
+    let _ = gidmap_stream.compress();
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
+    let mut unicode_stream = Stream::new(dictionary! {}, cmap.to_vec());
+    let _ = unicode_stream.compress();
+    let descriptor_dict = dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => name,
+        "Flags" => 32,
+        "FontBBox" => vec![
+            scale(bbox.x_min).into(),
+            scale(bbox.y_min).into(),
+            scale(bbox.x_max).into(),
+            scale(bbox.y_max).into()
+        ],
+        "ItalicAngle" => 0,
+        "Ascent" => scale(face.ascender()),
+        "Descent" => scale(face.descender()),
+        "CapHeight" => scale(face.capital_height().unwrap_or(face.ascender())),
+        "StemV" => 80,
+    };
+    Ok(UnicodeFontBlueprint {
+        file_stream,
+        descriptor_dict,
+        gidmap_stream,
+        widths,
+        unicode_stream,
+    })
+}
+
+fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(ObjectId, Vec<u8>)> {
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+    let key = (name.to_owned(), digest);
+    let cache = UNICODE_FONT_BLUEPRINTS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let cached = cache.lock().ok().and_then(|g| g.get(&key).cloned());
+    let bp = if let Some(cached) = cached {
+        cached
+    } else {
+        let built = build_unicode_font_blueprint(&bytes, name)?;
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= MAX_UNICODE_FONT_BLUEPRINTS {
+                g.clear();
+            }
+            g.insert(key, built.clone());
+        }
+        built
+    };
+    let file = doc.add_object(bp.file_stream);
+    let mut descriptor_dict = bp.descriptor_dict;
+    descriptor_dict.set("FontFile2", file);
+    let descriptor = doc.add_object(descriptor_dict);
+    let gidmap = doc.add_object(bp.gidmap_stream);
+    let cid = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => name,
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0
+        },
+        "FontDescriptor" => descriptor,
+        "DW" => 1000,
+        "W" => bp.widths,
+        "CIDToGIDMap" => gidmap
+    });
+    let unicode = doc.add_object(bp.unicode_stream);
+    Ok((
+        doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => name,
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![cid.into()],
+            "ToUnicode" => unicode
+        }),
+        bytes,
+    ))
 }
 // Reuse embedded TrueType faces and their actual metrics when the field's
 // requested font covers its text. Paid font bytes stay inside disposable PDFs.
+#[derive(Clone)]
 struct EmbeddedFont {
     bytes: Vec<u8>,
     metrics: appearance::RichFontMetrics,
     font_name: String,
 }
 
+pub fn snapshot_field_state<'a>(state: &'a Value, name: &str) -> Option<&'a Value> {
+    state
+        .get("__fields")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(name))
+        .or_else(|| state.get(name))
+}
+
+fn widget_has_integer_flags(doc: &Document, id: ObjectId) -> bool {
+    doc.get_dictionary(id)
+        .ok()
+        .and_then(|d| d.get(b"F").ok())
+        .and_then(|v| resolved(doc, v).ok())
+        .and_then(|v| v.as_i64().ok())
+        .is_some()
+}
+
 impl Pdf {
     pub fn open(path: &Path) -> Result<Self> {
         eprintln!("PDF: loading {}", path.display());
-        let doc = Document::load_with_options(
-            path,
+        let raw_bytes = std::fs::read(path).context("read PDF")?;
+        let doc = Document::load_mem_with_options(
+            &raw_bytes,
             lopdf::LoadOptions {
                 strict: true,
                 ..Default::default()
             },
         )
         .context("read PDF")?;
-        Self::from_document(path.to_owned(), doc, true)
+        Self::from_document(path.to_owned(), doc, true, std::sync::Arc::new(raw_bytes))
     }
 
     pub fn open_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self> {
@@ -854,14 +1005,137 @@ impl Pdf {
             },
         )
         .context("read PDF")?;
-        Self::from_document(path, doc, false)
+        Self::from_document(path, doc, false, std::sync::Arc::new(bytes.to_vec()))
     }
 
-    fn from_document(path: PathBuf, doc: Document, canonicalize_path: bool) -> Result<Self> {
+    pub fn page_count(&self) -> usize {
+        self.cache
+            .page_count
+            .unwrap_or_else(|| self.doc.get_pages().len())
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.cache.raw_bytes
+    }
+
+    fn font_index(&self) -> Result<&FontIndex> {
+        if let Some(cached) = self.cache.font_index.get() {
+            return Ok(cached);
+        }
+        let embedded = embedded_fonts::collect(&self.doc)?;
+        let mut unicode = BTreeMap::new();
+        for (&id, object) in &self.doc.objects {
+            let Object::Dictionary(font) = object else {
+                continue;
+            };
+            if font.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Type0".as_slice()) {
+                continue;
+            }
+            if font.get(b"Encoding").and_then(Object::as_name).ok()
+                != Some(b"Identity-H".as_slice())
+            {
+                continue;
+            }
+            let Ok(base_font) = font.get(b"BaseFont").and_then(Object::as_name) else {
+                continue;
+            };
+            let Some(cid) = font
+                .get(b"DescendantFonts")
+                .ok()
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_array().ok())
+                .and_then(|values| values.first())
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_dict().ok())
+            else {
+                continue;
+            };
+            let Some(stream) = cid
+                .get(b"FontDescriptor")
+                .ok()
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_dict().ok())
+                .and_then(|descriptor| descriptor.get(b"FontFile2").ok())
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_stream().ok())
+            else {
+                continue;
+            };
+            let Some(gidmap_stream) = cid
+                .get(b"CIDToGIDMap")
+                .ok()
+                .and_then(|value| resolved(&self.doc, value).ok())
+                .and_then(|value| value.as_stream().ok())
+            else {
+                continue;
+            };
+            let bytes = if stream.dict.has(b"Filter") {
+                match stream.decompressed_content() {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            } else {
+                stream.content.clone()
+            };
+            let gidmap_bytes = if gidmap_stream.dict.has(b"Filter") {
+                match gidmap_stream.decompressed_content() {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            } else {
+                gidmap_stream.content.clone()
+            };
+            let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
+                continue;
+            };
+            if gidmap_bytes.len() != 65536 * 2 {
+                continue;
+            }
+            let mut expected_gids = vec![0u8; 65536 * 2];
+            for code in 0..65536u32 {
+                if let Some(ch) = char::from_u32(code) {
+                    if let Some(gid) = face.glyph_index(ch) {
+                        expected_gids[code as usize * 2..code as usize * 2 + 2]
+                            .copy_from_slice(&gid.0.to_be_bytes());
+                    }
+                }
+            }
+            if gidmap_bytes != expected_gids {
+                continue;
+            }
+            let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+            let key = (String::from_utf8_lossy(base_font).into_owned(), digest);
+            unicode.entry(key).or_insert(id);
+        }
+        let _ = self.cache.font_index.set((embedded, unicode));
+        Ok(self.cache.font_index.get().unwrap())
+    }
+
+    fn embedded_fonts(&self) -> Result<&BTreeMap<String, EmbeddedFont>> {
+        Ok(&self.font_index()?.0)
+    }
+
+    fn existing_unicode_font_in_base(&self, name: &str, bytes: &[u8]) -> Option<ObjectId> {
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
+        self.font_index()
+            .ok()?
+            .1
+            .get(&(name.to_owned(), digest))
+            .copied()
+    }
+
+    fn from_document(
+        path: PathBuf,
+        doc: Document,
+        canonicalize_path: bool,
+        raw_bytes: std::sync::Arc<Vec<u8>>,
+    ) -> Result<Self> {
         let path = path.as_path();
         eprintln!("PDF: parsed {} objects", doc.objects.len());
+        let pages = doc.get_pages();
+        let page_count = pages.len();
         let mut page_map = BTreeMap::new();
-        for (n, id) in doc.get_pages() {
+        for (n, id) in pages {
             if let Ok(a) = doc
                 .get_dictionary(id)?
                 .get(b"Annots")
@@ -975,10 +1249,843 @@ impl Pdf {
             } else {
                 path.to_owned()
             },
+            cache: PdfCache {
+                raw_bytes,
+                page_count: Some(page_count),
+                font_index: std::sync::OnceLock::new(),
+            },
         })
     }
     // Serialization is a projection of the JS state; this document is never edited independently.
     pub fn project(&self, state: &Value) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.project_incremental(state)? {
+            return Ok(bytes);
+        }
+        self.project_full(state)
+    }
+
+    fn project_incremental(&self, state: &Value) -> Result<Option<Vec<u8>>> {
+        if self.cache.raw_bytes.is_empty()
+            || !self.cache.raw_bytes.starts_with(b"%PDF-")
+            || self.doc.xref_start == 0
+            || self.doc.is_encrypted()
+            || state
+                .get("__structure")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            return Ok(None);
+        }
+
+        let mut inc_doc = Document::new_from_prev(&self.doc);
+        let ensure_dict = |base: &Document, delta: &mut Document, id: ObjectId| -> Result<()> {
+            if !delta.has_object(id) {
+                let obj = base.get_object(id)?.clone();
+                delta.set_object(id, obj);
+            }
+            Ok(())
+        };
+
+        if let Some(order) = state["__order"].as_array() {
+            let mut parsed = Vec::with_capacity(order.len());
+            for entry in order {
+                let entry: CalculationEntry = serde_json::from_value(entry.clone())
+                    .context("Invalid calculation order entry")?;
+                parsed.push(entry);
+            }
+            if parsed != self.order {
+                let mut ids = Vec::with_capacity(parsed.len());
+                for entry in &parsed {
+                    let id = match entry {
+                        CalculationEntry::Field(name) => {
+                            self.fields
+                                .get(name)
+                                .with_context(|| format!("Missing calculation field {name}"))?
+                                .id
+                        }
+                        CalculationEntry::Preserved { reference } => {
+                            if !self.order.contains(entry) {
+                                bail!("Unrecognized preserved calculation reference")
+                            }
+                            self.doc
+                                .get_dictionary(*reference)
+                                .context("Missing preserved calculation object")?;
+                            *reference
+                        }
+                    };
+                    ids.push(Object::Reference(id));
+                }
+                let root = self.doc.trailer.get(b"Root")?.as_reference()?;
+                let form = self
+                    .doc
+                    .get_dictionary(root)?
+                    .get(b"AcroForm")?
+                    .as_reference()?;
+                ensure_dict(&self.doc, &mut inc_doc, form)?;
+                inc_doc.get_dictionary_mut(form)?.set("CO", ids);
+            }
+        }
+
+        let mut extra_fonts: BTreeMap<String, EmbeddedFont> = BTreeMap::new();
+        let mut installed_fonts = installed_fonts::Resolver::default();
+        let mut font_cache: BTreeMap<String, (ObjectId, Vec<u8>)> = BTreeMap::new();
+        let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
+
+        for (name, f) in &self.fields {
+            let Some(s) = snapshot_field_state(state, name) else {
+                bail!("state lost field {name}")
+            };
+            // Fast path for unmodified fields coming from Runtime's compact base snapshot.
+            if let Some(obj) = s.as_object() {
+                if obj.len() == 1
+                    && obj.get("value") == Some(&f.value)
+                    && f.widgets
+                        .iter()
+                        .all(|w| widget_has_integer_flags(&self.doc, w.id))
+                {
+                    continue;
+                }
+            }
+            let has_actions = s["actions"].as_object().is_some_and(|m| !m.is_empty());
+            let is_multiselect = f.kind == "Ch" && f.flags & 2097152 != 0;
+            let value = s["value"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    s["value"].as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                })
+                .unwrap_or_else(|| s["value"].to_string());
+            let changed = if is_multiselect {
+                s["value"] != f.value
+            } else {
+                let original = f.value.as_str().unwrap_or("");
+                value != original
+            };
+            let rich_changed = f.kind == "Tx" && s["richValueChanged"] == true;
+            let rich_enabled = s["richText"].as_bool().unwrap_or(f.flags & 33554432 != 0);
+            let rich_mode_changed = rich_enabled != (f.flags & 33554432 != 0);
+            let style_field =
+                f.kind == "Tx" || f.kind == "Ch" || (f.kind == "Btn" && f.flags & 65536 != 0);
+            let font_size = s["textSize"].as_f64().unwrap_or(f.text_size);
+            let font_name = s["textFont"].as_str().unwrap_or(&f.text_font);
+            let text_color = s.get("textColor").unwrap_or(&f.text_color);
+            let fill_color = s.get("fillColor").unwrap_or(&f.fill_color);
+            let stroke_color = s.get("strokeColor").unwrap_or(&f.stroke_color);
+            let line_width = s["lineWidth"].as_f64().unwrap_or(f.line_width);
+            let border_style = s["borderStyle"].as_str().unwrap_or(&f.border_style);
+            let fill_changed = !field_style::same(fill_color, &f.fill_color);
+            let stroke_changed = !field_style::same(stroke_color, &f.stroke_color);
+            let border_changed =
+                (line_width - f.line_width).abs() > 1e-6 || border_style != f.border_style;
+            let alignment = match s["alignment"].as_str() {
+                Some("center") => 1,
+                Some("right") => 2,
+                Some("left") => 0,
+                _ => f.alignment,
+            };
+            let da_changed = style_field
+                && (font_size != f.text_size
+                    || font_name != f.text_font
+                    || !field_style::same(text_color, &f.text_color));
+            let alignment_changed = style_field && alignment != f.alignment;
+            let style_changed = da_changed || alignment_changed;
+            let visual_box_changed = fill_changed || stroke_changed || border_changed;
+            let appearance_dirty = s["appearanceDirty"] == true;
+
+            if f.kind == "Btn" && f.flags & 65536 != 0 && da_changed {
+                return Ok(None);
+            }
+            let button_dirty = f.kind == "Btn"
+                && f.flags & 65536 != 0
+                && (s["icon"]["field"].is_string()
+                    || s["icon"]["asset"].is_string()
+                    || s["caption"].is_string()
+                    || visual_box_changed
+                    || da_changed);
+
+            let items_changed = f.kind == "Ch"
+                && s["items"]
+                    .as_array()
+                    .is_some_and(|items| items.as_slice() != f.items.as_slice());
+            let readonly_changed = s["readonly"]
+                .as_bool()
+                .is_some_and(|r| r != (f.flags & 1 != 0));
+            let editable_changed = f.kind == "Ch"
+                && s["editable"]
+                    .as_bool()
+                    .is_some_and(|e| e != (f.flags & 262144 != 0));
+            let multiline_changed = f.kind == "Tx"
+                && s["multiline"]
+                    .as_bool()
+                    .is_some_and(|m| m != (f.flags & 4096 != 0));
+            let submit_changed = s["submitName"].as_str().is_some_and(|v| v != f.submit_name);
+            let user_changed = s["userName"].as_str().is_some_and(|v| v != f.user_name);
+            let ds_changed = f.kind == "Tx"
+                && rich_enabled
+                && !field_style::same(&s["defaultStyle"], &f.rich_metadata["defaultStyle"]);
+            let multiselect_indices_changed =
+                is_multiselect && changed && s["currentValueIndices"].is_array();
+
+            let field_dict_dirty = changed
+                || items_changed
+                || multiselect_indices_changed
+                || readonly_changed
+                || editable_changed
+                || multiline_changed
+                || rich_changed
+                || rich_mode_changed
+                || submit_changed
+                || user_changed
+                || ds_changed
+                || has_actions;
+
+            let explicit_display = s["display"].as_i64();
+            let mut any_widget_dirty = false;
+            if !field_dict_dirty
+                && !style_changed
+                && !visual_box_changed
+                && !appearance_dirty
+                && !button_dirty
+            {
+                for (widget_index, w) in f.widgets.iter().enumerate() {
+                    let flags = s["widgets"][widget_index]["flags"]
+                        .as_i64()
+                        .unwrap_or_else(|| match explicit_display {
+                            Some(display) => {
+                                let visibility = match display {
+                                    1 => 6,
+                                    2 => 0,
+                                    3 => 36,
+                                    _ => 4,
+                                };
+                                (w.flags & !(2 | 4 | 32)) | visibility
+                            }
+                            None => w.flags,
+                        });
+                    let flags_missing = !widget_has_integer_flags(&self.doc, w.id);
+                    if flags != w.flags || flags_missing {
+                        any_widget_dirty = true;
+                        break;
+                    }
+                    if let Some(a) = s["widgets"][widget_index]["rect"].as_array() {
+                        if a.len() != w.rect.len()
+                            || a.iter()
+                                .zip(w.rect.iter())
+                                .any(|(v, &orig)| v.as_f64().unwrap_or(0.) != orig)
+                        {
+                            any_widget_dirty = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_widget_dirty {
+                    continue;
+                }
+            }
+
+            let da = if da_changed {
+                Some(
+                    field_style::appearance(&self.doc, font_name, font_size, text_color)
+                        .with_context(|| format!("Persist appearance defaults in {name}"))?,
+                )
+            } else {
+                None
+            };
+
+            if field_dict_dirty {
+                ensure_dict(&self.doc, &mut inc_doc, f.id)?;
+                let dict = inc_doc.get_dictionary_mut(f.id)?;
+                if ds_changed {
+                    let css = rich_text::style_css(&s["defaultStyle"])
+                        .with_context(|| format!("Persist default style in {name}"))?;
+                    dict.set("DS", pdf_string(&css));
+                }
+                if changed {
+                    if f.kind == "Btn" {
+                        if f.flags & (65536 | 32768) == 0 && value == "Off" {
+                            dict.remove(b"V");
+                        } else {
+                            dict.set("V", Object::Name(value.as_bytes().to_vec()));
+                        }
+                    } else if is_multiselect {
+                        if let Some(arr) = s["value"].as_array() {
+                            if arr.is_empty() {
+                                dict.remove(b"V");
+                            } else {
+                                dict.set(
+                                    "V",
+                                    Object::Array(
+                                        arr.iter()
+                                            .map(|v| pdf_string(v.as_str().unwrap_or("")))
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                        } else {
+                            dict.set("V", pdf_string(&value));
+                        }
+                    } else {
+                        dict.set("V", pdf_string(&value));
+                    }
+                }
+                if items_changed {
+                    if let Some(items) = s["items"].as_array() {
+                        dict.set(
+                            "Opt",
+                            items
+                                .iter()
+                                .map(|v| {
+                                    if let Some(pair) = v.as_array() {
+                                        Object::Array(
+                                            pair.iter()
+                                                .map(|x| pdf_string(x.as_str().unwrap_or("")))
+                                                .collect(),
+                                        )
+                                    } else {
+                                        pdf_string(v.as_str().unwrap_or(""))
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        dict.remove(b"I");
+                    }
+                }
+                if f.kind == "Ch" && !is_multiselect && (changed || items_changed) {
+                    dict.remove(b"I");
+                }
+                if is_multiselect && (changed || items_changed) {
+                    if let Some(indices) = s["currentValueIndices"].as_array() {
+                        let ints: Vec<Object> = indices
+                            .iter()
+                            .filter_map(|v| v.as_i64().map(Object::Integer))
+                            .collect();
+                        if ints.is_empty() {
+                            dict.remove(b"I");
+                        } else {
+                            dict.set("I", Object::Array(ints));
+                        }
+                    }
+                }
+                if readonly_changed {
+                    if let Some(readonly) = s["readonly"].as_bool() {
+                        let flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                        dict.set("Ff", if readonly { flags | 1 } else { flags & !1 });
+                    }
+                }
+                if editable_changed {
+                    if let Some(editable) = s["editable"].as_bool() {
+                        let flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                        dict.set(
+                            "Ff",
+                            if editable {
+                                flags | 262144
+                            } else {
+                                flags & !262144
+                            },
+                        );
+                    }
+                }
+                if f.kind == "Tx" && (rich_mode_changed || multiline_changed) {
+                    let mut flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                    for (property, mask) in [("richText", 33554432), ("multiline", 4096)] {
+                        if let Some(enabled) = s[property].as_bool() {
+                            flags = if enabled { flags | mask } else { flags & !mask };
+                        }
+                    }
+                    dict.set("Ff", flags);
+                }
+                if f.kind == "Tx" {
+                    if !rich_enabled && rich_mode_changed {
+                        dict.remove(b"RV");
+                    } else if rich_enabled && (rich_changed || changed || rich_mode_changed) {
+                        let spans = s["rawRichValue"]
+                            .as_array()
+                            .context("Missing raw rich spans")?;
+                        let xml = rich_text::serialize(spans, &s["defaultStyle"])
+                            .with_context(|| format!("Serialize rich field {name}"))?;
+                        dict.set("RV", pdf_string(&xml));
+                    }
+                }
+                if submit_changed {
+                    if let Some(v) = s["submitName"].as_str() {
+                        dict.set("TM", pdf_string(v));
+                    }
+                }
+                if user_changed {
+                    if let Some(v) = s["userName"].as_str() {
+                        dict.set("TU", pdf_string(v));
+                    }
+                }
+                if let Some(actions) = s["actions"].as_object() {
+                    for (key, code) in actions {
+                        let code = code
+                            .as_str()
+                            .context("Field action must be JavaScript text")?;
+                        if ["C", "V", "K", "F"].contains(&key.as_str()) {
+                            update_action_incremental(&self.doc, &mut inc_doc, f.id, key, code)?;
+                        } else if ["U", "D", "Fo", "Bl"].contains(&key.as_str()) {
+                            for w in &f.widgets {
+                                ensure_dict(&self.doc, &mut inc_doc, w.id)?;
+                                update_action_incremental(
+                                    &self.doc,
+                                    &mut inc_doc,
+                                    w.id,
+                                    key,
+                                    code,
+                                )?;
+                            }
+                        } else {
+                            bail!("Unsupported persisted field action {key}")
+                        }
+                    }
+                }
+            }
+
+            let needs_ap = changed
+                || rich_changed
+                || rich_mode_changed
+                || style_changed
+                || visual_box_changed
+                || appearance_dirty;
+
+            for (widget_index, w) in f.widgets.iter().enumerate() {
+                let flags = s["widgets"][widget_index]["flags"]
+                    .as_i64()
+                    .unwrap_or_else(|| match explicit_display {
+                        Some(display) => {
+                            let visibility = match display {
+                                1 => 6,
+                                2 => 0,
+                                3 => 36,
+                                _ => 4,
+                            };
+                            (w.flags & !(2 | 4 | 32)) | visibility
+                        }
+                        None => w.flags,
+                    });
+                if flags < 0 {
+                    bail!("invalid widget flags for {name}")
+                }
+                let rect = s["widgets"][widget_index]["rect"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v.as_f64().unwrap_or(0.))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| w.rect.clone());
+                let rect_changed = rect != w.rect;
+                let flags_missing = !widget_has_integer_flags(&self.doc, w.id);
+                let flags_changed = flags != w.flags || flags_missing;
+                let widget_style_changed = widget_index == 0 && (da.is_some() || alignment_changed);
+                let widget_needs_update = rect_changed
+                    || flags_changed
+                    || widget_style_changed
+                    || fill_changed
+                    || stroke_changed
+                    || border_changed
+                    || needs_ap
+                    || button_dirty;
+                if !widget_needs_update {
+                    continue;
+                }
+
+                ensure_dict(&self.doc, &mut inc_doc, w.id)?;
+                if rect_changed {
+                    inc_doc.get_dictionary_mut(w.id)?.set(
+                        "Rect",
+                        rect.iter()
+                            .map(|v| Object::Real(*v as f32))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                if widget_index == 0 {
+                    if let Some(da) = &da {
+                        inc_doc
+                            .get_dictionary_mut(w.id)?
+                            .set("DA", Object::string_literal(da.as_bytes().to_vec()));
+                    }
+                    if alignment_changed {
+                        inc_doc.get_dictionary_mut(w.id)?.set("Q", alignment);
+                    }
+                }
+                if fill_changed || stroke_changed {
+                    let mut mk = self
+                        .doc
+                        .get_dictionary(w.id)?
+                        .get(b"MK")
+                        .ok()
+                        .and_then(|v| resolved(&self.doc, v).ok())
+                        .and_then(|v| v.as_dict().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    if fill_changed {
+                        if let Some(arr) = pdf_mk_color(fill_color) {
+                            mk.set("BG", arr);
+                        }
+                    }
+                    if stroke_changed {
+                        if let Some(arr) = pdf_mk_color(stroke_color) {
+                            mk.set("BC", arr);
+                        }
+                    }
+                    inc_doc.get_dictionary_mut(w.id)?.set("MK", mk);
+                }
+                if border_changed {
+                    let mut bs = self
+                        .doc
+                        .get_dictionary(w.id)?
+                        .get(b"BS")
+                        .ok()
+                        .and_then(|v| resolved(&self.doc, v).ok())
+                        .and_then(|v| v.as_dict().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    bs.set("W", Object::Real(line_width.max(0.0) as f32));
+                    let code = match border_style {
+                        "dashed" => "D",
+                        "beveled" => "B",
+                        "inset" => "I",
+                        "underline" => "U",
+                        _ => "S",
+                    };
+                    bs.set("S", Object::Name(code.as_bytes().to_vec()));
+                    inc_doc.get_dictionary_mut(w.id)?.set("BS", bs);
+                }
+                if flags_changed {
+                    inc_doc.get_dictionary_mut(w.id)?.set("F", flags);
+                }
+
+                if f.kind == "Btn" && f.flags & 65536 != 0 {
+                    if button_dirty {
+                        if fallback_font.is_none() {
+                            let fallback_bytes = installed_fonts::fallback_bytes()?;
+                            let mapped = if let Some(existing_id) = self
+                                .existing_unicode_font_in_base("MPMBDejaVuSans", &fallback_bytes)
+                            {
+                                (existing_id, fallback_bytes)
+                            } else {
+                                ensure_unicode_font(&mut inc_doc, fallback_bytes, "MPMBDejaVuSans")?
+                            };
+                            fallback_font = Some(mapped);
+                        }
+                        let (font_id, font_bytes) = fallback_font
+                            .as_ref()
+                            .expect("fallback font initialized for dirty button");
+                        let face = ttf_parser::Face::parse(font_bytes, 0)?;
+                        buttons::project(
+                            &mut inc_doc,
+                            &self.doc,
+                            &self.fields,
+                            w,
+                            &rect,
+                            (s, &state["__iconAssets"], visual_box_changed || da_changed),
+                            (&face, *font_id),
+                        )?;
+                    }
+                    continue;
+                }
+
+                if !needs_ap {
+                    continue;
+                }
+                if f.kind == "Btn" {
+                    if f.flags & 65536 == 0 {
+                        inc_doc
+                            .get_dictionary_mut(w.id)?
+                            .set("AS", Object::Name(value.as_bytes().to_vec()));
+                    }
+                    continue;
+                }
+                if f.kind != "Tx" && f.kind != "Ch" {
+                    continue;
+                }
+                if w.page < 0 || flags & 2 != 0 || rect.len() != 4 {
+                    continue;
+                }
+
+                let width = (rect[2] - rect[0]).abs() as f32;
+                let height = (rect[3] - rect[1]).abs() as f32;
+                let rich_fonts = appearance::rich_font_candidates(s);
+                let base_embedded = self.embedded_fonts()?;
+                fn lookup_font<'a>(
+                    base: &'a BTreeMap<String, EmbeddedFont>,
+                    extra: &'a BTreeMap<String, EmbeddedFont>,
+                    name: &str,
+                ) -> Option<&'a EmbeddedFont> {
+                    base.get(name).or_else(|| extra.get(name))
+                }
+
+                if s["richRenderActive"] == true {
+                    let mut requested_faces = vec![rich_fonts.clone()];
+                    if let Some(name) = s["textFont"].as_str() {
+                        requested_faces.push(vec![name.to_owned()]);
+                    }
+                    if let Some(spans) = s["richValue"].as_array() {
+                        for span in spans {
+                            let span_state = json!({"richRenderActive":true,"richValue":[span],"defaultStyle":s["defaultStyle"]});
+                            requested_faces.push(appearance::rich_font_candidates(&span_state));
+                        }
+                    }
+                    for candidates in requested_faces {
+                        if candidates
+                            .iter()
+                            .any(|name| lookup_font(base_embedded, &extra_fonts, name).is_some())
+                        {
+                            continue;
+                        }
+                        for candidate in candidates {
+                            installed_fonts.resolve(&candidate, &mut extra_fonts);
+                            if extra_fonts.contains_key(&candidate) {
+                                break;
+                            }
+                        }
+                    }
+                    let resolve_family =
+                        |alias: &str,
+                         style: &Value,
+                         resolver: &mut installed_fonts::Resolver,
+                         fonts: &mut BTreeMap<String, EmbeddedFont>| {
+                            if base_embedded.contains_key(alias) || fonts.contains_key(alias) {
+                                return;
+                            }
+                            if let Some(family) = style["fontFamily"]
+                                .as_array()
+                                .and_then(|names| names.first())
+                                .and_then(Value::as_str)
+                            {
+                                resolver.resolve_family(
+                                    alias,
+                                    family,
+                                    u16::try_from(style["fontWeight"].as_u64().unwrap_or(400))
+                                        .unwrap_or(400),
+                                    matches!(
+                                        style["fontStyle"].as_str(),
+                                        Some("italic" | "oblique")
+                                    ),
+                                    Some(base_embedded),
+                                    fonts,
+                                );
+                            }
+                        };
+                    if let Some(alias) = s["textFont"].as_str() {
+                        resolve_family(
+                            alias,
+                            &s["defaultStyle"],
+                            &mut installed_fonts,
+                            &mut extra_fonts,
+                        );
+                    }
+                    if let Some(spans) = s["richValue"].as_array() {
+                        for span in spans {
+                            let span_state = json!({"richRenderActive":true,"richValue":[span],"defaultStyle":s["defaultStyle"]});
+                            let candidates = appearance::rich_font_candidates(&span_state);
+                            if !candidates.iter().any(|name| {
+                                lookup_font(base_embedded, &extra_fonts, name).is_some()
+                            }) {
+                                if let Some(alias) = candidates.first() {
+                                    resolve_family(
+                                        alias,
+                                        span,
+                                        &mut installed_fonts,
+                                        &mut extra_fonts,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let requested = rich_fonts
+                    .iter()
+                    .find(|name| lookup_font(base_embedded, &extra_fonts, name).is_some())
+                    .map(String::as_str)
+                    .unwrap_or_else(|| s["textFont"].as_str().unwrap_or(&f.text_font));
+                let render_text = if let Some(spans) = s["richValue"]
+                    .as_array()
+                    .filter(|v| !v.is_empty() || s["richRenderActive"] == true)
+                {
+                    spans
+                        .iter()
+                        .filter_map(|v| v["text"].as_str())
+                        .collect::<String>()
+                } else {
+                    appearance::display_text(f, s, &value)
+                };
+                let covers = |name: &str, text: &str| {
+                    lookup_font(base_embedded, &extra_fonts, name).is_some_and(|font| {
+                        ttf_parser::Face::parse(&font.bytes, 0).is_ok_and(|face| {
+                            text.chars()
+                                .all(|c| c.is_control() || face.glyph_index(c).is_some())
+                        })
+                    })
+                };
+                let base = covers(requested, &render_text).then(|| requested.to_owned());
+                let mut selected = vec![base.clone()];
+                let mut span_fonts = Vec::new();
+                if let Some(spans) = s["richValue"]
+                    .as_array()
+                    .filter(|spans| !spans.is_empty() || s["richRenderActive"] == true)
+                {
+                    for span in spans {
+                        let text = span["text"].as_str().unwrap_or("");
+                        let span_state = json!({"richRenderActive":true,"richValue":[span],"defaultStyle":s["defaultStyle"]});
+                        let candidates = appearance::rich_font_candidates(&span_state);
+                        let chosen = candidates
+                            .into_iter()
+                            .find(|name| covers(name, text))
+                            .or_else(|| base.as_ref().filter(|name| covers(name, text)).cloned());
+                        let index = selected
+                            .iter()
+                            .position(|name| *name == chosen)
+                            .unwrap_or_else(|| {
+                                selected.push(chosen);
+                                selected.len() - 1
+                            });
+                        span_fonts.push(index);
+                    }
+                }
+                for key in selected.iter().flatten() {
+                    if !font_cache.contains_key(key) {
+                        let asset = lookup_font(base_embedded, &extra_fonts, key)
+                            .expect("selected font key exists in embedded or extra fonts");
+                        let mpmb_name = format!("MPMB{}", asset.font_name);
+                        let mapped = if let Some(existing_id) =
+                            self.existing_unicode_font_in_base(&mpmb_name, &asset.bytes)
+                        {
+                            (existing_id, asset.bytes.clone())
+                        } else {
+                            ensure_unicode_font(&mut inc_doc, asset.bytes.clone(), &mpmb_name)?
+                        };
+                        font_cache.insert(key.clone(), mapped);
+                    }
+                }
+                if (base.is_none() || selected.iter().any(Option::is_none))
+                    && fallback_font.is_none()
+                {
+                    let fallback_bytes = installed_fonts::fallback_bytes()?;
+                    let mapped = if let Some(existing_id) =
+                        self.existing_unicode_font_in_base("MPMBDejaVuSans", &fallback_bytes)
+                    {
+                        (existing_id, fallback_bytes)
+                    } else {
+                        ensure_unicode_font(&mut inc_doc, fallback_bytes, "MPMBDejaVuSans")?
+                    };
+                    fallback_font = Some(mapped);
+                }
+                let default_metrics =
+                    field_style::widget_font_with_fallback(&inc_doc, Some(&self.doc), w.id)?
+                        .and_then(|name| {
+                            lookup_font(base_embedded, &extra_fonts, &name).map(|font| font.metrics)
+                        });
+                let metrics = if let Some(key) = base.as_ref() {
+                    lookup_font(base_embedded, &extra_fonts, key)
+                        .expect("base font key exists")
+                        .metrics
+                } else {
+                    let (_, fallback_bytes) = fallback_font
+                        .as_ref()
+                        .expect("fallback font initialized when base is absent");
+                    let fallback_face = ttf_parser::Face::parse(fallback_bytes, 0)?;
+                    appearance::RichFontMetrics::from_face(&fallback_face, None)
+                };
+                let metrics = default_metrics
+                    .map(|defaults| metrics.with_default_bounds(defaults))
+                    .unwrap_or(metrics);
+                let mut font_resources = Dictionary::new();
+                let mut render_fonts = Vec::new();
+                for (index, key) in selected.iter().enumerate() {
+                    let resource = if index == 0 {
+                        "Helv".to_owned()
+                    } else {
+                        format!("Rich{index}")
+                    };
+                    let id = if let Some(key) = key.as_ref() {
+                        font_cache[key].0
+                    } else {
+                        fallback_font
+                            .as_ref()
+                            .expect("fallback font initialized for fallback run")
+                            .0
+                    };
+                    let parsed = if let Some(key) = key {
+                        ttf_parser::Face::parse(&font_cache[key].1, 0)?
+                    } else {
+                        ttf_parser::Face::parse(
+                            &fallback_font
+                                .as_ref()
+                                .expect("fallback font initialized for fallback run")
+                                .1,
+                            0,
+                        )?
+                    };
+                    font_resources.set(resource.as_bytes().to_vec(), id);
+                    render_fonts.push(appearance::RenderFont {
+                        face: parsed,
+                        resource,
+                    });
+                }
+                let layout = appearance::FontLayout {
+                    fonts: render_fonts,
+                    span_fonts,
+                    metrics,
+                };
+                let inset =
+                    field_style::plain_text_inset_with_fallback(&inc_doc, Some(&self.doc), w.id)?;
+                let content =
+                    appearance::content_with_fonts(&layout, width, height, f, s, &value, inset)?;
+                let mut ap_stream = Stream::new(
+                    dictionary! {
+                        "Type" => "XObject",
+                        "Subtype" => "Form",
+                        "BBox" => vec![0.into(), 0.into(), width.into(), height.into()],
+                        "Resources" => dictionary!{"Font" => font_resources}
+                    },
+                    content,
+                );
+                let _ = ap_stream.compress();
+                let ap = inc_doc.add_object(ap_stream);
+                inc_doc
+                    .get_dictionary_mut(w.id)?
+                    .set("AP", dictionary! {"N" => ap});
+            }
+        }
+
+        if let Some(bookmarks) = state.get("__bookmarks") {
+            let root_id = self.doc.trailer.get(b"Root")?.as_reference()?;
+            ensure_dict(&self.doc, &mut inc_doc, root_id)?;
+            bookmark_tree::project(&mut inc_doc, Some(&self.doc), bookmarks)?;
+        }
+
+        if inc_doc.objects.is_empty() {
+            return Ok(Some(self.cache.raw_bytes.as_ref().clone()));
+        }
+        for object in inc_doc.objects.values_mut() {
+            if let Object::Stream(stream) = object {
+                if stream.allows_compression && !stream.dict.has(b"Filter") {
+                    stream.compress()?;
+                }
+            }
+        }
+        let mut prev_stub = Document::new_from_prev(&self.doc);
+        prev_stub.xref_start = self.doc.xref_start;
+        prev_stub.encryption_state = self.doc.encryption_state.clone();
+        let mut inc = lopdf::IncrementalDocument::create_from(
+            self.cache.raw_bytes.as_ref().clone(),
+            prev_stub,
+        );
+        inc.new_document = inc_doc;
+        let mut bytes = Vec::with_capacity(self.cache.raw_bytes.len() + 65536);
+        inc.save_to(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub fn project_full(&self, state: &Value) -> Result<Vec<u8>> {
         let (mut doc, fields) = self.structure_projection(state)?;
         if let Some(order) = state["__order"].as_array() {
             let mut ids = Vec::with_capacity(order.len());
@@ -1007,15 +2114,25 @@ impl Pdf {
             let form = doc.get_dictionary(root)?.get(b"AcroForm")?.as_reference()?;
             doc.get_dictionary_mut(form)?.set("CO", ids);
         }
-        let icon_source = doc.clone();
-        let mut embedded = embedded_fonts::collect(&doc)?;
+        let mut icon_source: Option<Document> = None;
+        let mut embedded = self.embedded_fonts()?.clone();
         let mut installed_fonts = installed_fonts::Resolver::default();
         let mut font_cache = BTreeMap::new();
         let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
         for (name, f) in &fields {
-            let Some(s) = state.get(name) else {
+            let Some(s) = snapshot_field_state(state, name) else {
                 bail!("state lost field {name}")
             };
+            if let Some(obj) = s.as_object() {
+                if obj.len() == 1
+                    && obj.get("value") == Some(&f.value)
+                    && f.widgets
+                        .iter()
+                        .all(|w| widget_has_integer_flags(&doc, w.id))
+                {
+                    continue;
+                }
+            }
             let is_multiselect = f.kind == "Ch" && f.flags & 2097152 != 0;
             let value = s["value"]
                 .as_str()
@@ -1220,18 +2337,21 @@ impl Pdf {
                     }
                 }
             }
+            let explicit_display = s["display"].as_i64();
             for (widget_index, w) in f.widgets.iter().enumerate() {
-                let display = s["display"].as_i64().unwrap_or(f.display as i64);
                 let flags = s["widgets"][widget_index]["flags"]
                     .as_i64()
-                    .unwrap_or_else(|| {
-                        let visibility = match display {
-                            1 => 6,
-                            2 => 0,
-                            3 => 36,
-                            _ => 4,
-                        };
-                        (w.flags & !(2 | 4 | 32)) | visibility
+                    .unwrap_or_else(|| match explicit_display {
+                        Some(display) => {
+                            let visibility = match display {
+                                1 => 6,
+                                2 => 0,
+                                3 => 36,
+                                _ => 4,
+                            };
+                            (w.flags & !(2 | 4 | 32)) | visibility
+                        }
+                        None => w.flags,
                     });
                 if flags < 0 {
                     bail!("invalid widget flags for {name}")
@@ -1326,9 +2446,10 @@ impl Pdf {
                             .as_ref()
                             .expect("fallback font initialized for dirty button");
                         let face = ttf_parser::Face::parse(font_bytes, 0)?;
+                        let source_ref = icon_source.get_or_insert_with(|| doc.clone());
                         buttons::project(
                             &mut doc,
-                            &icon_source,
+                            source_ref,
                             &fields,
                             w,
                             &rect,
@@ -1407,6 +2528,7 @@ impl Pdf {
                                         style["fontStyle"].as_str(),
                                         Some("italic" | "oblique")
                                     ),
+                                    None,
                                     fonts,
                                 );
                             }
@@ -1569,11 +2691,12 @@ impl Pdf {
             }
         }
         if let Some(bookmarks) = state.get("__bookmarks") {
-            bookmark_tree::project(&mut doc, bookmarks)?;
+            bookmark_tree::project(&mut doc, None, bookmarks)?;
         }
+        doc.prune_objects();
         for object in doc.objects.values_mut() {
             if let Object::Stream(stream) = object {
-                if stream.allows_compression {
+                if stream.allows_compression && !stream.dict.has(b"Filter") {
                     stream.compress()?;
                 }
             }
@@ -1587,7 +2710,9 @@ impl Pdf {
         if path.exists() {
             bail!("save requires a new disposable path");
         }
-        let bytes = self.project(state)?;
+        // Persistent saves use a compact full rewrite so cleared values are never
+        // retained in prior PDF revisions and repeated saves do not grow unboundedly.
+        let bytes = self.project_full(state)?;
         write_bytes_atomic_new(&bytes, path, |file, data| {
             use std::io::Write;
             file.write_all(data)?;
@@ -1699,6 +2824,30 @@ fn update_action(doc: &mut Document, id: ObjectId, key: &str, code: &str) -> Res
         aa.set(key, dictionary! {"S"=>"JavaScript","JS"=>pdf_string(code)});
     }
     doc.get_dictionary_mut(id)?.set("AA", aa);
+    Ok(())
+}
+
+fn update_action_incremental(
+    source: &Document,
+    delta: &mut Document,
+    id: ObjectId,
+    key: &str,
+    code: &str,
+) -> Result<()> {
+    let mut aa = delta
+        .get_dictionary(id)
+        .ok()
+        .and_then(|d| d.get(b"AA").ok())
+        .and_then(|v| resolved(delta, v).or_else(|_| resolved(source, v)).ok())
+        .and_then(|v| v.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    if code.is_empty() {
+        aa.remove(key.as_bytes());
+    } else {
+        aa.set(key, dictionary! {"S"=>"JavaScript","JS"=>pdf_string(code)});
+    }
+    delta.get_dictionary_mut(id)?.set("AA", aa);
     Ok(())
 }
 #[cfg(test)]
@@ -1813,6 +2962,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -1883,6 +3033,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bold_hi = "\u{1D407}\u{1D422} \u{1F525}";
         let bytes = pdf
@@ -2033,6 +3184,7 @@ mod action_tests {
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic-icons.pdf"),
             templates: BTreeMap::new(),
+            cache: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -2428,6 +3580,748 @@ mod action_tests {
             std::io::ErrorKind::Unsupported,
             "unsupported"
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_projection_clears_single_choice_index_updates_inset_and_verifies_font_identity()
+    {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+
+        // Add an incompatible Type0 font named MPMBDejaVuSans with non-Identity-H encoding.
+        let fake_stream = doc.add_object(Stream::new(dictionary! {}, b"not-a-ttf".to_vec()));
+        let fake_desc = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "MPMBDejaVuSans", "FontFile2" => fake_stream,
+        });
+        let fake_cid = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "MPMBDejaVuSans",
+            "FontDescriptor" => fake_desc,
+        });
+        let fake_type0 = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "MPMBDejaVuSans",
+            "Encoding" => "WinAnsiEncoding",
+            "DescendantFonts" => vec![fake_cid.into()],
+        });
+
+        let choice = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch", "Ff" => 131072,
+            "T" => Object::string_literal("Pick"),
+            "Opt" => vec![Object::string_literal("A"), Object::string_literal("B")],
+            "V" => Object::string_literal("A"),
+            "I" => vec![Object::Integer(0)],
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let note = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Note"),
+            "V" => Object::string_literal("Initial"),
+            "BS" => dictionary! { "W" => 1, "S" => "S" },
+            "Rect" => vec![10.into(), 650.into(), 120.into(), 670.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![choice.into(), note.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![choice.into(), note.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-inc-regress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.pdf");
+        let out_path = dir.join("out.pdf");
+        doc.save(&src_path).unwrap();
+
+        let pdf = Pdf::open(&src_path).unwrap();
+        // Incompatible non-Identity-H font must not be reused.
+        let fallback_bytes = installed_fonts::fallback_bytes().unwrap();
+        assert_ne!(
+            pdf.existing_unicode_font_in_base("MPMBDejaVuSans", &fallback_bytes),
+            Some(fake_type0)
+        );
+
+        let bordered_state = json!({
+            "__structure": [],
+            "__order": [],
+            "Pick": {
+                "value": "A",
+                "formatted": "A",
+                "items": ["A", "B"],
+                "readonly": false,
+                "display": 0
+            },
+            "Note": {
+                "value": "Updated",
+                "formatted": "Updated",
+                "lineWidth": 1.0,
+                "borderStyle": "solid",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        let bordered_bytes = pdf.project(&bordered_state).unwrap();
+        let bordered_doc = Document::load_mem(&bordered_bytes).unwrap();
+
+        let state = json!({
+            "__structure": [],
+            "__order": [],
+            "Pick": {
+                "value": "B",
+                "formatted": "B",
+                "items": ["A", "B"],
+                "readonly": false,
+                "display": 0
+            },
+            "Note": {
+                "value": "Updated",
+                "formatted": "Updated",
+                "lineWidth": 0.0,
+                "borderStyle": "solid",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        let projected_bytes = pdf.project(&state).unwrap();
+        let reopened = Document::load_mem(&projected_bytes).unwrap();
+        // Also ensure save_new (full rewrite) does not leave cleared original values in output bytes.
+        let cleared_state = json!({
+            "__structure": [],
+            "__order": [],
+            "Pick": {
+                "value": "B",
+                "formatted": "B",
+                "items": ["A", "B"],
+                "readonly": false,
+                "display": 0
+            },
+            "Note": {
+                "value": "",
+                "formatted": "",
+                "lineWidth": 0.0,
+                "borderStyle": "solid",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf.save_new(&cleared_state, &out_path).unwrap();
+        let saved_bytes = std::fs::read(&out_path).unwrap();
+        assert!(
+            !saved_bytes
+                .windows(b"Initial".len())
+                .any(|w| w == b"Initial"),
+            "persistent save_new must not retain cleared original field values in prior revisions"
+        );
+        // Single-selection choice edit with unchanged /Opt must clear stale /I.
+        let pick_dict = reopened.get_dictionary(choice).unwrap();
+        assert_eq!(text(&reopened, pick_dict.get(b"V").unwrap()), "B");
+        assert!(
+            !pick_dict.has(b"I"),
+            "stale /I must be removed on single-selection choice edit"
+        );
+        // Updated /BS /W 0 must produce borderless inset in the generated /AP /N Tm matrix.
+        let extract_tm_x = |doc: &Document, id: ObjectId| -> f32 {
+            let dict = doc.get_dictionary(id).unwrap();
+            let ap_ref = dict
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let stream = doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+            let bytes = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            let content = String::from_utf8_lossy(&bytes);
+            let marker = "1 0 0 1 ";
+            let start = content
+                .find(marker)
+                .unwrap_or_else(|| panic!("expected Tm matrix in AP stream, got:\n{content}"))
+                + marker.len();
+            let x_str = content[start..]
+                .split_whitespace()
+                .next()
+                .expect("Tm x translation");
+            x_str.parse::<f32>().expect("numeric Tm x translation")
+        };
+        let bordered_inset = field_style::plain_text_inset(&bordered_doc, note).unwrap();
+        let borderless_inset = field_style::plain_text_inset(&reopened, note).unwrap();
+        assert!(bordered_inset > borderless_inset);
+        assert_eq!(borderless_inset, 0.0);
+        let bordered_tm_x = extract_tm_x(&bordered_doc, note);
+        let borderless_tm_x = extract_tm_x(&reopened, note);
+        assert!(
+            (bordered_tm_x - bordered_inset).abs() < 1e-3,
+            "bordered Tm x ({bordered_tm_x}) must match bordered inset ({bordered_inset})"
+        );
+        assert!(
+            (borderless_tm_x - borderless_inset).abs() < 1e-3,
+            "borderless Tm x ({borderless_tm_x}) must match borderless inset ({borderless_inset})"
+        );
+        assert!(
+            bordered_tm_x > borderless_tm_x,
+            "bordered Tm x ({bordered_tm_x}) must exceed borderless Tm x ({borderless_tm_x})"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefixed_pdf_falls_back_to_full_projection_and_strict_reopens() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("Hero"),
+            "V" => Object::string_literal("SECRET-PII-9999"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+        let mut prefixed = b"LEADING-JUNK-PREFIX\n".to_vec();
+        prefixed.extend_from_slice(&pdf_bytes);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-prefixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("prefixed.pdf");
+        let out_path = dir.join("saved.pdf");
+        std::fs::write(&src_path, &prefixed).unwrap();
+
+        let pdf = Pdf::open(&src_path).unwrap();
+        let state = json!({
+            "__structure": [],
+            "__order": [],
+            "Hero": {
+                "value": "Redacted",
+                "formatted": "Redacted",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        // Disposable projection must fall back cleanly and strict-reopen without offset corruption.
+        let projected = pdf.project(&state).unwrap();
+        let reopened_mem = Document::load_mem_with_options(
+            &projected,
+            lopdf::LoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .expect("projected prefixed PDF must strict-reopen");
+        assert_eq!(
+            text(
+                &reopened_mem,
+                reopened_mem
+                    .get_dictionary(field)
+                    .unwrap()
+                    .get(b"V")
+                    .unwrap()
+            ),
+            "Redacted"
+        );
+        // Persistent save_new must also strict-reopen and drop the cleared original secret.
+        pdf.save_new(&state, &out_path).unwrap();
+        let saved_bytes = std::fs::read(&out_path).unwrap();
+        assert!(
+            !saved_bytes
+                .windows(b"SECRET-PII-9999".len())
+                .any(|w| w == b"SECRET-PII-9999"),
+            "saved PDF must not retain cleared secret value"
+        );
+        let reopened = Pdf::open(&out_path).unwrap();
+        assert_eq!(reopened.fields["Hero"].value, json!("Redacted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leaf_aa_dictionary_replaces_inherited_parent_aa_dictionary() {
+        let mut doc = Document::new();
+        let child = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("Child"),
+            "AA" => dictionary! {
+                "F" => dictionary! {"S" => "JavaScript", "JS" => Object::string_literal("event.value='fmt';")}
+            },
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => 4,
+        });
+        let parent = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Parent"),
+            "AA" => dictionary! {
+                "V" => dictionary! {"S" => "JavaScript", "JS" => Object::string_literal("event.rc=false;")}
+            },
+            "Kids" => vec![Object::Reference(child)],
+        });
+        let mut fields = BTreeMap::new();
+        walk(
+            &doc,
+            &Object::Reference(parent),
+            "",
+            &Dictionary::new(),
+            &BTreeMap::new(),
+            &mut fields,
+        )
+        .unwrap();
+        let child_field = &fields["Parent.Child"];
+        assert_eq!(
+            child_field.actions.get("F").map(String::as_str),
+            Some("event.value='fmt';")
+        );
+        assert!(
+            !child_field.actions.contains_key("V"),
+            "child /AA must replace parent /AA rather than merging inherited actions"
+        );
+    }
+
+    #[test]
+    fn incremental_projection_materializes_missing_widget_f_flag_for_printing() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        // Intentionally omit /F, set direct /F null, and set indirect /F -> null.
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("NoFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+        });
+        let field_direct_null = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("DirectNullFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => page,
+            "F" => Object::Null,
+        });
+        let null_obj = doc.add_object(Object::Null);
+        let field_indirect_null = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("IndirectNullFlag"),
+            "V" => Object::string_literal("Printed"),
+            "Rect" => vec![10.into(), 640.into(), 120.into(), 660.into()],
+            "P" => page,
+            "F" => Object::Reference(null_obj),
+        });
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![
+                field.into(),
+                field_direct_null.into(),
+                field_indirect_null.into(),
+            ],
+        );
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![
+                field.into(),
+                field_direct_null.into(),
+                field_indirect_null.into(),
+            ],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-missing-f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+        let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        let snap = rt.snapshot().unwrap();
+        for name in ["NoFlag", "DirectNullFlag", "IndirectNullFlag"] {
+            assert_eq!(
+                snap[name],
+                json!({ "value": "Printed" }),
+                "untouched plain field {name} must exercise compact Runtime snapshot path"
+            );
+        }
+        // Both incremental projection and persistent full save must materialize /F 4.
+        let projected = pdf.project(&snap).unwrap();
+        let reopened_inc = Document::load_mem(&projected).unwrap();
+        let saved = dir.join("saved.pdf");
+        pdf.save_new(&snap, &saved).unwrap();
+        let reopened_full = Document::load(&saved).unwrap();
+        for (label, id) in [
+            ("omitted /F", field),
+            ("direct /F null", field_direct_null),
+            ("indirect /F null", field_indirect_null),
+        ] {
+            assert_eq!(
+                reopened_inc
+                    .get_dictionary(id)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "incremental projection must materialize /F 4 for {label}"
+            );
+            assert_eq!(
+                reopened_full
+                    .get_dictionary(id)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "persistent full save must materialize /F 4 for {label}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_snapshot_preserves_mixed_widget_visibility_in_both_orders() {
+        for hidden_first in [true, false] {
+            let mut doc = Document::with_version("1.7");
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            });
+            let pages = doc.add_object(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page.into()],
+                "Count" => 1,
+            });
+            doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+            let w_hidden = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Rect" => vec![10.into(), 700.into(), 60.into(), 720.into()],
+                "P" => page,
+                "F" => 6,
+            });
+            let w_missing_f = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Rect" => vec![70.into(), 700.into(), 120.into(), 720.into()],
+                "P" => page,
+            });
+            let kids = if hidden_first {
+                vec![w_hidden.into(), w_missing_f.into()]
+            } else {
+                vec![w_missing_f.into(), w_hidden.into()]
+            };
+            let parent = doc.add_object(dictionary! {
+                "FT" => "Tx",
+                "T" => Object::string_literal("Mixed"),
+                "V" => Object::string_literal("Keep"),
+                "Kids" => kids.clone(),
+            });
+            doc.get_dictionary_mut(w_hidden)
+                .unwrap()
+                .set("Parent", parent);
+            doc.get_dictionary_mut(w_missing_f)
+                .unwrap()
+                .set("Parent", parent);
+            doc.get_dictionary_mut(page).unwrap().set("Annots", kids);
+            let form = doc.add_object(dictionary! {
+                "Fields" => vec![parent.into()],
+            });
+            let root = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages,
+                "AcroForm" => form,
+            });
+            doc.trailer.set("Root", root);
+
+            let dir = std::env::temp_dir().join(format!(
+                "mpmb-mixed-vis-{}-{}",
+                std::process::id(),
+                hidden_first
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("src.pdf");
+            let saved = dir.join("saved.pdf");
+            doc.save(&src).unwrap();
+
+            let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+            let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+            let snap = rt.snapshot().unwrap();
+            assert_eq!(snap["Mixed"], json!({ "value": "Keep" }));
+
+            let projected = pdf.project(&snap).unwrap();
+            let inc_doc = Document::load_mem(&projected).unwrap();
+            assert_eq!(
+                inc_doc
+                    .get_dictionary(w_hidden)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                6,
+                "incremental projection must keep hidden widget /F 6 (hidden_first={hidden_first})"
+            );
+            assert_eq!(
+                inc_doc
+                    .get_dictionary(w_missing_f)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "incremental projection must materialize missing /F 4 (hidden_first={hidden_first})"
+            );
+
+            pdf.save_new(&snap, &saved).unwrap();
+            let full_doc = Document::load(&saved).unwrap();
+            assert_eq!(
+                full_doc
+                    .get_dictionary(w_hidden)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                6,
+                "full save must keep hidden widget /F 6 (hidden_first={hidden_first})"
+            );
+            assert_eq!(
+                full_doc
+                    .get_dictionary(w_missing_f)
+                    .unwrap()
+                    .get(b"F")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                4,
+                "full save must materialize missing /F 4 (hidden_first={hidden_first})"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn full_save_prunes_indirect_cleared_values_and_superseded_appearances() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let indirect_secret = doc.add_object(Object::string_literal("INDIRECT-SECRET-7777"));
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("Secret"),
+            "V" => Object::Reference(indirect_secret),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => 4,
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-prune-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        doc.save(&src).unwrap();
+
+        // 1. Clearing an indirect /V must prune the unreachable object from saved bytes.
+        let pdf0 = Pdf::open(&src).unwrap();
+        let save1 = dir.join("save1.pdf");
+        let state1 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "",
+                "formatted": "",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf0.save_new(&state1, &save1).unwrap();
+        let bytes1 = std::fs::read(&save1).unwrap();
+        assert!(
+            !bytes1
+                .windows(b"INDIRECT-SECRET-7777".len())
+                .any(|w| w == b"INDIRECT-SECRET-7777"),
+            "cleared indirect /V must be pruned from persistent save"
+        );
+
+        // 2. Repeated edited saves must not accumulate unreachable /AP stream objects.
+        let save2 = dir.join("save2.pdf");
+        let save3 = dir.join("save3.pdf");
+        let pdf1 = Pdf::open(&save1).unwrap();
+        let state2 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "Edit Two",
+                "formatted": "Edit Two",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf1.save_new(&state2, &save2).unwrap();
+        let count2 = Document::load(&save2).unwrap().objects.len();
+
+        let pdf2 = Pdf::open(&save2).unwrap();
+        let state3 = json!({
+            "__structure": [],
+            "__order": [],
+            "Secret": {
+                "value": "Edit Three",
+                "formatted": "Edit Three",
+                "readonly": false,
+                "display": 0
+            }
+        });
+        pdf2.save_new(&state3, &save3).unwrap();
+        let count3 = Document::load(&save3).unwrap().objects.len();
+        assert_eq!(
+            count3, count2,
+            "repeated edited saves must prune superseded appearance streams instead of growing object count"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indirect_widget_f_flag_preserved_across_incremental_and_full_projection() {
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let indirect_flags = doc.add_object(Object::Integer(6));
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("HiddenIndirect"),
+            "V" => Object::string_literal("old"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => page,
+            "F" => Object::Reference(indirect_flags),
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![field.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-indirect-f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.pdf");
+        let saved = dir.join("saved.pdf");
+        doc.save(&src).unwrap();
+
+        let pdf = std::sync::Arc::new(Pdf::open(&src).unwrap());
+        assert_eq!(pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        let rt = crate::runtime::Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt.user_edit("HiddenIndirect", &json!("new")).unwrap();
+        let snap = rt.snapshot().unwrap();
+
+        let inc_bytes = pdf.project(&snap).unwrap();
+        let inc_pdf = Pdf::open_bytes(dir.join("inc.pdf"), &inc_bytes).unwrap();
+        assert_eq!(inc_pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        assert_eq!(inc_pdf.fields["HiddenIndirect"].value, json!("new"));
+
+        pdf.save_new(&snap, &saved).unwrap();
+        let full_pdf = Pdf::open(&saved).unwrap();
+        assert_eq!(full_pdf.fields["HiddenIndirect"].widgets[0].flags, 6);
+        assert_eq!(full_pdf.fields["HiddenIndirect"].value, json!("new"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
