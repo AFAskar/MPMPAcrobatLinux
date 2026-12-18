@@ -18,12 +18,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Ordered phase names emitted by `bench`.
+/// Note: `save_pdf` calls `Pdf::save_new`, which runs an internal `project`,
+/// so do not double-count `project` when interpreting `save_pdf` or `total_workflow`.
 const ALL_PHASES: &[&str] = &[
     "pdf_open",
     "runtime_init",
     "startup_advance",
     "edit_simple",
     "edit_calculate",
+    "ready",
     "snapshot",
     "project",
     "render_page",
@@ -32,6 +36,13 @@ const ALL_PHASES: &[&str] = &[
 ];
 
 const SYNTHETIC_GROUPS: [&str; 3] = ["P1.Skill", "P2.Spell", "P3.Attack"];
+const SYNTHETIC_FORMATTED: [(&str, &str); 5] = [
+    ("Str Mod", "+4"),
+    ("Proficiency Bonus", "+2"),
+    ("P1.Skill.000", "+6"),
+    ("P2.Spell.041", "+7"),
+    ("P3.Attack.084", "+10"),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PhaseStats {
@@ -235,14 +246,75 @@ fn summarize_samples_ns(samples_ns: &[u64]) -> Result<PhaseStats> {
     })
 }
 
-fn snapshot_field_value(state: &Value, field: &str) -> String {
+fn snapshot_field_key(state: &Value, field: &str, key: &str) -> String {
     let val = state
         .get(field)
-        .and_then(|entry| entry.get("value"))
+        .and_then(|entry| entry.get(key))
         .unwrap_or(&Value::Null);
     val.as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| val.to_string())
+}
+
+fn widget_appearance_text(pdf: &Pdf, field_name: &str) -> Result<String> {
+    let field = pdf
+        .fields
+        .get(field_name)
+        .with_context(|| format!("missing field '{field_name}' in reopened PDF"))?;
+    let widget = field
+        .widgets
+        .first()
+        .with_context(|| format!("field '{field_name}' has no widget"))?;
+    let dict = pdf.doc.get_dictionary(widget.id)?;
+    let ap_obj = pdf.doc.dereference(dict.get(b"AP")?)?.1.as_dict()?;
+    let n_stream = pdf.doc.dereference(ap_obj.get(b"N")?)?.1.as_stream()?;
+    let raw = n_stream
+        .decompressed_content()
+        .unwrap_or_else(|_| n_stream.content.clone());
+    let content = Content::decode(&raw)?;
+    let mut text = String::new();
+    let mut push_pdf_str = |bytes: &[u8], fmt: lopdf::StringFormat| {
+        if matches!(fmt, lopdf::StringFormat::Hexadecimal) && bytes.len().is_multiple_of(2) {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            text.push_str(&String::from_utf16_lossy(&units));
+        } else {
+            text.push_str(&String::from_utf8_lossy(bytes));
+        }
+    };
+    for op in content.operations {
+        match op.operator.as_str() {
+            "Tj" => {
+                if let Some(Object::String(bytes, fmt)) = op.operands.first() {
+                    push_pdf_str(bytes, *fmt);
+                }
+            }
+            "TJ" => {
+                if let Some(Object::Array(items)) = op.operands.first() {
+                    for item in items {
+                        if let Object::String(bytes, fmt) = item {
+                            push_pdf_str(bytes, *fmt);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(text)
+}
+
+fn verify_reopened_appearances(pdf: &Pdf, expected: &[(&str, &str)]) -> Result<()> {
+    for (field, want) in expected {
+        let got = widget_appearance_text(pdf, field)
+            .with_context(|| format!("read /AP /N for '{field}'"))?;
+        if !got.contains(want) {
+            bail!("reopened PDF /AP /N for '{field}': got '{got}', expected to contain '{want}'");
+        }
+    }
+    Ok(())
 }
 
 fn check_expected_fields(
@@ -510,6 +582,7 @@ fn assert_no_runtime_errors(runtime: &Runtime) -> Result<()> {
 fn run_iteration(
     mode: Mode,
     pdf_path: &Path,
+    display_path: &Path,
     save_dir: &Path,
     run_idx: usize,
     renderer: Option<&Renderer>,
@@ -517,7 +590,9 @@ fn run_iteration(
     let mut timings = BTreeMap::new();
 
     let t0 = Instant::now();
-    let pdf = Arc::new(Pdf::open(pdf_path)?);
+    let pdf = Arc::new(
+        Pdf::open(pdf_path).with_context(|| format!("open PDF {}", display_path.display()))?,
+    );
     timings.insert("pdf_open".to_owned(), ns_since(t0));
 
     let field_count = pdf.fields.len();
@@ -539,7 +614,7 @@ fn run_iteration(
             if !pdf.fields.contains_key(req) {
                 bail!(
                     "real PDF {} is missing required benchmark field '{req}'",
-                    pdf_path.display()
+                    display_path.display()
                 );
             }
         }
@@ -578,7 +653,7 @@ fn run_iteration(
     timings.insert("startup_advance".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
-    runtime.edit("PC Name", &json!(pc_name))?;
+    runtime.user_edit("PC Name", &json!(pc_name))?;
     timings.insert("edit_simple".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
@@ -586,16 +661,26 @@ fn run_iteration(
     timings.insert("edit_calculate".to_owned(), ns_since(t0));
 
     let t0 = Instant::now();
+    runtime.ready()?;
+    timings.insert("ready".to_owned(), ns_since(t0));
+
+    let t0 = Instant::now();
     let state = runtime.snapshot()?;
     timings.insert("snapshot".to_owned(), ns_since(t0));
 
+    assert_no_runtime_errors(&runtime)?;
     check_expected_fields("live snapshot", &expected, |f| {
-        snapshot_field_value(&state, f)
+        snapshot_field_key(&state, f, "value")
     })?;
     if matches!(mode, Mode::Synthetic) {
-        verify_synthetic_grid("live snapshot", |f| snapshot_field_value(&state, f))?;
+        verify_synthetic_grid("live snapshot", |f| snapshot_field_key(&state, f, "value"))?;
+        for (field, want) in SYNTHETIC_FORMATTED {
+            let got = snapshot_field_key(&state, field, "formatted");
+            if got != want {
+                bail!("live snapshot formatted '{field}': got '{got}', expected '{want}'");
+            }
+        }
     }
-    assert_no_runtime_errors(&runtime)?;
 
     let t0 = Instant::now();
     let projected = pdf.project(&state)?;
@@ -616,10 +701,8 @@ fn run_iteration(
 
     let save_path = save_dir.join(format!("save-{run_idx}.pdf"));
     let _save_guard = RemoveOnDrop(Some(save_path.clone()));
-    runtime.ready()?;
-    let save_state = runtime.snapshot()?;
     let t0 = Instant::now();
-    pdf.save_new(&save_state, &save_path)?;
+    pdf.save_new(&state, &save_path)?;
     timings.insert("save_pdf".to_owned(), ns_since(t0));
 
     let reopened = Pdf::open(&save_path)?;
@@ -634,6 +717,7 @@ fn run_iteration(
     check_expected_fields("reopened PDF", &expected, read_reopened)?;
     if matches!(mode, Mode::Synthetic) {
         verify_synthetic_grid("reopened PDF", read_reopened)?;
+        verify_reopened_appearances(&reopened, &SYNTHETIC_FORMATTED)?;
     }
 
     let total: u64 = timings.values().copied().fold(0u64, u64::saturating_add);
@@ -645,12 +729,14 @@ fn write_report_new(out: &Path, json_text: &str) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    // Declare guard before `file` so the handle closes before remove_file on drop (Windows).
+    let mut guard = RemoveOnDrop(None);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(out)
         .with_context(|| format!("create report {} (refusing to overwrite)", out.display()))?;
-    let mut guard = RemoveOnDrop(Some(out.to_path_buf()));
+    guard.0 = Some(out.to_path_buf());
     file.write_all(json_text.as_bytes())?;
     file.sync_all()?;
     guard.0 = None;
@@ -676,11 +762,12 @@ pub fn main(args: Vec<String>) -> Result<()> {
 
     let work_dir = TempDir::create_in(Path::new("output/testing"), "bench")?;
     let staged_pdf = work_dir.path().join("input.pdf");
-    let (mode, fixture_label, fixture_sha256) = if cfg.synthetic {
+    let (mode, display_path, fixture_label, fixture_sha256) = if cfg.synthetic {
         let bytes = build_synthetic_pdf()?;
         std::fs::write(&staged_pdf, &bytes)?;
         (
             Mode::Synthetic,
+            PathBuf::from("synthetic"),
             cfg.fixture_label.unwrap_or_else(|| "synthetic".to_owned()),
             sha256_hex(&bytes),
         )
@@ -696,6 +783,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
             .to_owned();
         (
             Mode::Real,
+            src.clone(),
             cfg.fixture_label.unwrap_or(default_label),
             sha256_hex(&bytes),
         )
@@ -721,14 +809,23 @@ pub fn main(args: Vec<String>) -> Result<()> {
         let (timings, fc, sc, cc) = run_iteration(
             mode,
             &staged_pdf,
+            &display_path,
             work_dir.path(),
             run_idx,
             renderer.as_ref(),
         )?;
         (field_count, script_count, calculation_count) = (fc, sc, cc);
+        if timings.len() != phase_order.len()
+            || !phase_order.iter().all(|k| timings.contains_key(k))
+        {
+            bail!("iteration timings keys did not match phase_order");
+        }
         if run_idx >= cfg.warmup {
             for (k, v) in timings {
-                samples.entry(k).or_default().push(v);
+                samples
+                    .get_mut(&k)
+                    .with_context(|| format!("unexpected phase '{k}'"))?
+                    .push(v);
             }
         }
     }
@@ -786,6 +883,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_validates_inputs() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(parse_args(&s(&[])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "a.pdf"])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "--iterations", "0"])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "--iterations", "-1"])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "--warmup", "-1"])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "--out"])).is_err());
+        assert!(parse_args(&s(&["--synthetic", "--unknown"])).is_err());
+        assert!(parse_args(&s(&["a.pdf", "b.pdf"])).is_err());
+        assert!(parse_args(&s(&["-h"])).unwrap().is_none());
+
+        let cfg = parse_args(&s(&[
+            "--synthetic",
+            "--iterations",
+            "2",
+            "--warmup",
+            "0",
+            "--skip-render",
+            "--out",
+            "r.json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(cfg.synthetic && cfg.skip_render);
+        assert_eq!((cfg.iterations, cfg.warmup), (2, 0));
+        assert_eq!(cfg.out, Some(PathBuf::from("r.json")));
+    }
+
+    #[test]
     fn synthetic_bench_verifies_live_and_reopened_values() {
         let dir = TempDir::create_in(&std::env::temp_dir(), "mpmb-bench-test").unwrap();
         let bytes = build_synthetic_pdf().unwrap();
@@ -793,13 +920,55 @@ mod tests {
         let pdf_path = dir.path().join("synthetic.pdf");
         std::fs::write(&pdf_path, &bytes).unwrap();
 
-        let (timings, fields, scripts, calcs) =
-            run_iteration(Mode::Synthetic, &pdf_path, dir.path(), 0, None).unwrap();
+        let (timings, fields, scripts, calcs) = run_iteration(
+            Mode::Synthetic,
+            &pdf_path,
+            Path::new("synthetic"),
+            dir.path(),
+            0,
+            None,
+        )
+        .unwrap();
         assert!(fields >= 500, "expected >= 500 fields, got {fields}");
         assert_eq!(scripts, 1);
         assert!(calcs >= 150, "expected >= 150 calcs, got {calcs}");
         assert!(!timings.contains_key("render_page"));
-        assert!(timings["total_workflow"] > 0);
+        assert!(timings.contains_key("ready"));
+        let component_sum: u64 = timings
+            .iter()
+            .filter(|(k, _)| k.as_str() != "total_workflow")
+            .map(|(_, &v)| v)
+            .sum();
+        assert_eq!(timings["total_workflow"], component_sum);
+        assert!(component_sum > 0);
+    }
+
+    #[test]
+    fn appearance_check_validates_formatted_text_and_rejects_mismatch() {
+        let dir = TempDir::create_in(&std::env::temp_dir(), "mpmb-bench-ap").unwrap();
+        let pdf_path = dir.path().join("synthetic.pdf");
+        let saved_path = dir.path().join("saved.pdf");
+        std::fs::write(&pdf_path, build_synthetic_pdf().unwrap()).unwrap();
+        let pdf = Arc::new(Pdf::open(&pdf_path).unwrap());
+        let rt = Runtime::new_with_capabilities(
+            &pdf,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            bench_capabilities(),
+        )
+        .unwrap();
+        rt.advance(200).unwrap();
+        rt.user_edit("Str", &json!("18")).unwrap();
+        rt.ready().unwrap();
+        let state = rt.snapshot().unwrap();
+        pdf.save_new(&state, &saved_path).unwrap();
+        let reopened = Pdf::open(&saved_path).unwrap();
+        verify_reopened_appearances(&reopened, &SYNTHETIC_FORMATTED).unwrap();
+        assert!(verify_reopened_appearances(&reopened, &[("Str Mod", "+99")]).is_err());
     }
 
     #[test]
@@ -814,6 +983,20 @@ mod tests {
         std::fs::hard_link(&orig, &link).unwrap();
         assert!(write_report_new(&link, "{}").is_err());
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "keep");
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("symlink.json");
+            std::os::unix::fs::symlink(&orig, &sym).unwrap();
+            assert!(write_report_new(&sym, "{}").is_err());
+            assert_eq!(std::fs::read_to_string(&orig).unwrap(), "keep");
+
+            let target = dir.path().join("dangling-target.json");
+            let dangling = dir.path().join("dangling.json");
+            std::os::unix::fs::symlink(&target, &dangling).unwrap();
+            assert!(write_report_new(&dangling, "{}").is_err());
+            assert!(!target.exists());
+        }
 
         let fresh = dir.path().join("nested").join("report.json");
         write_report_new(&fresh, "{\"ok\":true}").unwrap();
