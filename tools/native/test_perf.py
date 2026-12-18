@@ -142,6 +142,12 @@ class PerfTests(unittest.TestCase):
         for raw in bad_payloads[:-1]:
             with self.assertRaises(ValueError):
                 perf.compare_reports(json.loads(raw), valid)
+        for order in (False, 42, [[]], "total_workflow"):
+            invalid = dict(valid, phase_order=order)
+            with self.assertRaises(ValueError):
+                perf.compare_reports(invalid, valid)
+            with self.assertRaises(ValueError):
+                perf.compare_reports(valid, invalid)
         null_phase = _make_case("s", {"total_workflow": 100})
         null_phase["phases"]["total_workflow"] = None
         with self.assertRaises(ValueError):
@@ -266,6 +272,14 @@ class PerfTests(unittest.TestCase):
                                 str(dangling),
                             ]
                         )
+                fresh = t / "unused"
+                args = ["run", "--binary", str(fake_bin), "--out-dir", str(fresh)]
+                for name in ("", "summary.json", "synthetic.log", "synthetic.json"):
+                    with self.assertRaises(FileExistsError):
+                        perf.main(args + ["--save-baseline", str(fresh / name)])
+                with mock.patch("perf.resolve_fixture_pdf", side_effect=FileNotFoundError):
+                    with self.assertRaises(FileNotFoundError):
+                        perf.main(args + ["--fixture", "synthetic", "--fixture", "2014"])
                 run_mock.assert_not_called()
 
             # Invalid numeric flags, duplicate fixture, and directory binary
