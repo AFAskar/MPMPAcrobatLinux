@@ -268,9 +268,13 @@ fn widget_appearance_text(pdf: &Pdf, field_name: &str) -> Result<String> {
     let dict = pdf.doc.get_dictionary(widget.id)?;
     let ap_obj = pdf.doc.dereference(dict.get(b"AP")?)?.1.as_dict()?;
     let n_stream = pdf.doc.dereference(ap_obj.get(b"N")?)?.1.as_stream()?;
-    let raw = n_stream
-        .decompressed_content()
-        .unwrap_or_else(|_| n_stream.content.clone());
+    let raw = if n_stream.dict.has(b"Filter") {
+        n_stream
+            .decompressed_content()
+            .context("decode appearance stream")?
+    } else {
+        n_stream.content.clone()
+    };
     let content = Content::decode(&raw)?;
     let mut text = String::new();
     let mut push_pdf_str = |bytes: &[u8], fmt: lopdf::StringFormat| {
@@ -310,7 +314,7 @@ fn verify_reopened_appearances(pdf: &Pdf, expected: &[(&str, &str)]) -> Result<(
     for (field, want) in expected {
         let got = widget_appearance_text(pdf, field)
             .with_context(|| format!("read /AP /N for '{field}'"))?;
-        if got.trim() != *want {
+        if got != *want {
             bail!("reopened PDF /AP /N for '{field}': got '{got}', expected '{want}'");
         }
     }
@@ -761,6 +765,9 @@ pub fn main(args: Vec<String>) -> Result<()> {
     }
 
     let work_dir = TempDir::create_in(Path::new("output/testing"), "bench")?;
+    if cfg.out.as_ref().is_some_and(|out| out.is_dir()) {
+        bail!("--out must be a new file outside the benchmark directory hierarchy");
+    }
     let staged_pdf = work_dir.path().join("input.pdf");
     let (mode, display_path, fixture_label, fixture_sha256) = if cfg.synthetic {
         let bytes = build_synthetic_pdf()?;
