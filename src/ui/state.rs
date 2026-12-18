@@ -262,6 +262,7 @@ impl ProjectionCache {
         self.page_widgets = None;
     }
 
+    /// Returns cached disposable render-only PDF bytes for `revision`.
     pub fn projected_bytes(&mut self, rt: &Runtime, pdf: &Pdf, revision: u64) -> Result<&[u8]> {
         let needs_build = self
             .projected
@@ -269,7 +270,7 @@ impl ProjectionCache {
             .is_none_or(|(cached_rev, _)| *cached_rev != revision);
         if needs_build {
             let snap = rt.snapshot()?;
-            let bytes = pdf.project(&snap)?;
+            let bytes = pdf.project_for_render(&snap)?;
             self.projected = Some((revision, bytes));
             self.projection_builds += 1;
         }
@@ -469,7 +470,10 @@ mod tests {
         rt.edit("PC Name", &json!("Lyra")).unwrap();
         let rev1 = rt.eval("__host.revision").unwrap().as_u64().unwrap();
         assert_ne!(rev0, rev1);
-        let _ = cache.projected_bytes(&rt, &pdf, rev1).unwrap();
+        let cached = cache.projected_bytes(&rt, &pdf, rev1).unwrap();
+        let snapshot = rt.snapshot().unwrap();
+        assert!(cached == pdf.project_for_render(&snapshot).unwrap());
+        assert!(cached.len() > pdf.project(&snapshot).unwrap().len());
         assert_eq!(cache.projection_builds, 2);
 
         cache.ensure_metadata(&rt, &pdf, rev1);
