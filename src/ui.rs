@@ -175,7 +175,7 @@ pub fn main() -> Result<()> {
                         "render" => {
                             let renderer = Renderer::new()?;
                             let (w, h, pixels) = renderer.render(
-                                &pdf.project(&runtime.snapshot()?)?,
+                                &pdf.project_for_render(&runtime.snapshot()?)?,
                                 if let Some(code) = step["page_eval"].as_str() {
                                     runtime.eval(code)?.as_i64().ok_or_else(|| {
                                         anyhow::anyhow!("page expression must yield an integer")
