@@ -738,7 +738,8 @@ mod tests {
         let pdf = fixture();
         let tpl = &pdf.templates["AScomp"];
         assert!(tpl.fields.contains_key("Comp.Str"));
-        assert!(!tpl.fields.contains_key("Main.Only"));
+        assert!(pdf.fields.contains_key("A"));
+        assert!(!tpl.fields.contains_key("A"));
         assert_eq!(tpl.fields["Comp.Str"].widgets[0].page, 0);
 
         // Simulate two field entries sharing the same widget ObjectId.
