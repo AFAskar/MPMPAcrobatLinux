@@ -3377,4 +3377,100 @@ mod tests {
         assert_eq!(reopened.fields["RichNote"].value, json!("Hello"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn proxy_dispatch_preserves_inherited_and_overridden_methods() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+
+        let multi = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Multi"),
+        });
+        let w0 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "Parent" => multi,
+            "Rect" => vec![10.into(), 700.into(), 100.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        let w1 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "Parent" => multi,
+            "Rect" => vec![110.into(), 700.into(), 200.into(), 720.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(multi)
+            .unwrap()
+            .set("Kids", vec![w0.into(), w1.into()]);
+
+        let chk_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.A"),
+            "Rect" => vec![10.into(), 660.into(), 30.into(), 680.into()],
+            "P" => page, "F" => 4,
+        });
+        let chk_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Btn",
+            "T" => Object::string_literal("Checks.B"),
+            "Rect" => vec![40.into(), 660.into(), 60.into(), 680.into()],
+            "P" => page, "F" => 4,
+        });
+
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Annots",
+            vec![w0.into(), w1.into(), chk_a.into(), chk_b.into()],
+        );
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![multi.into(), chk_a.into(), chk_b.into()],
+        });
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form,
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mpmb-proxy-methods-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("proxy_methods.pdf");
+        doc.save(&src).unwrap();
+        let pdf = Arc::new(Pdf::open(&src).unwrap());
+        let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+
+        let res_str = rt
+            .eval(
+                r#"
+                Object.prototype.hideThis = function() { this.display = display.hidden; };
+                try {
+                  getField("Multi.1").hideThis();
+                } finally {
+                  delete Object.prototype.hideThis;
+                }
+                getField("Checks.A").checkThisBox = function() { this.value = "custom"; };
+                getField("Checks").checkThisBox(0, true);
+                JSON.stringify({
+                  multiFlags: getField("Multi")._widgets.map(function(w) { return w.flags; }),
+                  checkValues: [getField("Checks.A").value, getField("Checks.B").value]
+                });
+                "#,
+            )
+            .unwrap();
+        let res: Value = serde_json::from_str(res_str.as_str().unwrap()).unwrap();
+        assert_eq!(res["multiFlags"], json!([4, 6]));
+        assert_eq!(res["checkValues"], json!(["custom", "custom"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

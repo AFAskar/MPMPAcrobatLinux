@@ -513,6 +513,81 @@ pub fn build_synthetic_benchmark_pdf() -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn verify_real_pdf_fields(pdf: &Pdf, stage: &str) -> Result<()> {
+    for (field, expected) in [
+        ("PC Name", "Perf Benchmark"),
+        ("Str", "18"),
+        ("Str Mod", "4"),
+        ("Class and Levels", "Fighter"),
+        ("Character Level", "1"),
+        ("Proficiency Bonus", "2"),
+    ] {
+        let actual = pdf
+            .fields
+            .get(field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != expected {
+            bail!("reopened {stage} PDF field '{field}': got '{actual}', expected '{expected}'");
+        }
+    }
+    Ok(())
+}
+
+fn verify_synthetic_pdf_fields(pdf: &Pdf, stage: &str) -> Result<()> {
+    for (field, expected) in [
+        ("PC Name", "Synthetic Hero"),
+        ("Str", "18"),
+        ("Str Mod", "4"),
+        ("Character Level", "9"),
+        ("Proficiency Bonus", "4"),
+    ] {
+        let actual = pdf
+            .fields
+            .get(field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != expected {
+            bail!(
+                "reopened synthetic {stage} PDF field '{field}': got '{actual}', expected '{expected}'"
+            );
+        }
+    }
+    for idx in 0..120 {
+        let group = if idx < 40 {
+            "P1.Skill"
+        } else if idx < 80 {
+            "P2.Spell"
+        } else {
+            "P3.Attack"
+        };
+        let field = format!("{group}.{idx:03}");
+        let expected = (8 + (idx % 5)).to_string();
+        let actual = pdf
+            .fields
+            .get(&field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != expected {
+            bail!(
+                "reopened synthetic {stage} PDF field '{field}': got '{actual}', expected '{expected}'"
+            );
+        }
+    }
+    for idx in 0..30 {
+        let field = format!("Summary.Group.{idx:02}");
+        let actual = pdf
+            .fields
+            .get(&field)
+            .and_then(|f| f.value.as_str())
+            .unwrap_or("");
+        if actual != "400" {
+            bail!("reopened synthetic {stage} PDF field '{field}': got '{actual}', expected '400'");
+        }
+    }
+    Ok(())
+}
+
 fn run_real_iteration(
     pdf_path: &Path,
     expected_sha256: &str,
@@ -603,6 +678,8 @@ fn run_real_iteration(
     if !projected.starts_with(b"%PDF-") {
         bail!("projected output is not a valid PDF");
     }
+    let projected_pdf = Pdf::open_bytes(pdf_path.to_path_buf(), &projected)?;
+    verify_real_pdf_fields(&projected_pdf, "projected")?;
 
     let render_ns = if skip_render {
         0u64
@@ -630,23 +707,7 @@ fn run_real_iteration(
         bail!("saved PDF unexpectedly small ({} bytes)", meta.len());
     }
     let reopened = Pdf::open(&save_path)?;
-    for (field, expected) in [
-        ("PC Name", "Perf Benchmark"),
-        ("Str", "18"),
-        ("Str Mod", "4"),
-        ("Class and Levels", "Fighter"),
-        ("Character Level", "1"),
-        ("Proficiency Bonus", "2"),
-    ] {
-        let actual = reopened
-            .fields
-            .get(field)
-            .and_then(|f| f.value.as_str())
-            .unwrap_or("");
-        if actual != expected {
-            bail!("reopened saved PDF field '{field}': got '{actual}', expected '{expected}'");
-        }
-    }
+    verify_real_pdf_fields(&reopened, "saved")?;
     let _ = std::fs::remove_file(&save_path);
 
     let interactive_loop = timings["edit_calculate"]
@@ -746,6 +807,8 @@ fn run_synthetic_iteration(
     if !projected.starts_with(b"%PDF-") {
         bail!("projected synthetic output is not a valid PDF");
     }
+    let projected_pdf = Pdf::open_bytes(pdf_path.to_path_buf(), &projected)?;
+    verify_synthetic_pdf_fields(&projected_pdf, "projected")?;
 
     let render_ns = if skip_render {
         0u64
@@ -769,56 +832,7 @@ fn run_synthetic_iteration(
     pdf.save_new(&save_state, &save_path)?;
     timings.insert("save_pdf".to_owned(), ns_since(t0));
     let reopened = Pdf::open(&save_path)?;
-    for (field, expected) in [
-        ("PC Name", "Synthetic Hero"),
-        ("Str", "18"),
-        ("Str Mod", "4"),
-        ("Character Level", "9"),
-        ("Proficiency Bonus", "4"),
-    ] {
-        let actual = reopened
-            .fields
-            .get(field)
-            .and_then(|f| f.value.as_str())
-            .unwrap_or("");
-        if actual != expected {
-            bail!(
-                "reopened synthetic saved PDF field '{field}': got '{actual}', expected '{expected}'"
-            );
-        }
-    }
-    for idx in 0..120 {
-        let group = if idx < 40 {
-            "P1.Skill"
-        } else if idx < 80 {
-            "P2.Spell"
-        } else {
-            "P3.Attack"
-        };
-        let field = format!("{group}.{idx:03}");
-        let expected = (8 + (idx % 5)).to_string();
-        let actual = reopened
-            .fields
-            .get(&field)
-            .and_then(|f| f.value.as_str())
-            .unwrap_or("");
-        if actual != expected {
-            bail!(
-                "reopened synthetic saved PDF field '{field}': got '{actual}', expected '{expected}'"
-            );
-        }
-    }
-    for idx in 0..30 {
-        let field = format!("Summary.Group.{idx:02}");
-        let actual = reopened
-            .fields
-            .get(&field)
-            .and_then(|f| f.value.as_str())
-            .unwrap_or("");
-        if actual != "400" {
-            bail!("reopened synthetic saved PDF field '{field}': got '{actual}', expected '400'");
-        }
-    }
+    verify_synthetic_pdf_fields(&reopened, "saved")?;
     let _ = std::fs::remove_file(&save_path);
 
     let interactive_loop = timings["edit_calculate"]
