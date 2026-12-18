@@ -949,8 +949,10 @@ impl Runtime {
     }
     pub fn snapshot(&self) -> Result<Value> {
         self.engine.run_gc();
+        // Keep the pre-snapshot collection for cycles left by deleted fields.
+        // The serialized result is an owned string. Avoid another full collection
+        // immediately after building it.
         let s: String = self.raw("__host.snapshot()")?;
-        self.engine.run_gc();
         Ok(serde_json::from_str(&s)?)
     }
     pub fn diagnostics(&self) -> Result<Value> {
@@ -1732,9 +1734,20 @@ mod tests {
     }
     #[test]
     fn repeated_template_spawn_delete_and_snapshot_reclaims_js_memory() {
-        let engine = Engine::new().unwrap();
-        engine.set_memory_limit(16 * 1024 * 1024);
-        let context = Context::full(&engine).unwrap();
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let bytes = build_minimal_pdf_with_script(None);
+        let pdf = Arc::new(Pdf::open_bytes(PathBuf::from("test.pdf"), &bytes).unwrap());
+        let rt = Runtime::new_with_capabilities(
+            &pdf,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            HostCapabilities::server_restricted(),
+        )
+        .unwrap();
         let mut tpl_fields = serde_json::Map::new();
         for i in 0..80 {
             tpl_fields.insert(
@@ -1755,44 +1768,40 @@ mod tests {
                 }),
             );
         }
-        let initial = json!({
-            "fields": {},
-            "order": [],
-            "info": {},
-            "bookmarks": {"children": []},
-            "pages": 1,
-            "templates": {"BigPage": {"fields": tpl_fields, "order": []}}
-        });
-        context.with(|ctx| {
-            ctx.globals().set("__initial", initial.to_string()).unwrap();
-            ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
-                .unwrap();
-            ctx.globals().remove("__initial").unwrap();
-        });
-        for round in 0..6 {
-            engine.run_gc();
-            let snap: String = context.with(|ctx| {
-                ctx.eval::<(), _>(
+        let tpl = json!({"fields": tpl_fields, "order": []});
+        rt.eval(&format!("__host.data.templates.BigPage = {tpl};"))
+            .unwrap();
+        rt.engine.set_memory_limit(LIMIT);
+
+        let run_rounds = |rt: &Runtime, rounds: usize, label: &str| {
+            for round in 0..rounds {
+                rt.eval(
                     "getTemplate('BigPage').spawn(1,true,false);getField('P1.BigPage.Slot.0').textColor=['RGB',1,0,0];",
                 )
                 .unwrap();
-                let s: String = ctx.eval("__host.snapshot()").unwrap();
-                ctx.eval::<(), _>("deletePages(1);").unwrap();
-                s
-            });
-            engine.run_gc();
-            let parsed: Value = serde_json::from_str(&snap).unwrap();
-            assert_eq!(
-                parsed["P1.BigPage.Slot.0"]["textColor"],
-                json!(["RGB", 1, 0, 0]),
-                "round {round}"
-            );
-            assert_eq!(
-                parsed["P1.BigPage.Slot.79"]["value"],
-                json!("val-79"),
-                "round {round}"
-            );
-        }
+                let parsed = rt.snapshot().unwrap();
+                rt.eval("deletePages(1);").unwrap();
+                assert_eq!(
+                    parsed["P1.BigPage.Slot.0"]["textColor"],
+                    json!(["RGB", 1, 0, 0]),
+                    "{label} round {round}"
+                );
+                assert_eq!(
+                    parsed["P1.BigPage.Slot.79"]["value"],
+                    json!("val-79"),
+                    "{label} round {round}"
+                );
+            }
+        };
+
+        run_rounds(&rt, 8, "normal");
+        // Keep most of the small heap live while creating and deleting pages.
+        rt.eval("globalThis.__pad = 'x'.repeat(10 * 1024 * 1024); void 0;")
+            .unwrap();
+        run_rounds(&rt, 12, "high-pressure");
+        rt.eval("globalThis.__pad = null;").unwrap();
+        let empty = rt.snapshot().unwrap();
+        assert!(empty.get("P1.BigPage.Slot.0").is_none());
     }
     #[test]
     fn persistable_non_value_mutations_increment_host_revision() {
