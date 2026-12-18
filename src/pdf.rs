@@ -1738,7 +1738,7 @@ mod projection_tests {
         let pages = doc.new_object_id();
         let page = doc.new_object_id();
 
-        let raw_page_content = b"q 0 0 0 rg 10 10 100 10 re f Q\n".repeat(40);
+        let raw_page_content = b"q 0 0 0 rg 10 100 100 20 re f Q\n".repeat(40);
         let raw_content_id = doc.add_object(Stream::new(dictionary! {}, raw_page_content.clone()));
 
         let flate_raw = b"q 0 1 0 rg 0 0 50 50 re f Q\n".repeat(40);
@@ -2002,18 +2002,25 @@ mod projection_tests {
     #[test]
     fn pdfium_renders_the_same_pixels_with_or_without_compression() {
         if !crate::render::resolve_pdfium_path().is_file()
-            && std::env::var_os("MPMB_PDFIUM").is_none()
+            && std::env::var("MPMB_PDFIUM")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
         {
             return;
         }
-        let renderer = crate::render::Renderer::new().unwrap();
         let fx = make_projection_fixture();
         let saved = fx.pdf.project(&fx.state).unwrap();
         let preview = fx.pdf.project_for_render(&fx.state).unwrap();
-        let (w, h, pixels) = renderer.render(&saved, 0, 612).unwrap();
-        let size = renderer.page_size.get();
-        let (rw, rh, rendered) = renderer.render(&preview, 0, 612).unwrap();
-        assert_eq!((w, h, size), (rw, rh, renderer.page_size.get()));
+        let render = |bytes: Vec<u8>| {
+            let renderer = crate::render::Renderer::new().unwrap();
+            let (w, h, pixels) = renderer.render(&bytes, 0, 612).unwrap();
+            ((w, h, renderer.page_size.get()), pixels)
+        };
+        let worker = std::thread::spawn(move || render(saved));
+        let (preview_size, rendered) = render(preview);
+        let (saved_size, pixels) = worker.join().unwrap();
+        assert_eq!(saved_size, preview_size);
         assert!(pixels.iter().any(|&v| v != 255));
         assert!(pixels == rendered, "PDFium rendered different pixels");
     }

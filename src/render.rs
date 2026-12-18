@@ -63,6 +63,8 @@ pub fn resolve_pdfium_path() -> PathBuf {
     )
 }
 type Handle = *mut c_void;
+// fpdfview.h requires mutually exclusive access to all PDFium calls, even
+// across separate documents. Use the same lock for rendering and library lifetime.
 static USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 #[repr(C)]
 struct Writer {
@@ -110,6 +112,7 @@ impl Renderer {
         }
     }
     pub fn print_copy(&self, bytes: &[u8], pages: &[i32]) -> Result<Vec<u8>> {
+        let _pdfium = USERS.lock().unwrap();
         unsafe {
             // Resolve all entry points before acquiring native handles so an
             // unavailable symbol cannot leak a document.
@@ -209,6 +212,7 @@ impl Renderer {
         width: usize,
         transparent: bool,
     ) -> Result<(usize, usize, Vec<u8>)> {
+        let _pdfium = USERS.lock().unwrap();
         unsafe {
             macro_rules! call { ($name:literal, $ty:ty $(,$a:expr)*) => { (self.lib.get::<$ty>(concat!($name,"\0").as_bytes())?)($($a),*) }; }
             let doc = call!(
@@ -328,7 +332,9 @@ impl Renderer {
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
-        let mut users = USERS.lock().unwrap();
+        let mut users = USERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *users -= 1;
         if *users != 0 {
             return;
