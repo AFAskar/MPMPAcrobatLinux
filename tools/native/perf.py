@@ -172,15 +172,12 @@ def compare_reports(baseline: Any, candidate: Any) -> dict[str, Any]:
         if not skip_render and not has_render:
             raise ValueError(f"'{fixture}': skip_render is false but render_page phase is missing")
 
-        raw_order = b_rep.get("phase_order", [])
-        if any(
-            not isinstance(seq, list) or not all(isinstance(p, str) for p in seq)
-            for seq in (raw_order, c_rep.get("phase_order", []))
-        ):
-            raise ValueError(f"'{fixture}': phase_order must be a list of phase names")
-        order = [p for p in raw_order if p in b_phases]
-        if len(order) != len(b_phases) or len(set(order)) != len(b_phases):
-            order = list(b_phases.keys())
+        for report in (b_rep, c_rep):
+            order = report.get("phase_order", list(b_phases))
+            if (not isinstance(order, list) or not all(isinstance(p, str) for p in order)
+                    or len(order) != len(b_phases) or set(order) != set(b_phases)):
+                raise ValueError(f"'{fixture}': phase_order must list every phase exactly once")
+        order = b_rep.get("phase_order", list(b_phases))
 
         rows: list[dict[str, Any]] = []
         for phase in order:
@@ -244,6 +241,17 @@ def format_comparison_table(diff: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def _output_path(path: Path) -> Path:
+    """Resolve existing parent aliases but leave the final symlink for lexists."""
+    path = path.absolute()
+    for parent in path.parents:
+        if os.path.lexists(parent):
+            if not parent.is_dir():
+                raise NotADirectoryError(parent)
+            break
+    return path.resolve() if path.name == ".." else path.parent.resolve() / path.name
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if args.iterations < 1:
         raise ValueError(f"--iterations must be >= 1, got {args.iterations}")
@@ -260,15 +268,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if len(fixtures) != len(set(fixtures)):
         raise ValueError(f"duplicate --fixture selection: {fixtures}")
 
-    # Resolve caller-supplied paths against caller's CWD without following symlinks.
-    save_baseline = Path(os.path.abspath(args.save_baseline)) if args.save_baseline is not None else None
+    fixture_pdfs = {f: resolve_fixture_pdf(f) for f in fixtures if f != "synthetic"}
+    save_baseline = _output_path(args.save_baseline) if args.save_baseline is not None else None
     if save_baseline is not None and os.path.lexists(save_baseline):
         raise FileExistsError(f"--save-baseline already exists: {save_baseline}")
 
+    scratch = ROOT / "output" / "testing"
+    out_dir = _output_path(args.out_dir if args.out_dir is not None else scratch)
+    if save_baseline is not None and any(
+        directory.is_relative_to(save_baseline) for directory in (out_dir, scratch.resolve())
+    ):
+        raise FileExistsError(f"--save-baseline collides with a run directory: {save_baseline}")
     if args.out_dir is not None:
-        out_dir = Path(os.path.abspath(args.out_dir))
-        if save_baseline == out_dir:
-            raise FileExistsError(f"--save-baseline collides with --out-dir: {out_dir}")
         if os.path.lexists(out_dir) and (out_dir.is_symlink() or not out_dir.is_dir()):
             raise FileExistsError(f"--out-dir is not a directory: {out_dir}")
         for target in (
@@ -278,16 +289,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         ):
             if os.path.lexists(target):
                 raise FileExistsError(f"target output already exists: {target}")
-            if save_baseline is not None and save_baseline == target:
+            if save_baseline is not None and save_baseline.is_relative_to(target):
                 raise FileExistsError(f"--save-baseline collides with run output: {target}")
         out_dir.mkdir(parents=True, exist_ok=True)
     else:
-        base_dir = ROOT / "output" / "testing"
-        base_dir.mkdir(parents=True, exist_ok=True)
-        out_dir = Path(tempfile.mkdtemp(prefix="perf-", dir=base_dir)).resolve()
-
-    # Resolve every fixture before running any of them, so a missing PDF fails fast.
-    fixture_pdfs = {f: resolve_fixture_pdf(f) for f in fixtures if f != "synthetic"}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(tempfile.mkdtemp(prefix="perf-", dir=out_dir))
 
     cases: dict[str, Any] = {}
     for fixture in fixtures:

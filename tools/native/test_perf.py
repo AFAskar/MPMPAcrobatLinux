@@ -142,8 +142,9 @@ class PerfTests(unittest.TestCase):
         for raw in bad_payloads[:-1]:
             with self.assertRaises(ValueError):
                 perf.compare_reports(json.loads(raw), valid)
-        for order in (False, 42, [[]], "total_workflow"):
+        for order in (None, False, 42, [[]], "total_workflow", [], ["bogus"], ["total_workflow"] * 2):
             invalid = dict(valid, phase_order=order)
+            bad_payloads.append(json.dumps(invalid))
             with self.assertRaises(ValueError):
                 perf.compare_reports(invalid, valid)
             with self.assertRaises(ValueError):
@@ -280,6 +281,27 @@ class PerfTests(unittest.TestCase):
                 with mock.patch("perf.resolve_fixture_pdf", side_effect=FileNotFoundError):
                     with self.assertRaises(FileNotFoundError):
                         perf.main(args + ["--fixture", "synthetic", "--fixture", "2014"])
+                self.assertFalse(fresh.exists())
+                with mock.patch("perf.ROOT", t / "default"):
+                    with self.assertRaises(FileExistsError):
+                        perf.main(args[:3] + ["--save-baseline", str(t / "default/output")])
+                    with mock.patch("perf.resolve_fixture_pdf", side_effect=ValueError):
+                        with self.assertRaises(ValueError):
+                            perf.main(args[:3] + ["--fixture", "2014"])
+                    self.assertFalse((t / "default").exists())
+                with self.assertRaises(FileExistsError):
+                    perf.main(args[:3] + ["--out-dir", str(fresh / "run"), "--save-baseline", str(fresh)])
+                with self.assertRaises(NotADirectoryError):
+                    perf.main(args + ["--save-baseline", str(fake_bin / "baseline")])
+                for name in ("summary.json", "synthetic.json", "synthetic.log"):
+                    with self.assertRaises(FileExistsError):
+                        perf.main(args + ["--save-baseline", str(fresh / name / "baseline")])
+                if hasattr(os, "symlink"):
+                    alias = t / "alias"
+                    alias.symlink_to(t, target_is_directory=True)
+                    with self.assertRaises(FileExistsError):
+                        perf.main(args + ["--save-baseline", str(alias / fresh.name / "summary.json")])
+                self.assertFalse(fresh.exists())
                 run_mock.assert_not_called()
 
             # Invalid numeric flags, duplicate fixture, and directory binary
