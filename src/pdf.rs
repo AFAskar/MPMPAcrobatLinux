@@ -2899,6 +2899,43 @@ mod action_tests {
     }
 
     #[test]
+    fn separate_widgets_use_first_kid_for_field_style() {
+        let mut doc = Document::new();
+        let first = doc.add_object(dictionary! {
+            "Subtype" => "Widget", "Rect" => vec![0.into(),0.into(),20.into(),10.into()],
+            "DA" => Object::string_literal("/HeBo 9 Tf 1 0 0 rg"), "Q" => 2,
+            "MK" => dictionary!{"BG"=>vec![0.into()], "BC"=>vec![1.into()]},
+        });
+        let second = doc.add_object(dictionary! {
+            "Subtype" => "Widget", "Rect" => vec![0.into(),0.into(),20.into(),10.into()],
+            "DA" => Object::string_literal("/Helv 10 Tf 0 g"), "Q" => 1,
+            "MK" => dictionary!{"BG"=>vec![1.into()], "BC"=>vec![0.into()]},
+        });
+        let parent = doc.add_object(dictionary! {
+            "T"=>Object::string_literal("Name"), "FT"=>"Tx",
+            "DA"=>Object::string_literal("/Helv 12 Tf 0 g"), "Q"=>0,
+            "Kids"=>vec![first.into(),second.into()],
+        });
+        let mut fields = BTreeMap::new();
+        walk(
+            &doc,
+            &parent.into(),
+            "",
+            &Dictionary::new(),
+            &BTreeMap::new(),
+            &mut fields,
+        )
+        .unwrap();
+        let f = &fields["Name"];
+        assert_eq!(f.widgets.len(), 2);
+        assert_eq!(f.text_font, "Helvetica-Bold");
+        assert_eq!(f.text_size, 9.0);
+        assert_eq!(f.alignment, 2);
+        assert_eq!(f.fill_color, json!(["G", 0.0]));
+        assert_eq!(f.stroke_color, json!(["G", 1.0]));
+    }
+
+    #[test]
     fn bookmarks_resolve_destination_pages_via_page_index() {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
@@ -2912,26 +2949,31 @@ mod action_tests {
                 "Count" => 2,
             }),
         );
-        let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
-        doc.trailer.set("Root", root);
-        let b1 = doc.add_object(dictionary! {
+        let missing = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Missing"),
+            "Dest" => vec![Object::Reference((999, 0)), "Fit".into()],
+        });
+        let child = doc.add_object(dictionary! {
             "Title" => Object::string_literal("Second"),
-            "Dest" => vec![Object::Reference(p1), Object::Name(b"Fit".to_vec())],
+            "A" => dictionary! {"S"=>"GoTo", "D"=>vec![p1.into(), "Fit".into()]},
+            "Next" => missing,
         });
-        let b0 = doc.add_object(dictionary! {
+        let first = doc.add_object(dictionary! {
             "Title" => Object::string_literal("First"),
-            "Dest" => vec![Object::Reference(p0), Object::Name(b"Fit".to_vec())],
-            "Next" => Object::Reference(b1),
+            "Dest" => vec![p0.into(), "Fit".into()],
+            "First" => child,
         });
-        let page_index: HashMap<ObjectId, usize> = doc
-            .get_pages()
-            .into_values()
-            .enumerate()
-            .map(|(i, id)| (id, i))
-            .collect();
-        let items = bookmarks(&doc, Some(&Object::Reference(b0)), 0, &page_index).unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["destinationPage"], json!(0));
-        assert_eq!(items[1]["destinationPage"], json!(1));
+        let root = doc.add_object(dictionary! {
+            "Type"=>"Catalog","Pages"=>pages_id,
+            "AcroForm"=>dictionary! {"Fields"=>Vec::<Object>::new()},
+            "Outlines"=>dictionary! {"First"=>first},
+        });
+        doc.trailer.set("Root", root);
+        let pdf = Pdf::from_document("bookmarks.pdf".into(), doc, false).unwrap();
+        let parent = &pdf.bookmarks["children"][0];
+        assert_eq!(parent["destinationPage"], json!(0));
+        assert_eq!(parent["children"][0]["destinationPage"], json!(1));
+        assert_eq!(parent["children"][1]["name"], "Missing");
+        assert!(parent["children"][1].get("destinationPage").is_none());
     }
 }
