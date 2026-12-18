@@ -310,8 +310,8 @@ fn verify_reopened_appearances(pdf: &Pdf, expected: &[(&str, &str)]) -> Result<(
     for (field, want) in expected {
         let got = widget_appearance_text(pdf, field)
             .with_context(|| format!("read /AP /N for '{field}'"))?;
-        if !got.contains(want) {
-            bail!("reopened PDF /AP /N for '{field}': got '{got}', expected to contain '{want}'");
+        if got.trim() != *want {
+            bail!("reopened PDF /AP /N for '{field}': got '{got}', expected '{want}'");
         }
     }
     Ok(())
@@ -968,6 +968,7 @@ mod tests {
         pdf.save_new(&state, &saved_path).unwrap();
         let reopened = Pdf::open(&saved_path).unwrap();
         verify_reopened_appearances(&reopened, &SYNTHETIC_FORMATTED).unwrap();
+        assert!(verify_reopened_appearances(&reopened, &[("P3.Attack.084", "+1")]).is_err());
         assert!(verify_reopened_appearances(&reopened, &[("Str Mod", "+99")]).is_err());
     }
 
