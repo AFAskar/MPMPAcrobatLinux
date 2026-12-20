@@ -18,15 +18,25 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY_NAME = "mpmb-reader.exe" if sys.platform == "win32" else "mpmb-reader"
+SCHEMA_VERSION = 1
+U64_MAX = (1 << 64) - 1
+PHASES = (
+    "pdf_open", "runtime_init", "startup_advance", "edit_simple", "edit_calculate",
+    "ready", "snapshot", "project", "render_page", "save_pdf", "total_workflow",
+)
 
 
 def _non_negative_pct(value: str) -> Fraction:
+    s = value.strip()
+    if not s or len(s) > 32:
+        raise argparse.ArgumentTypeError(f"threshold out of bounds: {value!r}")
     try:
-        dec = Decimal(value)
+        dec = Decimal(s)
     except InvalidOperation as exc:
         raise argparse.ArgumentTypeError(f"expected finite number, got {value!r}") from exc
-    if not dec.is_finite() or dec < 0:
-        raise argparse.ArgumentTypeError(f"expected finite non-negative number, got {value!r}")
+    exp = dec.as_tuple().exponent
+    if not isinstance(exp, int) or dec < 0 or not (-12 <= exp <= 9) or dec > Decimal("1e9"):
+        raise argparse.ArgumentTypeError(f"threshold out of bounds: {value!r}")
     return Fraction(dec)
 
 
@@ -36,27 +46,40 @@ def _is_strict_int(value: Any) -> bool:
 
 def _write_new(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as fh:
-        fh.write(text)
+    fh = path.open("x", encoding="utf-8")
+    try:
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
 
 
-def resolve_fixture_pdf(fixture: str, root: Path = ROOT) -> Path:
-    fixtures_path = root / "docs" / "fixtures.json"
+def resolve_fixture(fixture: str, root: Path | None = None) -> tuple[Path, str]:
+    base = ROOT if root is None else root
+    fixtures_path = base / "docs" / "fixtures.json"
     entries = json.loads(fixtures_path.read_text(encoding="utf-8"))
     match = next((item for item in entries if f"_{fixture}_" in item["file"]), None)
     if match is None:
         raise ValueError(f"unknown fixture '{fixture}' in {fixtures_path}")
-    pdf_path = root / "Testing" / match["file"]
+    pdf_path = base / "Testing" / match["file"]
     if not pdf_path.exists():
         raise FileNotFoundError(
             f"fixture PDF not found at {pdf_path}; paid MPMB PDFs stay local (use --fixture synthetic)"
         )
+    expected_sha = match.get("sha256")
+    if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+        raise ValueError(f"invalid sha256 in {fixtures_path} for '{fixture}'")
+    expected_sha = expected_sha.lower()
     actual_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
-    if actual_sha != match["sha256"]:
-        raise ValueError(
-            f"fixture sha256 mismatch for {pdf_path}: got {actual_sha}, expected {match['sha256']}"
-        )
-    return pdf_path
+    if actual_sha != expected_sha:
+        raise ValueError(f"fixture sha256 mismatch for {pdf_path}: got {actual_sha}, expected {expected_sha}")
+    return pdf_path, expected_sha
 
 
 def _extract_case_pairs(
@@ -66,6 +89,9 @@ def _extract_case_pairs(
         raise ValueError("benchmark report root must be a JSON object")
     b_multi = isinstance(baseline.get("cases"), dict)
     c_multi = isinstance(candidate.get("cases"), dict)
+    for role, rep, multi in (("baseline", baseline, b_multi), ("candidate", candidate, c_multi)):
+        if multi and (not _is_strict_int(rep.get("schema_version")) or rep["schema_version"] != SCHEMA_VERSION):
+            raise ValueError(f"{role} wrapper has unsupported schema_version {rep.get('schema_version')!r}")
     if not b_multi and not c_multi and "phases" in baseline and "phases" in candidate:
         label = str(baseline.get("fixture_label") or candidate.get("fixture_label") or "default")
         return [(label, baseline, candidate)]
@@ -96,93 +122,84 @@ def _extract_case_pairs(
     return pairs
 
 
-def _median_ns(entry: Any, iterations: int, ctx: str) -> Fraction:
-    if not isinstance(entry, dict):
-        raise ValueError(f"{ctx}: phase entry must be a JSON object")
-    samples = entry.get("samples_ns")
-    if not isinstance(samples, list) or len(samples) != iterations:
-        raise ValueError(f"{ctx}: expected {iterations} samples_ns entries")
-    for s in samples:
-        if not _is_strict_int(s) or s < 0:
-            raise ValueError(f"{ctx}: invalid samples_ns value {s!r}")
+def _validate_case(fixture: str, report: dict[str, Any], role: str) -> dict[str, list[int]]:
+    if report.get("passed") is not True:
+        raise ValueError(f"{role} report for '{fixture}' did not pass: passed={report.get('passed')!r}")
+    sv = report.get("schema_version")
+    if not _is_strict_int(sv) or sv != SCHEMA_VERSION:
+        raise ValueError(f"{role} '{fixture}': unsupported schema_version {sv!r}")
+    for key in ("fixture_mode", "fixture_sha256"):
+        if not isinstance(report.get(key), str) or not report[key]:
+            raise ValueError(f"{role} '{fixture}': missing {key}")
+    iters = report.get("iterations")
+    if not _is_strict_int(iters) or iters < 1:
+        raise ValueError(f"{role} '{fixture}': invalid iterations {iters!r}")
+    for key in ("warmup", "field_count", "script_count", "calculation_count"):
+        if not _is_strict_int(report.get(key)) or report[key] < 0:
+            raise ValueError(f"{role} '{fixture}': invalid {key} {report.get(key)!r}")
+    skip_render = report.get("skip_render")
+    if not isinstance(skip_render, bool):
+        raise ValueError(f"{role} '{fixture}': invalid skip_render {skip_render!r}")
+
+    expected = tuple(p for p in PHASES if not (skip_render and p == "render_page"))
+    expected_set = set(expected)
+    phases = report.get("phases")
+    if not isinstance(phases, dict) or set(phases) != expected_set:
+        raise ValueError(f"{role} '{fixture}': phases must match schema {SCHEMA_VERSION} phases")
+    order = report.get("phase_order", list(phases))
+    if (
+        not isinstance(order, list)
+        or not all(isinstance(p, str) for p in order)
+        or len(order) != len(expected)
+        or set(order) != expected_set
+    ):
+        raise ValueError(f"{role} '{fixture}': phase_order must list every phase exactly once")
+
+    samples_by_phase: dict[str, list[int]] = {}
+    for phase in expected:
+        entry = phases[phase]
+        if not isinstance(entry, dict):
+            raise ValueError(f"{role} '{fixture}' '{phase}': phase entry must be a JSON object")
+        samples = entry.get("samples_ns")
+        if not isinstance(samples, list) or len(samples) != iters or any(
+            not _is_strict_int(s) or s < 0 or s > U64_MAX for s in samples
+        ):
+            raise ValueError(f"{role} '{fixture}' '{phase}': invalid samples_ns")
+        samples_by_phase[phase] = samples
+
+    components = [p for p in expected if p != "total_workflow"]
+    for idx, total in enumerate(samples_by_phase["total_workflow"]):
+        want = min(U64_MAX, sum(samples_by_phase[p][idx] for p in components))
+        if total != want:
+            raise ValueError(f"{role} '{fixture}': iteration {idx} total_workflow ({total}) != {want}")
+    return samples_by_phase
+
+
+def _median_ns(samples: list[int]) -> Fraction:
     ordered = sorted(samples)
-    mid = iterations // 2
-    if iterations % 2 == 1:
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
         return Fraction(ordered[mid])
     return Fraction(ordered[mid - 1] + ordered[mid], 2)
-
-
-def _require_same_str(fixture: str, base: dict[str, Any], cand: dict[str, Any], key: str) -> str:
-    bv, cv = base.get(key), cand.get(key)
-    if not isinstance(bv, str) or not bv or not isinstance(cv, str) or not cv:
-        raise ValueError(f"missing {key} for '{fixture}'")
-    if bv != cv:
-        raise ValueError(f"{key} mismatch for '{fixture}': {bv} != {cv}")
-    return bv
-
-
-def _require_same_int(
-    fixture: str, base: dict[str, Any], cand: dict[str, Any], key: str, minimum: int = 0
-) -> int:
-    bv, cv = base.get(key), cand.get(key)
-    if not _is_strict_int(bv) or not _is_strict_int(cv) or bv < minimum or cv < minimum:
-        raise ValueError(f"invalid {key} for '{fixture}': {bv!r} vs {cv!r}")
-    if bv != cv:
-        raise ValueError(f"{key} mismatch for '{fixture}': {bv} != {cv}")
-    return bv
-
-
-def _check_parity(fixture: str, base: dict[str, Any], cand: dict[str, Any]) -> tuple[int, bool]:
-    if base.get("passed") is not True or cand.get("passed") is not True:
-        raise ValueError(
-            f"cannot compare failed report for '{fixture}': "
-            f"baseline={base.get('passed')}, candidate={cand.get('passed')}"
-        )
-    _require_same_int(fixture, base, cand, "schema_version", minimum=1)
-    _require_same_str(fixture, base, cand, "fixture_mode")
-    _require_same_str(fixture, base, cand, "fixture_sha256")
-    iters = _require_same_int(fixture, base, cand, "iterations", minimum=1)
-    _require_same_int(fixture, base, cand, "warmup", minimum=0)
-    for count_key in ("field_count", "script_count", "calculation_count"):
-        _require_same_int(fixture, base, cand, count_key, minimum=0)
-
-    b_skip, c_skip = base.get("skip_render"), cand.get("skip_render")
-    if not isinstance(b_skip, bool) or not isinstance(c_skip, bool):
-        raise ValueError(f"invalid skip_render for '{fixture}': {b_skip!r} vs {c_skip!r}")
-    if b_skip != c_skip:
-        raise ValueError(f"skip_render mismatch for '{fixture}': {b_skip} != {c_skip}")
-    return iters, b_skip
 
 
 def compare_reports(baseline: Any, candidate: Any) -> dict[str, Any]:
     """Validate workload parity and compute per-phase median deltas."""
     fixtures: dict[str, list[dict[str, Any]]] = {}
     for fixture, b_rep, c_rep in _extract_case_pairs(baseline, candidate):
-        iters, skip_render = _check_parity(fixture, b_rep, c_rep)
-        b_phases, c_phases = b_rep.get("phases"), c_rep.get("phases")
-        if not isinstance(b_phases, dict) or not isinstance(c_phases, dict) or not b_phases:
-            raise ValueError(f"invalid or empty phases map for '{fixture}'")
-        if set(b_phases.keys()) != set(c_phases.keys()):
-            missing = sorted(set(b_phases) - set(c_phases))
-            extra = sorted(set(c_phases) - set(b_phases))
-            raise ValueError(f"phase set mismatch for '{fixture}': missing={missing}, extra={extra}")
-        has_render = "render_page" in b_phases
-        if skip_render and has_render:
-            raise ValueError(f"'{fixture}': skip_render is true but render_page phase is present")
-        if not skip_render and not has_render:
-            raise ValueError(f"'{fixture}': skip_render is false but render_page phase is missing")
-
-        for report in (b_rep, c_rep):
-            order = report.get("phase_order", list(b_phases))
-            if (not isinstance(order, list) or not all(isinstance(p, str) for p in order)
-                    or len(order) != len(b_phases) or set(order) != set(b_phases)):
-                raise ValueError(f"'{fixture}': phase_order must list every phase exactly once")
-        order = b_rep.get("phase_order", list(b_phases))
+        b_samples = _validate_case(fixture, b_rep, "baseline")
+        c_samples = _validate_case(fixture, c_rep, "candidate")
+        for key in (
+            "fixture_mode", "fixture_sha256", "iterations", "warmup",
+            "field_count", "script_count", "calculation_count", "skip_render",
+        ):
+            if b_rep[key] != c_rep[key]:
+                raise ValueError(f"{key} mismatch for '{fixture}': {b_rep[key]!r} != {c_rep[key]!r}")
 
         rows: list[dict[str, Any]] = []
-        for phase in order:
-            b_ns = _median_ns(b_phases[phase], iters, f"baseline '{fixture}' '{phase}'")
-            c_ns = _median_ns(c_phases[phase], iters, f"candidate '{fixture}' '{phase}'")
+        for phase in b_rep.get("phase_order", list(b_rep["phases"])):
+            b_ns = _median_ns(b_samples[phase])
+            c_ns = _median_ns(c_samples[phase])
             if b_ns > 0:
                 delta_pct: float | None = float((c_ns - b_ns) * 100 / b_ns)
                 speedup: float | None = float(b_ns / c_ns) if c_ns > 0 else None
@@ -268,15 +285,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     if len(fixtures) != len(set(fixtures)):
         raise ValueError(f"duplicate --fixture selection: {fixtures}")
 
-    fixture_pdfs = {f: resolve_fixture_pdf(f) for f in fixtures if f != "synthetic"}
+    fixture_specs = {f: resolve_fixture(f) for f in fixtures if f != "synthetic"}
     save_baseline = _output_path(args.save_baseline) if args.save_baseline is not None else None
     if save_baseline is not None and os.path.lexists(save_baseline):
         raise FileExistsError(f"--save-baseline already exists: {save_baseline}")
 
     scratch = ROOT / "output" / "testing"
+    scratch_resolved = _output_path(scratch)
     out_dir = _output_path(args.out_dir if args.out_dir is not None else scratch)
     if save_baseline is not None and any(
-        directory.is_relative_to(save_baseline) for directory in (out_dir, scratch.resolve())
+        directory.is_relative_to(save_baseline) for directory in (out_dir, scratch_resolved)
     ):
         raise FileExistsError(f"--save-baseline collides with a run directory: {save_baseline}")
     if args.out_dir is not None:
@@ -295,36 +313,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         out_dir.mkdir(parents=True, exist_ok=True)
         out_dir = Path(tempfile.mkdtemp(prefix="perf-", dir=out_dir))
+    scratch.mkdir(parents=True, exist_ok=True)
 
     cases: dict[str, Any] = {}
     for fixture in fixtures:
         out_json = out_dir / f"{fixture}.json"
         log_path = out_dir / f"{fixture}.log"
-        cmd = [str(binary), "bench"]
-        if fixture == "synthetic":
-            cmd.append("--synthetic")
-        else:
-            cmd.append(str(fixture_pdfs[fixture]))
-        cmd.extend(
-            [
-                "--fixture-label",
-                fixture,
-                "--iterations",
-                str(args.iterations),
-                "--warmup",
-                str(args.warmup),
-                "--out",
-                str(out_json),
-            ]
-        )
-        if args.skip_render:
-            cmd.append("--skip-render")
-        with log_path.open("x", encoding="utf-8") as log_file:
-            proc = subprocess.run(cmd, cwd=ROOT, stdout=log_file, stderr=log_file, timeout=args.timeout)
+        with tempfile.TemporaryDirectory(prefix=f"bench-work-{fixture}-", dir=scratch) as child_work:
+            cmd = [str(binary), "bench"]
+            expected_sha: str | None = None
+            if fixture == "synthetic":
+                cmd.append("--synthetic")
+            else:
+                pdf_path, expected_sha = fixture_specs[fixture]
+                cmd.extend([str(pdf_path), "--expected-sha256", expected_sha])
+            cmd.extend([
+                "--work-dir", child_work, "--fixture-label", fixture,
+                "--iterations", str(args.iterations), "--warmup", str(args.warmup), "--out", str(out_json),
+            ])
+            if args.skip_render:
+                cmd.append("--skip-render")
+            with log_path.open("x", encoding="utf-8") as log_file:
+                proc = subprocess.run(cmd, cwd=ROOT, stdout=log_file, stderr=log_file, timeout=args.timeout)
         if proc.returncode != 0 or not out_json.exists():
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
             raise RuntimeError(f"bench failed for '{fixture}' (rc={proc.returncode}):\n{tail}")
-        cases[fixture] = json.loads(out_json.read_text(encoding="utf-8"))
+        case = json.loads(out_json.read_text(encoding="utf-8"))
+        _validate_case(fixture, case, "run")
+        if (
+            case["iterations"] != args.iterations
+            or case["skip_render"] != args.skip_render
+            or case["warmup"] != args.warmup
+        ):
+            raise ValueError(f"bench report metadata mismatch for '{fixture}'")
+        if expected_sha is not None and case["fixture_sha256"] != expected_sha:
+            raise ValueError(f"bench report sha256 mismatch for '{fixture}': {case['fixture_sha256']} != {expected_sha}")
+        cases[fixture] = case
 
     summary = {"schema_version": 1, "timestamp_ns": time.time_ns(), "cases": cases}
     summary_text = json.dumps(summary, indent=2, allow_nan=False)
