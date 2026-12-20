@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Ordered phase names emitted by `bench`.
-/// Note: `save_pdf` calls `Pdf::save_new`, which runs an internal `project`,
+/// Note: both `edit_simple` (`PC Name`) and `edit_calculate` (`Str`) invoke `user_edit`
+/// and may trigger full document recalculation; phase keys are kept stable for reporting.
+/// Also note: `save_pdf` calls `Pdf::save_new`, which runs an internal `project`,
 /// so do not double-count `project` when interpreting `save_pdf` or `total_workflow`.
 const ALL_PHASES: &[&str] = &[
     "pdf_open",
@@ -77,6 +79,8 @@ struct BenchConfig {
     skip_render: bool,
     out: Option<PathBuf>,
     fixture_label: Option<String>,
+    work_dir: Option<PathBuf>,
+    expected_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +141,18 @@ impl Drop for RemoveOnDrop {
 }
 
 fn bench_capabilities() -> HostCapabilities {
-    HostCapabilities::server_restricted()
+    HostCapabilities::server_restricted().with_dialog_trace(false)
+}
+
+fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
+    *i += 1;
+    let v = args
+        .get(*i)
+        .with_context(|| format!("{flag} requires a value"))?;
+    if v.is_empty() || v.starts_with('-') {
+        bail!("{flag} requires a value (got '{v}'; use './{v}' for a path starting with '-')");
+    }
+    Ok(v)
 }
 
 fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
@@ -149,6 +164,8 @@ fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
         skip_render: false,
         out: None,
         fixture_label: None,
+        work_dir: None,
+        expected_sha256: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -159,20 +176,23 @@ fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
                      Usage:\n  \
                        mpmb-reader bench [<sheet.pdf> | --synthetic] [options]\n\
                      Options:\n  \
-                       --iterations <N>        Measured iterations (default: 3)\n  \
-                       --warmup <N>            Warmup iterations (default: 1)\n  \
-                       --skip-render           Skip PDFium page render phase\n  \
-                       --out <PATH>            Write JSON report to PATH (create-only)\n  \
-                       --fixture-label <NAME>  Override fixture label in JSON report"
+                       --iterations <N>           Measured iterations (default: 3)\n  \
+                       --warmup <N>               Warmup iterations (default: 1)\n  \
+                       --skip-render              Skip PDFium page render phase\n  \
+                       --out <PATH>               Write JSON report to PATH (create-only)\n  \
+                       --fixture-label <NAME>     Override fixture label in JSON report\n  \
+                       --work-dir <DIR>           Parent directory for nested scratch subdir\n  \
+                       --expected-sha256 <HEX>    Verify input fixture SHA-256 before timing\n\
+                     Notes:\n  \
+                       Both edit_simple and edit_calculate call user_edit and may recalculate.\n  \
+                       Pass ./-name for paths starting with '-', and ./bench to open a file named 'bench'."
                 );
                 return Ok(None);
             }
             "--synthetic" => cfg.synthetic = true,
             "--skip-render" => cfg.skip_render = true,
             "--iterations" => {
-                i += 1;
-                let v = args.get(i).context("--iterations requires a value")?;
-                cfg.iterations = v
+                cfg.iterations = take_value(args, &mut i, "--iterations")?
                     .parse()
                     .context("--iterations must be a positive integer")?;
                 if cfg.iterations == 0 {
@@ -180,23 +200,23 @@ fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
                 }
             }
             "--warmup" => {
-                i += 1;
-                let v = args.get(i).context("--warmup requires a value")?;
-                cfg.warmup = v
+                cfg.warmup = take_value(args, &mut i, "--warmup")?
                     .parse()
                     .context("--warmup must be a non-negative integer")?;
             }
-            "--out" => {
-                i += 1;
-                cfg.out = Some(PathBuf::from(args.get(i).context("--out requires a path")?));
-            }
+            "--out" => cfg.out = Some(PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--fixture-label" => {
-                i += 1;
-                cfg.fixture_label = Some(
-                    args.get(i)
-                        .context("--fixture-label requires a value")?
-                        .clone(),
-                );
+                cfg.fixture_label = Some(take_value(args, &mut i, "--fixture-label")?.to_owned());
+            }
+            "--work-dir" => {
+                cfg.work_dir = Some(PathBuf::from(take_value(args, &mut i, "--work-dir")?))
+            }
+            "--expected-sha256" => {
+                let hex = take_value(args, &mut i, "--expected-sha256")?;
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("--expected-sha256 must be a 64-character hex SHA-256 digest");
+                }
+                cfg.expected_sha256 = Some(hex.to_ascii_lowercase());
             }
             arg if arg.starts_with('-') => bail!("unknown bench option: {arg}"),
             path => {
@@ -724,6 +744,19 @@ fn run_iteration(
     if matches!(mode, Mode::Synthetic) {
         verify_synthetic_grid("reopened PDF", read_reopened)?;
         verify_reopened_appearances(&reopened, &SYNTHETIC_FORMATTED)?;
+    } else {
+        // Untimed post-check: prove `Str Mod` actually recalculates on a live edit
+        // (even if the input fixture already had Str=18 / Str Mod=4), while keeping
+        // all timed phases and the saved 18/4 PDF untouched.
+        runtime.user_edit("Str", &json!("16"))?;
+        runtime.ready()?;
+        let verify_state = runtime.snapshot()?;
+        assert_no_runtime_errors(&runtime)?;
+        check_expected_fields(
+            "real recalculation check",
+            &[("Str", "16".to_owned()), ("Str Mod", "3".to_owned())],
+            |f| snapshot_field_key(&verify_state, f, "value"),
+        )?;
     }
 
     let total: u64 = timings.values().copied().fold(0u64, u64::saturating_add);
@@ -766,25 +799,17 @@ pub fn main(args: Vec<String>) -> Result<()> {
         }
     }
 
-    let work_dir = TempDir::create_in(Path::new("output/testing"), "bench")?;
-    if cfg.out.as_ref().is_some_and(|out| out.is_dir()) {
-        bail!("--out must be a new file outside the benchmark directory hierarchy");
-    }
-    let staged_pdf = work_dir.path().join("input.pdf");
-    let (mode, display_path, fixture_label, fixture_sha256) = if cfg.synthetic {
-        let bytes = build_synthetic_pdf()?;
-        std::fs::write(&staged_pdf, &bytes)?;
+    let (mode, display_path, fixture_label, bytes) = if cfg.synthetic {
         (
             Mode::Synthetic,
             PathBuf::from("synthetic"),
             cfg.fixture_label.unwrap_or_else(|| "synthetic".to_owned()),
-            sha256_hex(&bytes),
+            build_synthetic_pdf()?,
         )
     } else {
         let src = cfg.pdf_path.as_ref().unwrap();
         let bytes =
             std::fs::read(src).with_context(|| format!("read benchmark PDF {}", src.display()))?;
-        std::fs::write(&staged_pdf, &bytes)?;
         let default_label = src
             .file_name()
             .and_then(|n| n.to_str())
@@ -794,9 +819,30 @@ pub fn main(args: Vec<String>) -> Result<()> {
             Mode::Real,
             src.clone(),
             cfg.fixture_label.unwrap_or(default_label),
-            sha256_hex(&bytes),
+            bytes,
         )
     };
+    let fixture_sha256 = sha256_hex(&bytes);
+    if let Some(expected) = &cfg.expected_sha256 {
+        if fixture_sha256 != *expected {
+            bail!(
+                "fixture {} sha256 mismatch: got {fixture_sha256}, expected {expected}",
+                display_path.display()
+            );
+        }
+    }
+
+    let work_parent = cfg
+        .work_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new("output/testing"));
+    let work_dir = TempDir::create_in(work_parent, "bench")?;
+    if cfg.out.as_ref().is_some_and(|out| out.is_dir()) {
+        bail!("--out must be a new file outside the benchmark directory hierarchy");
+    }
+    let staged_pdf = work_dir.path().join("input.pdf");
+    std::fs::write(&staged_pdf, &bytes)?;
+    drop(bytes);
 
     let renderer = if cfg.skip_render {
         None
@@ -894,16 +940,26 @@ mod tests {
     #[test]
     fn parse_args_validates_inputs() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        assert!(parse_args(&s(&[])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "a.pdf"])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "--iterations", "0"])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "--iterations", "-1"])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "--warmup", "-1"])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "--out"])).is_err());
-        assert!(parse_args(&s(&["--synthetic", "--unknown"])).is_err());
-        assert!(parse_args(&s(&["a.pdf", "b.pdf"])).is_err());
+        for bad in [
+            &[][..],
+            &["--synthetic", "a.pdf"],
+            &["--synthetic", "--iterations", "0"],
+            &["--synthetic", "--iterations", "-1"],
+            &["--synthetic", "--warmup", "-1"],
+            &["--synthetic", "--out"],
+            &["--synthetic", "--out", "--skip-render"],
+            &["--synthetic", "--out", ""],
+            &["--synthetic", "--fixture-label", "-x"],
+            &["--synthetic", "--work-dir", "--out"],
+            &["--synthetic", "--expected-sha256", "not-a-sha"],
+            &["--synthetic", "--unknown"],
+            &["a.pdf", "b.pdf"],
+        ] {
+            assert!(parse_args(&s(bad)).is_err(), "expected err for {bad:?}");
+        }
         assert!(parse_args(&s(&["-h"])).unwrap().is_none());
 
+        let sha = "A".repeat(64);
         let cfg = parse_args(&s(&[
             "--synthetic",
             "--iterations",
@@ -912,13 +968,25 @@ mod tests {
             "0",
             "--skip-render",
             "--out",
-            "r.json",
+            "./-r.json",
+            "--fixture-label",
+            "./-lbl",
+            "--work-dir",
+            "./-work",
+            "--expected-sha256",
+            &sha,
         ]))
         .unwrap()
         .unwrap();
         assert!(cfg.synthetic && cfg.skip_render);
         assert_eq!((cfg.iterations, cfg.warmup), (2, 0));
-        assert_eq!(cfg.out, Some(PathBuf::from("r.json")));
+        assert_eq!(cfg.out, Some(PathBuf::from("./-r.json")));
+        assert_eq!(cfg.fixture_label.as_deref(), Some("./-lbl"));
+        assert_eq!(cfg.work_dir, Some(PathBuf::from("./-work")));
+        assert_eq!(
+            cfg.expected_sha256.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
     }
 
     #[test]
@@ -950,6 +1018,7 @@ mod tests {
             .sum();
         assert_eq!(timings["total_workflow"], component_sum);
         assert!(component_sum > 0);
+        run_iteration(Mode::Real, &pdf_path, &pdf_path, dir.path(), 1, None).unwrap();
     }
 
     #[test]
@@ -1015,9 +1084,12 @@ mod tests {
 
     #[test]
     fn bench_capabilities_disable_host_fs_and_dialogs() {
+        assert!(HostCapabilities::desktop().allow_dialog_trace);
+        assert!(HostCapabilities::server_restricted().allow_dialog_trace);
         let caps = bench_capabilities();
         assert!(!caps.allow_host_fs);
         assert!(!caps.allow_native_dialogs);
+        assert!(!caps.allow_dialog_trace);
         assert!(caps.script_timeout.is_some());
     }
 

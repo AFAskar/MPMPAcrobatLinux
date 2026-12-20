@@ -34,6 +34,7 @@ pub trait InteractionHandler: Send + Sync {
 pub struct HostCapabilities {
     pub allow_host_fs: bool,
     pub allow_native_dialogs: bool,
+    pub allow_dialog_trace: bool,
     pub script_timeout: Option<Duration>,
 }
 
@@ -60,6 +61,7 @@ impl HostCapabilities {
         Self {
             allow_host_fs: true,
             allow_native_dialogs: true,
+            allow_dialog_trace: true,
             script_timeout: None,
         }
     }
@@ -68,8 +70,14 @@ impl HostCapabilities {
         Self {
             allow_host_fs: false,
             allow_native_dialogs: false,
+            allow_dialog_trace: true,
             script_timeout: Some(DEFAULT_SERVER_SCRIPT_TIMEOUT),
         }
+    }
+
+    pub const fn with_dialog_trace(mut self, allow_dialog_trace: bool) -> Self {
+        self.allow_dialog_trace = allow_dialog_trace;
+        self
     }
 
     #[cfg(test)]
@@ -471,7 +479,9 @@ impl Runtime {
             budget: budget.clone(),
             print_output_dir,
             attachment_output_dir,
-            trace_dir: std::env::var_os("MPMB_DIALOG_TRACE_DIR").map(PathBuf::from),
+            trace_dir: std::env::var_os("MPMB_DIALOG_TRACE_DIR")
+                .filter(|_| capabilities.allow_dialog_trace)
+                .map(PathBuf::from),
             dialog_count: Arc::new(Mutex::new(0)),
             alert_count: Arc::new(Mutex::new(0)),
             control_errors: Arc::new(Mutex::new(Vec::new())),
