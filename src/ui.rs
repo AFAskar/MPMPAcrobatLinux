@@ -62,6 +62,70 @@ fn page_widget_hit(widgets: &[Value], x: f32, y: f32) -> Option<Value> {
 
 const TOOLBAR_IMPORT_SCRIPT_ACTION: &str = "if(ImportUserScriptFile())RunUserScript(false,false)";
 
+// Map Unicode Mathematical Alphanumeric Symbols (U+1D400..=U+1D7FF) and the
+// italic-h Planck constant (U+210E) to plain ASCII for display-only labels and
+// choices because egui's bundled fonts do not ship glyphs for those ranges.
+// Never apply this to stored values, field/control identifiers, or option keys.
+fn math_alnum_ascii(ch: char) -> Option<char> {
+    let cp = ch as u32;
+    if cp == 0x210E {
+        return Some('h');
+    }
+    if (0x1D400..=0x1D6A3).contains(&cp) {
+        let unassigned = matches!(
+            cp,
+            0x1D455
+                | 0x1D49D
+                | 0x1D4A0
+                | 0x1D4A1
+                | 0x1D4A3
+                | 0x1D4A4
+                | 0x1D4A7
+                | 0x1D4A8
+                | 0x1D4AD
+                | 0x1D4BA
+                | 0x1D4BC
+                | 0x1D4C4
+                | 0x1D506
+                | 0x1D50B
+                | 0x1D50C
+                | 0x1D515
+                | 0x1D51D
+                | 0x1D53A
+                | 0x1D53F
+                | 0x1D545
+                | 0x1D547..=0x1D549
+                | 0x1D551
+        );
+        if unassigned {
+            return None;
+        }
+        let offset = (cp - 0x1D400) % 52;
+        let ascii = if offset < 26 {
+            b'A' + offset as u8
+        } else {
+            b'a' + (offset - 26) as u8
+        };
+        return Some(ascii as char);
+    }
+    if (0x1D7CE..=0x1D7FF).contains(&cp) {
+        let digit = ((cp - 0x1D7CE) % 10) as u8;
+        return Some((b'0' + digit) as char);
+    }
+    None
+}
+
+fn readable_display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|ch| math_alnum_ascii(ch).is_some()) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push(math_alnum_ascii(ch).unwrap_or(ch));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--dialog") {
@@ -782,7 +846,9 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
                 } else {
                     ui.add_space(18.);
                 }
-                let mut text = egui::RichText::new(child["name"].as_str().unwrap_or(""));
+                let mut text = egui::RichText::new(
+                    readable_display_text(child["name"].as_str().unwrap_or("")).as_ref(),
+                );
                 let style = child["style"].as_i64().unwrap_or(0);
                 if style & 2 != 0 {
                     text = text.strong();
@@ -1215,6 +1281,12 @@ impl Reader {
                                         if let Some(image) = self.menu_images.get(name) {
                                             ui.image(image);
                                         }
+                                        let label = readable_display_text(
+                                            item["label"].as_str().unwrap_or(name),
+                                        );
+                                        let tooltip = readable_display_text(
+                                            item["tooltip"].as_str().unwrap_or(""),
+                                        );
                                         if ui
                                             .add_enabled(
                                                 item["enabled"] == true,
@@ -1225,10 +1297,10 @@ impl Reader {
                                                     } else {
                                                         ""
                                                     },
-                                                    item["label"].as_str().unwrap_or(name)
+                                                    label
                                                 )),
                                             )
-                                            .on_hover_text(item["tooltip"].as_str().unwrap_or(""))
+                                            .on_hover_text(tooltip.as_ref())
                                             .clicked()
                                         {
                                             let r = self.commit_pending_edit().and_then(|_| {
@@ -1657,20 +1729,22 @@ impl Reader {
                                                 &self.editor.name,
                                             ))
                                             .width(ui.available_width())
-                                            .selected_text(selected_label)
+                                            .selected_text(
+                                                readable_display_text(&selected_label).as_ref(),
+                                            )
                                             .show_ui(
                                                 ui,
                                                 |ui| {
                                                     for (exp, label) in &self.editor.items {
                                                         let display = if label.is_empty() {
-                                                            "(blank)"
+                                                            std::borrow::Cow::Borrowed("(blank)")
                                                         } else {
-                                                            label
+                                                            readable_display_text(label)
                                                         };
                                                         if ui
                                                             .selectable_label(
                                                                 self.editor.value == *exp,
-                                                                display,
+                                                                display.as_ref(),
                                                             )
                                                             .clicked()
                                                         {
@@ -2584,7 +2658,9 @@ impl Dialog {
             if let Some(children) = e["elements"].as_array() {
                 // Keep source order and source labels; sizing can be refined without changing dialog semantics.
                 if kind == "cluster" {
-                    egui::CollapsingHeader::new(e["name"].as_str().unwrap_or("Options"))
+                    let cluster_title =
+                        readable_display_text(e["name"].as_str().unwrap_or("Options"));
+                    egui::CollapsingHeader::new(cluster_title.as_ref())
                         .default_open(true)
                         .id_salt((id, e["name"].as_str().unwrap_or("")))
                         .show(ui, |ui| {
@@ -2638,7 +2714,7 @@ impl Dialog {
             let is_red = self.red[id] == true;
             let is_bold = e["bold"].as_bool().unwrap_or(false);
             let styled_text = |s: &str| {
-                let mut text = egui::RichText::new(s);
+                let mut text = egui::RichText::new(readable_display_text(s).into_owned());
                 if is_bold {
                     text = text.strong();
                 }
@@ -2711,8 +2787,10 @@ impl Dialog {
                                 .selected_text("")
                                 .show_ui(ui, |ui| {
                                     for (path, selection) in &leaves {
+                                        let joined = path.join(" › ");
+                                        let label = readable_display_text(&joined);
                                         if ui
-                                            .selectable_label(*selection > 0, path.join(" › "))
+                                            .selectable_label(*selection > 0, label.as_ref())
                                             .clicked()
                                         {
                                             select_option(&mut opts, path, false);
@@ -2734,8 +2812,12 @@ impl Dialog {
                             .max_height(180.)
                             .show(ui, |ui| {
                                 for (path, selection) in &leaves {
-                                    let label = path.join(" › ");
-                                    if ui.selectable_label(*selection > 0, label).clicked() {
+                                    let joined = path.join(" › ");
+                                    let label = readable_display_text(&joined);
+                                    if ui
+                                        .selectable_label(*selection > 0, label.as_ref())
+                                        .clicked()
+                                    {
                                         select_option(value, path, ui.input(|i| i.modifiers.ctrl));
                                         reply = Some(json!({"event":id}));
                                     }
@@ -2749,11 +2831,13 @@ impl Dialog {
                             .unwrap_or_default();
                         egui::ComboBox::from_id_salt(id)
                             .width((e["char_width"].as_f64().unwrap_or(18.) as f32 * 7.).max(100.))
-                            .selected_text(selected)
+                            .selected_text(readable_display_text(&selected).as_ref())
                             .show_ui(ui, |ui| {
                                 for (path, selection) in &leaves {
+                                    let joined = path.join(" › ");
+                                    let label = readable_display_text(&joined);
                                     if ui
-                                        .selectable_label(*selection > 0, path.join(" › "))
+                                        .selectable_label(*selection > 0, label.as_ref())
                                         .clicked()
                                     {
                                         select_option(value, path, false);
@@ -2833,7 +2917,7 @@ impl Dialog {
                 }
                 "button" => {
                     let caption = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
-                    let response = ui.button(caption);
+                    let response = ui.button(readable_display_text(caption).as_ref());
                     if self.focus.as_deref() == Some(id) && !self.focus_requested {
                         response.request_focus();
                         self.focus_requested = true;
@@ -2844,19 +2928,31 @@ impl Dialog {
                 }
                 "ok" | "ok_cancel" | "ok_cancel_other" => {
                     ui.horizontal(|ui| {
-                        if ui.button(e["ok_name"].as_str().unwrap_or("OK")).clicked() {
+                        let ok_label =
+                            readable_display_text(e["ok_name"].as_str().unwrap_or("OK"));
+                        if ui.button(ok_label.as_ref()).clicked() {
                             reply = Some(json!({"result":"ok"}))
                         }
                         if kind == "ok_cancel_other"
                             && ui
-                                .button(e["other_name"].as_str().unwrap_or("Other"))
+                                .button(
+                                    readable_display_text(
+                                        e["other_name"].as_str().unwrap_or("Other"),
+                                    )
+                                    .as_ref(),
+                                )
                                 .clicked()
                         {
                             reply = Some(json!({"result":"other"}));
                         }
                         if kind != "ok"
                             && ui
-                                .button(e["cancel_name"].as_str().unwrap_or("Cancel"))
+                                .button(
+                                    readable_display_text(
+                                        e["cancel_name"].as_str().unwrap_or("Cancel"),
+                                    )
+                                    .as_ref(),
+                                )
                                 .clicked()
                         {
                             reply = Some(json!({"result":"cancel"}))
@@ -2957,10 +3053,12 @@ impl eframe::App for Dialog {
             theme::apply(ctx, self.theme_mode);
             self.theme_applied = true;
         }
+        let dialog_title =
+            readable_display_text(self.description["name"].as_str().unwrap_or("MPMB dialog"));
         header::show(
             ctx,
             &Palette::for_mode(self.theme_mode),
-            self.description["name"].as_str().unwrap_or("MPMB dialog"),
+            dialog_title.as_ref(),
             false,
         );
         if self.dismiss_alert(ctx) {
@@ -3842,5 +3940,59 @@ mod dialog_tests {
         ));
         assert_eq!(fallback.parent(), Some(std::env::temp_dir().as_path()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn math_alphanumeric_display_fallback_preserves_stored_dialog_values_and_keys() {
+        // Bold "5.5e version" + italic "sheet" (including U+210E Planck h) + bold digits "2024"
+        let bold_55e = "\u{1D7D3}.\u{1D7D3}\u{1D41E} \u{1D42F}\u{1D41E}\u{1D42B}\u{1D42C}\u{1D422}\u{1D428}\u{1D427}";
+        let italic_sheet = "\u{1D460}\u{210E}\u{1D452}\u{1D452}\u{1D461}";
+        let bold_2024 = "\u{1D7D0}\u{1D7CE}\u{1D7D0}\u{1D7D2}";
+        assert_eq!(readable_display_text(bold_55e), "5.5e version");
+        assert_eq!(readable_display_text(italic_sheet), "sheet");
+        assert_eq!(readable_display_text(bold_2024), "2024");
+        assert_eq!(readable_display_text("Plain — text • 100%"), "Plain — text • 100%");
+
+        let raw_choice_key = format!("{bold_55e} ({bold_2024})");
+        let ctx = egui::Context::default();
+        let mut dialog = alert_dialog(None);
+        dialog.values = BTreeMap::from([
+            ("body".into(), json!(format!("Welcome to {bold_55e} {italic_sheet}"))),
+            ("srcs".into(), json!({ raw_choice_key.clone(): 1 })),
+        ]);
+        let desc = json!({
+            "type": "view",
+            "elements": [
+                {"type": "static_text", "item_id": "body"},
+                {"type": "list_box", "item_id": "srcs"}
+            ]
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                dialog.element(ui, &desc);
+            });
+        });
+        let rendered_texts: Vec<String> = output
+            .shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered_texts.iter().any(|t| t.contains("Welcome to 5.5e version sheet")),
+            "expected readable fallback in rendered dialog text: {rendered_texts:?}"
+        );
+        assert!(
+            rendered_texts.iter().any(|t| t.contains("5.5e version (2024)")),
+            "expected readable fallback in rendered choice label: {rendered_texts:?}"
+        );
+        // Stored values and option keys must remain untouched.
+        assert_eq!(
+            dialog.values["body"],
+            json!(format!("Welcome to {bold_55e} {italic_sheet}"))
+        );
+        assert_eq!(dialog.values["srcs"], json!({ raw_choice_key: 1 }));
     }
 }

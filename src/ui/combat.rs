@@ -509,7 +509,7 @@ pub fn draw_combat_dashboard(
                                         } else {
                                             ab.save_mod.trim()
                                         };
-                                        let star = if ab.save_prof { "● " } else { "" };
+                                        let star = if ab.save_prof { "• " } else { "" };
                                         if ui
                                             .small_button(format!("Save {star}{save_txt}"))
                                             .clicked()
@@ -1091,7 +1091,7 @@ fn draw_extra_sources_card(
                             p.accent_soft,
                         );
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         remove_idx = Some(idx);
                     }
                 });
@@ -1268,7 +1268,7 @@ fn draw_resources_and_slots_card(
                                     .small(),
                             );
                             for (idx, b) in sl.boxes.iter().enumerate() {
-                                let txt = if b.checked { "●" } else { "○" };
+                                let txt = if b.checked { "•" } else { "○" };
                                 if ui
                                     .selectable_label(b.checked, format!("{txt}{}", idx + 1))
                                     .on_hover_text(&b.field)
@@ -1394,6 +1394,11 @@ mod tests {
                         || text.galley.text().starts_with("Save ")
                     {
                         let rect = text.visual_bounding_rect();
+                        assert!(
+                            !text.galley.text().contains('\u{25CF}'),
+                            "unsupported U+25CF black circle in proportional combat text: {}",
+                            text.galley.text()
+                        );
                         assert!(
                             rect.left() >= 0. && rect.right() <= width,
                             "{width}: {rect:?}"
