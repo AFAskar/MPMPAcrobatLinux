@@ -249,6 +249,12 @@ impl DesktopRuntime {
         self.busy
     }
 
+    // Stopped workers cannot take input, but unlike busy workers they
+    // must never block the close prompt while waiting for completion.
+    pub(super) fn is_available(&self) -> bool {
+        !self.busy && self.cmd_tx.is_some()
+    }
+
     pub(super) fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Runtime) -> T + Send + 'static,
@@ -301,7 +307,11 @@ impl DesktopRuntime {
     pub(super) fn try_finish_action(&mut self) -> Option<ActionCompletion> {
         let done = match self.done_rx.try_recv() {
             Ok(done) => done,
-            Err(_) if self.busy && self.worker.as_ref().is_some_and(|w| w.is_finished()) => {
+            Err(_)
+                if self.cmd_tx.is_some()
+                    && self.worker.as_ref().is_some_and(|w| w.is_finished()) =>
+            {
+                self.cmd_tx.take();
                 ActionCompletion::WorkerStopped
             }
             Err(_) => return None,

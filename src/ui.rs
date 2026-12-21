@@ -1156,7 +1156,7 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
 }
 impl Reader {
     fn refresh_editor(&mut self) -> Result<()> {
-        if self.rt.is_busy() {
+        if !self.rt.is_available() {
             return Ok(());
         }
         self.editor = load_editor(&self.rt, &self.editor.name)?;
@@ -1243,7 +1243,7 @@ impl Reader {
     }
 
     fn discard_editor(&mut self) -> Result<()> {
-        if self.rt.is_busy() {
+        if !self.rt.is_available() {
             return Ok(());
         }
         self.refresh_editor()?;
@@ -1375,7 +1375,7 @@ impl Reader {
         if let Some(widgets) = self.cache.cached_widgets(page, rev) {
             return widgets;
         }
-        if self.rt.is_busy() {
+        if !self.rt.is_available() {
             return Arc::default();
         }
         let mut cache = std::mem::take(&mut self.cache);
@@ -1391,7 +1391,7 @@ impl Reader {
     }
 
     fn draw_console(&mut self, ctx: &egui::Context) {
-        if !self.rt.is_busy() {
+        if self.rt.is_available() {
             if let Ok(Ok(state)) = self.rt.call(|rt| rt.eval("__host.consoleView()")) {
                 self.console_view = state;
             }
@@ -1422,7 +1422,7 @@ impl Reader {
             .open(&mut open)
             .default_size([820., 350.])
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!self.rt.is_busy(), |ui| {
+                ui.add_enabled_ui(self.rt.is_available(), |ui| {
                     clear = ui.button("Clear").clicked();
                 });
                 if text.is_empty() {
@@ -1440,7 +1440,7 @@ impl Reader {
                         });
                 }
             });
-        if !self.rt.is_busy() {
+        if self.rt.is_available() {
             if clear {
                 match self.rt.call(|rt| rt.eval("console.clear()")) {
                     Ok(Ok(_)) => {}
@@ -1463,7 +1463,7 @@ impl Reader {
     }
 
     fn console_smoke(&mut self, ctx: &egui::Context, dir: &std::path::Path) {
-        if self.rt.is_busy() {
+        if !self.rt.is_available() {
             return;
         }
         let import_failure = std::env::var_os("MPMB_UI_SMOKE_IMPORT_SOURCE").is_some();
@@ -1607,7 +1607,7 @@ impl Reader {
     }
 
     fn go_to_page(&mut self, target: i32, page_count: i32) {
-        if self.rt.is_busy() {
+        if !self.rt.is_available() {
             return;
         }
         let next = target.clamp(0, (page_count - 1).max(0));
@@ -1718,6 +1718,8 @@ impl Reader {
                 }
             }
             ActionCompletion::WorkerStopped => {
+                self.save_modal_open = false;
+                self.save_error = None;
                 self.status = "Document worker stopped. Reopen the sheet to continue.".into();
                 self.status_is_error = true;
                 self.unsaved = true;
@@ -1978,7 +1980,7 @@ impl Reader {
             .fill(p.toolbar_bg)
             .inner_margin(egui::Margin::symmetric(12, 8))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
-        let busy = self.rt.is_busy();
+        let busy = !self.rt.is_available();
         egui::TopBottomPanel::top("toolbar")
             .frame(toolbar_frame)
             .show(ctx, |ui| {
@@ -2075,7 +2077,7 @@ impl Reader {
                         }
 
                         ui.menu_button("Tools", |ui| {
-                            let menu_res = if self.rt.is_busy() {
+                            let menu_res = if !self.rt.is_available() {
                                 Ok(Value::Array(Vec::new()))
                             } else {
                                 self.rt
@@ -2376,7 +2378,7 @@ impl Reader {
             return;
         }
         let want_bookmarks = !self.bookmarks_pane_applied
-            && !self.rt.is_busy()
+            && self.rt.is_available()
             && self
                 .rt
                 .call(|rt| rt.eval("pane"))
@@ -2392,7 +2394,7 @@ impl Reader {
             .fill(p.panel_bg)
             .inner_margin(egui::Margin::same(10))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
-        let busy = self.rt.is_busy();
+        let busy = !self.rt.is_available();
         egui::SidePanel::left("fields")
             .frame(side_frame)
             .default_width(330.0)
@@ -2633,7 +2635,6 @@ impl Reader {
                                         inspector.response.scroll_to_me(None);
                                     }
                                     if let Some(exp) = chosen {
-                                        self.editor.value = exp.clone();
                                         self.commit_choice(&exp);
                                     }
                                     if commit_clicked {
@@ -2753,7 +2754,7 @@ impl Reader {
     }
 
     fn draw_combat_panel(&mut self, ctx: &egui::Context, p: &Palette) {
-        if self.combat_snapshot_rev != Some(self.render_revision) && !self.rt.is_busy() {
+        if self.combat_snapshot_rev != Some(self.render_revision) && self.rt.is_available() {
             if let Ok(snap) = self.rt.call(CombatSheetSnapshot::fetch) {
                 self.combat_snapshot = snap;
                 self.combat_snapshot_rev = Some(self.render_revision);
@@ -2763,7 +2764,7 @@ impl Reader {
             .fill(p.canvas_bg)
             .inner_margin(egui::Margin::same(14));
         let mut mutations = Vec::new();
-        let busy = self.rt.is_busy();
+        let busy = !self.rt.is_available();
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ctx, |ui| {
@@ -2907,7 +2908,7 @@ impl Reader {
                     .zoom
                     .render_pixel_width(avail_w, ctx.pixels_per_point());
                 let display_w = self.zoom.display_width(avail_w);
-                let need_render = !self.rt.is_busy()
+                let need_render = self.rt.is_available()
                     && (self.texture.is_none()
                         || self.rendered_page != self.page
                         || self.rendered_rev != self.render_revision
@@ -3039,7 +3040,7 @@ impl Reader {
                                 }
                             }
 
-                            if response.clicked() && !self.rt.is_busy() {
+                            if response.clicked() && self.rt.is_available() {
                                 if let Some((pos, modifiers)) = ctx
                                     .input(|input| activation_input(&input.events, response.rect))
                                 {
@@ -3246,11 +3247,23 @@ impl eframe::App for Reader {
         let modal_at_start = self.confirm_close
             || self.save_modal_open
             || !self.dialog_stack.is_empty()
-            || self.rt.is_busy();
+            || !self.rt.is_available();
         if self.confirm_close && self.dialog_stack.is_empty() {
             let busy = self.rt.is_busy();
             let modal = egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
                 ui.set_width(448.0);
+                if !busy && !self.rt.is_available() {
+                    ui.heading("Close without saving?");
+                    ui.label("The document worker stopped. Unsaved changes will be lost.");
+                    if ui.button("Close without saving").clicked() {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_close = false;
+                    }
+                    return;
+                }
                 ui.heading("Save your changes?");
                 ui.label("The current document has changes. Save a new copy before closing.");
                 ui.add_space(6.0);
@@ -3327,7 +3340,7 @@ impl eframe::App for Reader {
             if self.smoke_phase == 1 && capture(ctx, &dir.join("reader.png")) {
                 self.smoke_phase = 2;
             }
-            if self.smoke_phase == 2 && !self.rt.is_busy() {
+            if self.smoke_phase == 2 && self.rt.is_available() {
                 let print_smoke = std::env::var_os("MPMB_UI_SMOKE_PRINT").is_some();
                 let bookmark_smoke = std::env::var_os("MPMB_UI_SMOKE_BOOKMARK").is_some();
                 self.smoke_phase = 20;
@@ -3361,7 +3374,7 @@ impl eframe::App for Reader {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        if !self.rt.is_busy() {
+        if self.rt.is_available() {
             let (next_rev, next_js_dirty, next_page) = self
                 .rt
                 .call(|rt| {
@@ -3432,7 +3445,7 @@ impl eframe::App for Reader {
             }
         }
         // Dispatch callbacks only after this frame's input has been handled.
-        if !self.rt.is_busy() && !self.allow_close {
+        if self.rt.is_available() && !self.allow_close {
             let elapsed = self.last_tick.elapsed().as_millis() as u64;
             if elapsed >= 100 {
                 self.last_tick = std::time::Instant::now();
