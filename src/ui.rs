@@ -345,6 +345,11 @@ pub fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let initial_js_dirty = rt
+        .eval("!!dirty")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut cache = ProjectionCache::default();
     cache.ensure_metadata(&rt, &pdf, initial_rev);
     let save_path = default_save_path(
@@ -357,6 +362,7 @@ pub fn main() -> Result<()> {
         doc_title,
         menu_images: BTreeMap::new(),
         render_revision: initial_rev,
+        last_js_dirty: initial_js_dirty,
         cache,
         theme_mode: reader_theme,
         theme_applied: None,
@@ -795,6 +801,7 @@ struct Reader {
     doc_title: String,
     menu_images: BTreeMap<String, egui::TextureHandle>,
     render_revision: u64,
+    last_js_dirty: bool,
     cache: ProjectionCache,
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
@@ -1111,11 +1118,15 @@ impl Reader {
     }
     fn result(&mut self, r: Result<()>) {
         if r.is_ok() {
-            self.unsaved = true;
+            let (next_rev, next_js_dirty) = query_runtime_state(&self.rt);
+            sync_runtime_dirty(
+                &mut self.render_revision,
+                &mut self.last_js_dirty,
+                next_rev,
+                next_js_dirty,
+                &mut self.unsaved,
+            );
             self.status_is_error = false;
-            if let Ok(value) = self.rt.eval("__host.revision") {
-                self.render_revision = value.as_u64().unwrap_or(self.render_revision);
-            }
             self.cache.invalidate_all();
             if !self.editor.dirty {
                 let _ = self.refresh_editor();
@@ -1151,6 +1162,8 @@ impl Reader {
         self.result(r);
         if saved {
             self.unsaved = false;
+            let _ = self.rt.eval("dirty = false");
+            self.last_js_dirty = false;
             self.status = format!("Saved copy to {saved_path}");
             self.status_is_error = false;
         }
@@ -2306,14 +2319,53 @@ impl Reader {
     }
 }
 
-fn sync_revision_state(render_revision: &mut u64, next_revision: u64, unsaved: &mut bool) -> bool {
-    if next_revision != *render_revision {
-        *render_revision = next_revision;
+fn query_runtime_state(rt: &Runtime) -> (Option<u64>, Option<bool>) {
+    let rev = rt.eval("__host.revision").ok().and_then(|v| v.as_u64());
+    let js_dirty = rt.eval("!!dirty").ok().and_then(|v| v.as_bool());
+    (rev, js_dirty)
+}
+
+fn sync_runtime_dirty(
+    render_revision: &mut u64,
+    last_js_dirty: &mut bool,
+    next_revision: Option<u64>,
+    next_js_dirty: Option<bool>,
+    unsaved: &mut bool,
+) -> bool {
+    let rev_changed = match next_revision {
+        Some(rev) if rev != *render_revision => {
+            *render_revision = rev;
+            true
+        }
+        Some(_) => false,
+        None => true,
+    };
+    let dirty_raised = match next_js_dirty {
+        Some(dirty) => {
+            let raised = !*last_js_dirty && dirty;
+            *last_js_dirty = dirty;
+            raised
+        }
+        None => true,
+    };
+    if rev_changed || dirty_raised {
         *unsaved = true;
         true
     } else {
         false
     }
+}
+
+#[cfg(test)]
+fn sync_revision_state(render_revision: &mut u64, next_revision: u64, unsaved: &mut bool) -> bool {
+    let mut dummy_dirty = false;
+    sync_runtime_dirty(
+        render_revision,
+        &mut dummy_dirty,
+        Some(next_revision),
+        Some(false),
+        unsaved,
+    )
 }
 
 static ACTIVE_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2451,14 +2503,18 @@ impl eframe::App for Reader {
                 self.status_is_error = true;
             }
         }
-        if let Ok(value) = self.rt.eval("__host.revision") {
-            let revision = value.as_u64().unwrap_or(0);
-            if sync_revision_state(&mut self.render_revision, revision, &mut self.unsaved) {
-                if !self.editor.dirty {
-                    let _ = self.refresh_editor();
-                }
-                self.texture = None;
+        let (next_rev, next_js_dirty) = query_runtime_state(&self.rt);
+        if sync_runtime_dirty(
+            &mut self.render_revision,
+            &mut self.last_js_dirty,
+            next_rev,
+            next_js_dirty,
+            &mut self.unsaved,
+        ) {
+            if !self.editor.dirty {
+                let _ = self.refresh_editor();
             }
+            self.texture = None;
         }
         self.cache
             .ensure_metadata(&self.rt, &self.pdf, self.render_revision);
@@ -4087,6 +4143,140 @@ mod dialog_tests {
         assert!(out_ok.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::Close));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_dialog_and_print_cancellations_do_not_dirty_clean_sheet_while_real_changes_do() {
+        let mut doc = lopdf::Document::new();
+        let page = doc.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()]
+        });
+        let pages = doc.add_object(lopdf::dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let field = doc.add_object(lopdf::dictionary! {
+            "FT" => "Tx",
+            "T" => lopdf::Object::string_literal("Class and Levels"),
+            "V" => lopdf::Object::string_literal("Fighter 1"),
+            "Subtype" => "Widget",
+            "Rect" => vec![10.into(), 10.into(), 120.into(), 30.into()],
+            "P" => page,
+            "F" => 4
+        });
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![field.into()]);
+        let form = doc.add_object(lopdf::dictionary! {"Fields" => vec![field.into()]});
+        let root = doc.add_object(lopdf::dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form
+        });
+        doc.trailer.set("Root", root);
+
+        let dir = std::env::temp_dir().join(format!("mpmb-noop-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fighter.pdf");
+        doc.save(&path).unwrap();
+
+        let pdf = Arc::new(Pdf::open(&path).unwrap());
+        let rt = Runtime::new(
+            &pdf,
+            vec![json!({"result": "cancel"}), json!({"result": "cancel"})],
+            vec![],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let (rev0, dirty0) = query_runtime_state(&rt);
+        let mut render_revision = rev0.unwrap();
+        let mut last_js_dirty = dirty0.unwrap();
+        let mut unsaved = false;
+
+        // 1. Clean document -> Classes dialog Escape (cancel) leaves sheet clean.
+        rt.eval("app.execDialog({description:{name:'Classes',elements:[]}});")
+            .unwrap();
+        let (rev1, dirty1) = query_runtime_state(&rt);
+        assert!(!sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            rev1,
+            dirty1,
+            &mut unsaved
+        ));
+        assert!(!unsaved);
+
+        // 2. Clean document -> Print selection Cancel leaves sheet clean.
+        rt.eval("app.execDialog({description:{name:'Print Selection',elements:[]}});")
+            .unwrap();
+        let (rev2, dirty2) = query_runtime_state(&rt);
+        assert!(!sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            rev2,
+            dirty2,
+            &mut unsaved
+        ));
+        assert!(!unsaved);
+
+        // 3. Action not tracked by revision (explicit JS dirty=true) marks unsaved.
+        rt.eval("dirty = true;").unwrap();
+        let (rev3, dirty3) = query_runtime_state(&rt);
+        assert_eq!(rev3, Some(render_revision));
+        assert!(sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            rev3,
+            dirty3,
+            &mut unsaved
+        ));
+        assert!(unsaved);
+
+        // 4. Subsequent no-op never clears prior unsaved state.
+        let (rev4, dirty4) = query_runtime_state(&rt);
+        assert!(!sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            rev4,
+            dirty4,
+            &mut unsaved
+        ));
+        assert!(unsaved);
+
+        // 5. After saving resets unsaved + dirty, a real field edit marks unsaved again.
+        unsaved = false;
+        rt.eval("dirty = false;").unwrap();
+        last_js_dirty = false;
+        rt.user_edit("Class and Levels", &json!("Fighter 2"))
+            .unwrap();
+        let (rev5, dirty5) = query_runtime_state(&rt);
+        assert!(sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            rev5,
+            dirty5,
+            &mut unsaved
+        ));
+        assert!(unsaved);
+
+        // 6. Query failure conservatively preserves safety by marking unsaved.
+        unsaved = false;
+        assert!(sync_runtime_dirty(
+            &mut render_revision,
+            &mut last_js_dirty,
+            None,
+            Some(false),
+            &mut unsaved
+        ));
+        assert!(unsaved);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
