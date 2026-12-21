@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset CDPATH
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+exec "${MPMB_PYTHON:-python3}" "$SCRIPT_DIR/perf.py" "$@"
