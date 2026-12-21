@@ -979,6 +979,16 @@ impl Pdf {
     }
     // Serialization is a projection of the JS state; this document is never edited independently.
     pub fn project(&self, state: &Value) -> Result<Vec<u8>> {
+        self.project_with_compression(state, true)
+    }
+
+    // Disposable projection for in-memory rendering; skips the final stream compression pass
+    // while leaving already-filtered streams intact. Persisted paths must keep using `project`.
+    pub fn project_for_render(&self, state: &Value) -> Result<Vec<u8>> {
+        self.project_with_compression(state, false)
+    }
+
+    fn project_with_compression(&self, state: &Value, compress_streams: bool) -> Result<Vec<u8>> {
         let (mut doc, fields) = self.structure_projection(state)?;
         if let Some(order) = state["__order"].as_array() {
             let mut ids = Vec::with_capacity(order.len());
@@ -1571,10 +1581,12 @@ impl Pdf {
         if let Some(bookmarks) = state.get("__bookmarks") {
             bookmark_tree::project(&mut doc, bookmarks)?;
         }
-        for object in doc.objects.values_mut() {
-            if let Object::Stream(stream) = object {
-                if stream.allows_compression {
-                    stream.compress()?;
+        if compress_streams {
+            for object in doc.objects.values_mut() {
+                if let Object::Stream(stream) = object {
+                    if stream.allows_compression {
+                        stream.compress()?;
+                    }
                 }
             }
         }
@@ -1701,6 +1713,357 @@ fn update_action(doc: &mut Document, id: ObjectId, key: &str, code: &str) -> Res
     doc.get_dictionary_mut(id)?.set("AA", aa);
     Ok(())
 }
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    struct ProjectionFixture {
+        pdf: Pdf,
+        field_id: ObjectId,
+        raw_content_id: ObjectId,
+        raw_page_content: Vec<u8>,
+        flate_id: ObjectId,
+        flate_raw: Vec<u8>,
+        flate_compressed: Vec<u8>,
+        dct_id: ObjectId,
+        dct_bytes: Vec<u8>,
+        state: Value,
+        long_value: String,
+    }
+
+    fn make_projection_fixture() -> ProjectionFixture {
+        let mut doc = Document::new();
+        let root = doc.new_object_id();
+        let form = doc.new_object_id();
+        let pages = doc.new_object_id();
+        let page = doc.new_object_id();
+
+        let raw_page_content = b"q 0 0 0 rg 10 100 100 20 re f Q\n".repeat(40);
+        let raw_content_id = doc.add_object(Stream::new(dictionary! {}, raw_page_content.clone()));
+
+        let flate_raw = b"q 0 1 0 rg 0 0 50 50 re f Q\n".repeat(40);
+        let mut flate_stream = Stream::new(dictionary! {}, flate_raw.clone());
+        flate_stream.compress().unwrap();
+        assert_eq!(
+            flate_stream
+                .dict
+                .get(b"Filter")
+                .and_then(Object::as_name)
+                .ok(),
+            Some(b"FlateDecode".as_slice())
+        );
+        let flate_compressed = flate_stream.content.clone();
+        let flate_id = doc.add_object(flate_stream);
+
+        let dct_bytes = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\xFF\xD9".repeat(32);
+        let dct_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceRGB",
+                "Filter" => "DCTDecode",
+            },
+            dct_bytes.clone(),
+        ));
+
+        let script = doc.add_object(Stream::new(
+            dictionary! {},
+            b"var ready = true;\n".repeat(32),
+        ));
+        let action = doc.add_object(dictionary! {"S"=>"JavaScript", "JS"=>script});
+        let field_id = doc.add_object(dictionary! {
+            "AA" => dictionary! {"F" => action},
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "Ff" => 0,
+            "T" => Object::string_literal("Notes"),
+            "V" => Object::string_literal(""),
+            "Rect" => vec![10.into(), 10.into(), 400.into(), 30.into()],
+            "P" => page,
+        });
+
+        doc.set_object(
+            page,
+            dictionary! {
+                "Type" => "Page",
+                "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => vec![Object::Reference(raw_content_id), Object::Reference(flate_id)],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => dct_id } },
+                "Annots" => vec![Object::Reference(field_id)],
+            },
+        );
+        doc.set_object(
+            pages,
+            dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page)],
+                "Count" => 1,
+            },
+        );
+        doc.set_object(
+            form,
+            dictionary! { "Fields" => vec![Object::Reference(field_id)] },
+        );
+        doc.set_object(
+            root,
+            dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages,
+                "AcroForm" => form,
+                "Names" => dictionary! {"JavaScript"=>dictionary! {
+                    "Names"=>vec![Object::string_literal("Startup"),action.into()]
+                }},
+            },
+        );
+        doc.trailer.set("Root", root);
+
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let pdf = Pdf::open_bytes(PathBuf::from("synthetic.pdf"), &raw).unwrap();
+
+        let long_value = "Archmage Notes - ".repeat(40);
+        let state = json!({
+            "__structure": [],
+            "__order": [],
+            "Notes": {
+                "value": &long_value,
+                "formatted": &long_value,
+                "readonly": false,
+                "display": 0,
+                "fillColor": ["RGB", 0.9, 0.95, 1.0],
+                "strokeColor": ["RGB", 0.2, 0.2, 0.2],
+                "lineWidth": 1.0,
+                "borderStyle": "solid",
+            }
+        });
+
+        ProjectionFixture {
+            pdf,
+            field_id,
+            raw_content_id,
+            raw_page_content,
+            flate_id,
+            flate_raw,
+            flate_compressed,
+            dct_id,
+            dct_bytes,
+            state,
+            long_value,
+        }
+    }
+
+    fn stream_filter_name(stream: &Stream) -> Option<&[u8]> {
+        stream.dict.get(b"Filter").and_then(Object::as_name).ok()
+    }
+
+    fn widget_ap_stream(doc: &Document, field_id: ObjectId) -> &Stream {
+        let ap_ref = doc
+            .get_dictionary(field_id)
+            .unwrap()
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap();
+        resolved(doc, ap_ref).unwrap().as_stream().unwrap()
+    }
+
+    fn strip_stream_encoding(dict: &Dictionary) -> BTreeMap<Vec<u8>, Object> {
+        dict.iter()
+            .filter(|(k, _)| k.as_slice() != b"Length" && k.as_slice() != b"Filter")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn project_for_render_skips_compression_and_matches_decoded_output() {
+        let fx = make_projection_fixture();
+        let compressed_bytes = fx.pdf.project(&fx.state).unwrap();
+        let render_bytes = fx.pdf.project_for_render(&fx.state).unwrap();
+        assert!(render_bytes.len() > compressed_bytes.len());
+
+        let compressed_pdf =
+            Pdf::open_bytes(PathBuf::from("compressed.pdf"), &compressed_bytes).unwrap();
+        let render_pdf = Pdf::open_bytes(PathBuf::from("render.pdf"), &render_bytes).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&compressed_pdf.fields).unwrap(),
+            serde_json::to_value(&render_pdf.fields).unwrap()
+        );
+        assert_eq!(render_pdf.fields["Notes"].value, json!(fx.long_value));
+
+        assert!(!fx.pdf.scripts.is_empty());
+        assert_eq!(render_pdf.scripts, fx.pdf.scripts);
+        assert_eq!(compressed_pdf.scripts, fx.pdf.scripts);
+        assert_eq!(
+            render_pdf.fields["Notes"].actions["F"],
+            fx.pdf.fields["Notes"].actions["F"]
+        );
+
+        let font = render_pdf
+            .doc
+            .objects
+            .values()
+            .filter_map(|obj| obj.as_dict().ok())
+            .find_map(|dict| dict.get(b"FontFile2").ok())
+            .unwrap();
+        let stream = resolved(&render_pdf.doc, font)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(stream_filter_name(stream), None);
+        assert_eq!(
+            stream
+                .dict
+                .get(b"Length1")
+                .and_then(Object::as_i64)
+                .unwrap(),
+            stream.content.len() as i64
+        );
+
+        let compressed_ap = widget_ap_stream(&compressed_pdf.doc, fx.field_id);
+        let render_ap = widget_ap_stream(&render_pdf.doc, fx.field_id);
+        assert_eq!(
+            stream_filter_name(compressed_ap),
+            Some(b"FlateDecode".as_slice())
+        );
+        assert_eq!(stream_filter_name(render_ap), None);
+        assert!(render_ap.content.len() > compressed_ap.content.len());
+        assert_eq!(
+            compressed_ap.decompressed_content().unwrap(),
+            render_ap.content
+        );
+        assert_eq!(
+            render_ap
+                .dict
+                .get(b"Length")
+                .and_then(Object::as_i64)
+                .unwrap(),
+            render_ap.content.len() as i64
+        );
+
+        for (doc, compressed) in [(&compressed_pdf.doc, true), (&render_pdf.doc, false)] {
+            let stream = |id| doc.get_object(id).unwrap().as_stream().unwrap();
+            let raw = stream(fx.raw_content_id);
+            assert_eq!(
+                stream_filter_name(raw),
+                compressed.then_some(b"FlateDecode".as_slice())
+            );
+            assert_eq!(raw.decompressed_content().unwrap(), fx.raw_page_content);
+
+            let flate = stream(fx.flate_id);
+            assert_eq!(stream_filter_name(flate), Some(b"FlateDecode".as_slice()));
+            assert_eq!(flate.content, fx.flate_compressed);
+            assert_eq!(flate.decompressed_content().unwrap(), fx.flate_raw);
+
+            let dct = stream(fx.dct_id);
+            assert_eq!(stream_filter_name(dct), Some(b"DCTDecode".as_slice()));
+            assert_eq!(dct.content, fx.dct_bytes);
+        }
+
+        assert_eq!(
+            compressed_pdf.doc.objects.len(),
+            render_pdf.doc.objects.len()
+        );
+        for (id, compressed_obj) in &compressed_pdf.doc.objects {
+            let render_obj = render_pdf.doc.objects.get(id).unwrap();
+            match (compressed_obj, render_obj) {
+                (Object::Stream(cs), Object::Stream(rs)) => {
+                    assert_eq!(
+                        strip_stream_encoding(&cs.dict),
+                        strip_stream_encoding(&rs.dict)
+                    );
+                    // Cross-reference entries encode byte offsets, which necessarily
+                    // change with compression. Both files already reopened above.
+                    if rs.dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"XRef") {
+                        continue;
+                    }
+                    if stream_filter_name(rs) == Some(b"DCTDecode".as_slice()) {
+                        assert_eq!(cs.dict, rs.dict);
+                        assert_eq!(cs.content, rs.content);
+                    } else {
+                        assert_eq!(
+                            cs.decompressed_content().unwrap(),
+                            rs.decompressed_content().unwrap()
+                        );
+                    }
+                }
+                (co, ro) => assert_eq!(co, ro),
+            }
+        }
+    }
+
+    #[test]
+    fn pdfium_renders_the_same_pixels_with_or_without_compression() {
+        if !crate::render::resolve_pdfium_path().is_file()
+            && std::env::var("MPMB_PDFIUM")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            return;
+        }
+        let fx = make_projection_fixture();
+        let saved = fx.pdf.project(&fx.state).unwrap();
+        let preview = fx.pdf.project_for_render(&fx.state).unwrap();
+        let render = |bytes: Vec<u8>| {
+            let renderer = crate::render::Renderer::new().unwrap();
+            let (w, h, pixels) = renderer.render(&bytes, 0, 612).unwrap();
+            ((w, h, renderer.page_size.get()), pixels)
+        };
+        let worker = std::thread::spawn(move || render(saved));
+        let (preview_size, rendered) = render(preview);
+        let (saved_size, pixels) = worker.join().unwrap();
+        assert_eq!(saved_size, preview_size);
+        assert!(pixels.iter().any(|&v| v != 255));
+        assert!(pixels == rendered, "PDFium rendered different pixels");
+    }
+
+    #[test]
+    fn save_new_retains_stream_compression() {
+        let fx = make_projection_fixture();
+        let compressed_bytes = fx.pdf.project(&fx.state).unwrap();
+        let render_bytes = fx.pdf.project_for_render(&fx.state).unwrap();
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mpmb-save-compress-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let saved_path = dir.join("saved.pdf");
+
+        fx.pdf.save_new(&fx.state, &saved_path).unwrap();
+        let saved_bytes = std::fs::read(&saved_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(saved_bytes, compressed_bytes);
+        assert!(saved_bytes.len() < render_bytes.len());
+
+        let saved_doc = Document::load_mem(&saved_bytes).unwrap();
+        assert_eq!(
+            stream_filter_name(widget_ap_stream(&saved_doc, fx.field_id)),
+            Some(b"FlateDecode".as_slice())
+        );
+        let raw_stream = saved_doc
+            .get_object(fx.raw_content_id)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(
+            stream_filter_name(raw_stream),
+            Some(b"FlateDecode".as_slice())
+        );
+    }
+}
+
 #[cfg(test)]
 mod action_tests {
     use super::*;

@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use libloading::Library;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn resolve_pdfium_path_from(
     env_override: Option<String>,
@@ -63,7 +64,10 @@ pub fn resolve_pdfium_path() -> PathBuf {
     )
 }
 type Handle = *mut c_void;
-static USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+// PDFium calls must be serialized, and its V8 platform cannot restart after
+// FPDF_DestroyLibrary. Keep the first successful initialization alive for the
+// process, even when there are temporarily no renderers.
+static PDFIUM: Mutex<Option<Arc<Library>>> = Mutex::new(None);
 #[repr(C)]
 struct Writer {
     version: i32,
@@ -85,31 +89,36 @@ unsafe extern "C" fn write_block(
 }
 // Only rendering is delegated to PDFium. No PDFium form environment/JS isolate is created.
 pub struct Renderer {
-    lib: Library,
+    lib: Arc<Library>,
     pub page_size: std::cell::Cell<(f32, f32)>,
 }
 impl Renderer {
     pub fn new() -> Result<Self> {
-        let path = resolve_pdfium_path();
-        unsafe {
-            let lib = Library::new(&path).map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to load PDFium library from {}: {e} (set MPMB_PDFIUM to override)",
-                    path.display()
-                )
-            })?;
-            let mut users = USERS.lock().unwrap();
-            if *users == 0 {
+        let mut shared = PDFIUM.lock().unwrap();
+        let lib = if let Some(lib) = shared.as_ref() {
+            Arc::clone(lib)
+        } else {
+            let path = resolve_pdfium_path();
+            let lib = unsafe {
+                let lib = Library::new(&path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to load PDFium library from {}: {e} (set MPMB_PDFIUM to override)",
+                        path.display()
+                    )
+                })?;
                 (lib.get::<unsafe extern "C" fn()>(b"FPDF_InitLibrary\0")?)();
-            }
-            *users += 1;
-            Ok(Self {
-                lib,
-                page_size: std::cell::Cell::new((0., 0.)),
-            })
-        }
+                Arc::new(lib)
+            };
+            *shared = Some(Arc::clone(&lib));
+            lib
+        };
+        Ok(Self {
+            lib,
+            page_size: std::cell::Cell::new((0., 0.)),
+        })
     }
     pub fn print_copy(&self, bytes: &[u8], pages: &[i32]) -> Result<Vec<u8>> {
+        let _pdfium = PDFIUM.lock().unwrap();
         unsafe {
             // Resolve all entry points before acquiring native handles so an
             // unavailable symbol cannot leak a document.
@@ -209,6 +218,7 @@ impl Renderer {
         width: usize,
         transparent: bool,
     ) -> Result<(usize, usize, Vec<u8>)> {
+        let _pdfium = PDFIUM.lock().unwrap();
         unsafe {
             macro_rules! call { ($name:literal, $ty:ty $(,$a:expr)*) => { (self.lib.get::<$ty>(concat!($name,"\0").as_bytes())?)($($a),*) }; }
             let doc = call!(
@@ -326,27 +336,30 @@ impl Renderer {
         }
     }
 }
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        let mut users = USERS.lock().unwrap();
-        *users -= 1;
-        if *users != 0 {
-            return;
-        }
-        unsafe {
-            if let Ok(f) = self
-                .lib
-                .get::<unsafe extern "C" fn()>(b"FPDF_DestroyLibrary\0")
-            {
-                f();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_renderer_keeps_pdfium_alive_for_the_next_one() {
+        if !resolve_pdfium_path().is_file()
+            && std::env::var("MPMB_PDFIUM")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            return;
+        }
+        let previous = {
+            let renderer = Renderer::new().unwrap();
+            Arc::downgrade(&renderer.lib)
+        };
+        let live = previous
+            .upgrade()
+            .expect("PDFium unloaded between renderers");
+        let next = Renderer::new().unwrap();
+        assert!(Arc::ptr_eq(&live, &next.lib));
+    }
 
     #[test]
     fn resolve_pdfium_prefers_env_then_bundled_executable_dir() {
