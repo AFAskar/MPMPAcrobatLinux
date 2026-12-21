@@ -301,7 +301,7 @@ pub fn filter_fields<'a>(
     page_widget_names: &BTreeSet<String>,
 ) -> Vec<&'a FieldCatalogEntry> {
     let needle = query.trim().to_ascii_lowercase();
-    catalog
+    let mut matches: Vec<&'a FieldCatalogEntry> = catalog
         .iter()
         .filter(|entry| {
             if !needle.is_empty() && !entry.name.to_ascii_lowercase().contains(&needle) {
@@ -313,7 +313,11 @@ pub fn filter_fields<'a>(
                 FieldFilter::Writable => !entry.readonly && entry.kind != "button",
             }
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        matches.sort_by_key(|entry| !entry.name.eq_ignore_ascii_case(&needle));
+    }
+    matches
 }
 
 pub fn pdf_rect_to_screen(
@@ -415,6 +419,59 @@ mod tests {
                 .map(|e| e.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["Str Mod"]
+        );
+    }
+
+    #[test]
+    fn field_filter_ranks_exact_name_match_first_and_preserves_remaining_order() {
+        let catalog = vec![
+            FieldCatalogEntry {
+                name: "AC.Str".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+            FieldCatalogEntry {
+                name: "Extra.Str.Bonus".into(),
+                kind: "text".into(),
+                readonly: false,
+            },
+            FieldCatalogEntry {
+                name: "Str Mod".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+            FieldCatalogEntry {
+                name: "Str".into(),
+                kind: "text".into(),
+                readonly: false,
+            },
+            FieldCatalogEntry {
+                name: "Str Save".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+        ];
+        let on_page = BTreeSet::from(["AC.Str".into(), "Str".into(), "Str Save".into()]);
+        assert_eq!(
+            filter_fields(&catalog, "str", FieldFilter::All, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "AC.Str", "Extra.Str.Bonus", "Str Mod", "Str Save"]
+        );
+        assert_eq!(
+            filter_fields(&catalog, "  STR  ", FieldFilter::CurrentPage, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "AC.Str", "Str Save"]
+        );
+        assert_eq!(
+            filter_fields(&catalog, "Str", FieldFilter::Writable, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "Extra.Str.Bonus"]
         );
     }
 
