@@ -85,7 +85,10 @@ pub fn draw_combat_dashboard(
     state.prune_stale_turn_results(snapshot);
 
     // Keyboard shortcuts when no text field has focus
-    if !ctx.wants_keyboard_input() && ctx.memory(|m| m.top_modal_layer().is_none()) {
+    if ui.is_enabled()
+        && !ctx.wants_keyboard_input()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             if let Err(err) = roll_all_with_rng(snapshot, state, &mut default_roll_die) {
                 state.last_error = Some(err);

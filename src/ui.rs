@@ -1307,7 +1307,7 @@ impl Reader {
         };
         let draft = self.pending_draft();
         let pdf = Arc::clone(&self.pdf);
-        self.rt.start_action(move |rt| {
+        if !self.rt.start_action(move |rt| {
             let mut committed_draft = false;
             if let Some((field, val)) = draft {
                 if let Err(err) = rt.user_edit(&field, &json!(val)) {
@@ -1331,7 +1331,10 @@ impl Reader {
                 committed_draft,
                 close_after,
             }
-        });
+        }) {
+            self.save_error =
+                Some("Could not start saving. The document worker is unavailable.".into());
+        }
     }
 
     fn ensure_fresh_save_path(&mut self) {
@@ -1356,8 +1359,11 @@ impl Reader {
     }
 
     fn open_confirm_close(&mut self) {
-        self.ensure_fresh_save_path();
-        self.clear_save_error();
+        // A close request can arrive while Save Copy is still in progress.
+        // Keep the failed path and its error together so the user can retry.
+        if self.save_error.is_none() {
+            self.ensure_fresh_save_path();
+        }
         self.save_modal_open = false;
         self.confirm_close = true;
         self.save_modal_focus = true;
@@ -1669,6 +1675,9 @@ impl Reader {
         let Some(done) = self.rt.try_finish_action() else {
             return;
         };
+        // Completion follows every event for this action, including a final
+        // PopAlert that may have arrived after poll_dialog_events().
+        self.dialog_rx.try_iter().for_each(drop);
         self.dialog_stack.clear();
         match done {
             ActionCompletion::Standard {
@@ -1800,7 +1809,7 @@ impl Reader {
         }
         if self.pending_close {
             self.pending_close = false;
-            if self.unsaved || self.editor.dirty {
+            if self.unsaved || self.editor.dirty || self.save_error.is_some() {
                 self.open_confirm_close();
             } else {
                 self.allow_close = true;
@@ -1917,7 +1926,7 @@ impl Reader {
                             if let Some(r) =
                                 slot.dialog.render_dialog_body_and_footer(ui, p, slot.id)
                             {
-                                reply = Some(r);
+                                reply.get_or_insert(r);
                             }
                         });
                     });
@@ -2210,7 +2219,7 @@ impl Reader {
     }
 
     fn draw_save_modal(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.save_modal_open {
+        if !self.save_modal_open || !self.dialog_stack.is_empty() {
             return;
         }
         let modal = egui::Modal::new("save-copy".into())
@@ -3238,7 +3247,7 @@ impl eframe::App for Reader {
             || self.save_modal_open
             || !self.dialog_stack.is_empty()
             || self.rt.is_busy();
-        if self.confirm_close {
+        if self.confirm_close && self.dialog_stack.is_empty() {
             let busy = self.rt.is_busy();
             let modal = egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
                 ui.set_width(448.0);
@@ -3294,7 +3303,7 @@ impl eframe::App for Reader {
                         });
                 }
             });
-            if modal.should_close() && !busy {
+            if modal.should_close() && !self.rt.is_busy() {
                 self.confirm_close = false;
                 self.clear_save_error();
             }
@@ -3516,12 +3525,13 @@ impl Dialog {
             .unwrap_or_default()
             .into_iter()
             .collect();
+        self.images
+            .retain(|k, _| next_values.contains_key(k) && self.values.get(k) == next_values.get(k));
+        self.popup_options
+            .retain(|k, _| next_values.contains_key(k));
         for (k, v) in &next_values {
             if v.is_object() {
                 self.popup_options.insert(k.clone(), v.clone());
-            }
-            if self.values.get(k) != Some(v) {
-                self.images.remove(k);
             }
         }
         self.description = data["description"].clone();
@@ -3819,7 +3829,8 @@ impl Dialog {
                         if let Some(r) =
                             self.element_inner(ui, &description, !hoisted.is_empty(), wrap_budget)
                         {
-                            reply = Some(r);
+                            // An edit losing focus must not replace a footer click.
+                            reply.get_or_insert(r);
                         }
                     });
             });
@@ -5676,9 +5687,7 @@ mod dialog_tests {
             .call(|rt| rt.eval("app.alert('unexpected')"))
             .unwrap()
             .is_err());
-        assert!(dialog_rx
-            .try_iter()
-            .all(|ev| matches!(ev, DialogEvent::PopAlert)));
+        assert!(dialog_rx.try_recv().is_err());
 
         // Launch a multi-callback dialog on the worker thread (mimicking Classes + and a nested alert).
         assert!(rt.start_action(|rt| {

@@ -115,6 +115,9 @@ impl InteractionHandler for DesktopBridge {
         if self.egui_ctx.get().is_none() {
             return alert(value);
         }
+        if !self.interactive_action.load(Ordering::Relaxed) {
+            bail!("Cannot open an alert during a synchronous reader query");
+        }
         let _guard = AlertPopGuard(self);
         let mut values = initial_alert_values(value);
         loop {
