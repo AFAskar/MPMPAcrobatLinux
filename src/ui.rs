@@ -2923,7 +2923,201 @@ fn select_option(value: &mut Value, path: &[String], multiple: bool) {
         old.abs().max(1)
     });
 }
+struct HoistedAction {
+    element: Value,
+    enabled: bool,
+}
+
+fn static_text_wrap_width(e: &Value, display: &str, wrap_budget: f32) -> Option<f32> {
+    let cap = wrap_budget.max(220.0);
+    if let Some(w) = e["width"].as_f64().filter(|w| *w > 0.0) {
+        Some((w as f32).clamp(120.0, cap))
+    } else if let Some(cw) = e["char_width"].as_f64().filter(|cw| *cw > 0.0) {
+        Some((cw as f32 * 6.8).clamp(120.0, cap))
+    } else if e["wrap_name"].as_bool().unwrap_or(false) || display.chars().count() > 64 {
+        Some(cap)
+    } else {
+        None
+    }
+}
+
 impl Dialog {
+    fn is_primary_action(&self, e: &Value) -> bool {
+        let kind = e["type"].as_str().unwrap_or("view");
+        let id = e["item_id"].as_str().unwrap_or("");
+        matches!(kind, "ok" | "ok_cancel" | "ok_cancel_other")
+            || (self.alert_type.is_some() && id == "__alert_actions")
+    }
+
+    fn collect_hoisted_actions(
+        &self,
+        e: &Value,
+        parent_enabled: bool,
+        out: &mut Vec<HoistedAction>,
+    ) {
+        let id = e["item_id"].as_str().unwrap_or("");
+        if self.visible[id] == false || e["height"].as_i64().unwrap_or(0) < 0 {
+            return;
+        }
+        let enabled = parent_enabled && self.enabled[id] != false;
+        if self.is_primary_action(e) {
+            out.push(HoistedAction {
+                element: e.clone(),
+                enabled,
+            });
+            return;
+        }
+        if let Some(children) = e["elements"].as_array() {
+            for child in children {
+                self.collect_hoisted_actions(child, enabled, out);
+            }
+        }
+    }
+
+    fn render_ok_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: Option<&Palette>,
+        e: &Value,
+    ) -> Option<Value> {
+        let id = e["item_id"].as_str().unwrap_or("");
+        let kind = e["type"].as_str().unwrap_or("ok");
+        let wants_focus = !id.is_empty() && self.focus.as_deref() == Some(id) && !self.focus_requested;
+        let mut reply = None;
+        ui.horizontal_wrapped(|ui| {
+            let ok_label = readable_display_text(e["ok_name"].as_str().unwrap_or("OK"));
+            let ok_resp = if let Some(palette) = p {
+                theme::accent_button(ui, palette, ok_label.as_ref())
+            } else {
+                ui.button(ok_label.as_ref())
+            };
+            if wants_focus {
+                ok_resp.request_focus();
+                self.focus_requested = true;
+            }
+            if ok_resp.clicked() {
+                reply = Some(json!({"result":"ok"}));
+            }
+            if kind == "ok_cancel_other"
+                && ui
+                    .button(
+                        readable_display_text(e["other_name"].as_str().unwrap_or("Other")).as_ref(),
+                    )
+                    .clicked()
+            {
+                reply = Some(json!({"result":"other"}));
+            }
+            if kind != "ok"
+                && ui
+                    .button(
+                        readable_display_text(e["cancel_name"].as_str().unwrap_or("Cancel"))
+                            .as_ref(),
+                    )
+                    .clicked()
+            {
+                reply = Some(json!({"result":"cancel"}));
+            }
+        });
+        reply
+    }
+
+    fn render_footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        actions: &[HoistedAction],
+    ) -> Option<Value> {
+        let mut reply = None;
+        ui.horizontal_wrapped(|ui| {
+            for (idx, action) in actions.iter().enumerate() {
+                ui.push_id(("footer-action", idx), |ui| {
+                    ui.add_enabled_ui(action.enabled, |ui| {
+                        let kind = action.element["type"].as_str().unwrap_or("view");
+                        if matches!(kind, "ok" | "ok_cancel" | "ok_cancel_other") {
+                            if let Some(r) = self.render_ok_buttons(ui, Some(p), &action.element) {
+                                reply = Some(r);
+                            }
+                        } else if let Some(buttons) = action.element["elements"].as_array() {
+                            for (bidx, btn) in buttons.iter().enumerate() {
+                                let bid = btn["item_id"].as_str().unwrap_or("");
+                                if self.visible[bid] == false {
+                                    continue;
+                                }
+                                let b_enabled = self.enabled[bid] != false;
+                                ui.add_enabled_ui(b_enabled, |ui| {
+                                    let caption = self
+                                        .values
+                                        .get(bid)
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| btn["name"].as_str().unwrap_or("OK"));
+                                    let label = readable_display_text(caption);
+                                    let response = if bidx == 0 {
+                                        theme::accent_button(ui, p, label.as_ref())
+                                    } else {
+                                        ui.button(label.as_ref())
+                                    };
+                                    if self.focus.as_deref() == Some(bid) && !self.focus_requested {
+                                        response.request_focus();
+                                        self.focus_requested = true;
+                                    }
+                                    if response.clicked() {
+                                        reply = Some(json!({"event": bid}));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        reply
+    }
+
+    fn render_dialog_body_and_footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        scroll_salt: u64,
+    ) -> Option<Value> {
+        let description = self.description.clone();
+        let mut hoisted = Vec::new();
+        self.collect_hoisted_actions(&description, true, &mut hoisted);
+        let mut reply = None;
+        if !hoisted.is_empty() {
+            let footer_frame = egui::Frame::new()
+                .fill(p.toolbar_bg)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+            egui::TopBottomPanel::bottom(egui::Id::new(("dialog-footer", scroll_salt)))
+                .frame(footer_frame)
+                .show_inside(ui, |ui| {
+                    if let Some(r) = self.render_footer(ui, p, &hoisted) {
+                        reply = Some(r);
+                    }
+                });
+        }
+        let body_frame = egui::Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(egui::Margin::same(12));
+        egui::CentralPanel::default()
+            .frame(body_frame)
+            .show_inside(ui, |ui| {
+                let wrap_budget = (ui.available_width() - 24.0).clamp(220.0, 680.0);
+                egui::ScrollArea::both()
+                    .id_salt(("dialog-body", scroll_salt))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(r) =
+                            self.element_inner(ui, &description, !hoisted.is_empty(), wrap_budget)
+                        {
+                            reply = Some(r);
+                        }
+                    });
+            });
+        reply
+    }
+
     fn dismiss_alert(&mut self, ctx: &egui::Context) -> bool {
         let Some(kind) = self.alert_type else {
             return false;
@@ -2944,9 +3138,22 @@ impl Dialog {
     }
 
     fn element(&mut self, ui: &mut egui::Ui, e: &Value) -> Option<Value> {
+        self.element_inner(ui, e, false, 640.0)
+    }
+
+    fn element_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        e: &Value,
+        skip_primary_actions: bool,
+        wrap_budget: f32,
+    ) -> Option<Value> {
         let id = e["item_id"].as_str().unwrap_or("");
         let kind = e["type"].as_str().unwrap_or("view");
         if self.visible[id] == false || e["height"].as_i64().unwrap_or(0) < 0 {
+            return None;
+        }
+        if skip_primary_actions && self.is_primary_action(e) {
             return None;
         }
         let mut reply = None;
@@ -2962,7 +3169,12 @@ impl Dialog {
                         .show(ui, |ui| {
                             for (i, c) in children.iter().enumerate() {
                                 ui.push_id(i, |ui| {
-                                    if let Some(r) = self.element(ui, c) {
+                                    if let Some(r) = self.element_inner(
+                                        ui,
+                                        c,
+                                        skip_primary_actions,
+                                        wrap_budget,
+                                    ) {
                                         reply = Some(r)
                                     }
                                 });
@@ -2976,7 +3188,12 @@ impl Dialog {
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.vertical(|ui| {
-                                    if let Some(r) = self.element(ui, c) {
+                                    if let Some(r) = self.element_inner(
+                                        ui,
+                                        c,
+                                        skip_primary_actions,
+                                        wrap_budget,
+                                    ) {
                                         reply = Some(r)
                                     }
                                 });
@@ -2986,7 +3203,9 @@ impl Dialog {
                 } else {
                     for (i, c) in children.iter().enumerate() {
                         ui.push_id(i, |ui| {
-                            if let Some(r) = self.element(ui, c) {
+                            if let Some(r) =
+                                self.element_inner(ui, c, skip_primary_actions, wrap_budget)
+                            {
                                 reply = Some(r)
                             }
                         });
@@ -3022,7 +3241,15 @@ impl Dialog {
             match kind {
                 "static_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
-                    ui.label(styled_text(s));
+                    let display = readable_display_text(s);
+                    if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
+                        ui.scope(|ui| {
+                            ui.set_max_width(max_w);
+                            ui.add(egui::Label::new(styled_text(s)).wrap());
+                        });
+                    } else {
+                        ui.label(styled_text(s));
+                    }
                 }
                 "link_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
@@ -3223,37 +3450,9 @@ impl Dialog {
                     }
                 }
                 "ok" | "ok_cancel" | "ok_cancel_other" => {
-                    ui.horizontal(|ui| {
-                        let ok_label =
-                            readable_display_text(e["ok_name"].as_str().unwrap_or("OK"));
-                        if ui.button(ok_label.as_ref()).clicked() {
-                            reply = Some(json!({"result":"ok"}))
-                        }
-                        if kind == "ok_cancel_other"
-                            && ui
-                                .button(
-                                    readable_display_text(
-                                        e["other_name"].as_str().unwrap_or("Other"),
-                                    )
-                                    .as_ref(),
-                                )
-                                .clicked()
-                        {
-                            reply = Some(json!({"result":"other"}));
-                        }
-                        if kind != "ok"
-                            && ui
-                                .button(
-                                    readable_display_text(
-                                        e["cancel_name"].as_str().unwrap_or("Cancel"),
-                                    )
-                                    .as_ref(),
-                                )
-                                .clicked()
-                        {
-                            reply = Some(json!({"result":"cancel"}))
-                        }
-                    });
+                    if let Some(r) = self.render_ok_buttons(ui, None, e) {
+                        reply = Some(r);
+                    }
                 }
                 "image" => {
                     if !self.images.contains_key(id) {
@@ -3349,14 +3548,10 @@ impl eframe::App for Dialog {
             theme::apply(ctx, self.theme_mode);
             self.theme_applied = true;
         }
+        let palette = Palette::for_mode(self.theme_mode);
         let dialog_title =
             readable_display_text(self.description["name"].as_str().unwrap_or("MPMB dialog"));
-        header::show(
-            ctx,
-            &Palette::for_mode(self.theme_mode),
-            dialog_title.as_ref(),
-            false,
-        );
+        header::show(ctx, &palette, dialog_title.as_ref(), false);
         if self.dismiss_alert(ctx) {
             return;
         }
@@ -3389,27 +3584,22 @@ impl eframe::App for Dialog {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::both().show(ui, |ui| {
-                let description = self.description.clone();
-                if let Some(mut r) = self.element(ui, &description) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                if let Some(mut r) = self.render_dialog_body_and_footer(ui, &palette, 0) {
                     r["values"] = json!(self.values);
                     *self.result.lock().unwrap() = r;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
-        });
     }
 }
 
-pub fn alert(value: &Value) -> Result<Value> {
-    let mut elements = vec![json!({"type":"static_text","name":value["cMsg"],"item_id":"body"})];
-    let mut values = json!({});
+fn build_alert_request(value: &Value, values: &Value) -> (i64, Value) {
+    let mut elements = vec![json!({"type":"static_text","name":value["cMsg"],"item_id":"body","wrap_name":true})];
     if !value["oCheckbox"].is_null() {
         elements.push(json!({"type":"check_box","name":value["oCheckbox"]["cMsg"].as_str().unwrap_or("Do not show this message again"),"item_id":"ckbx"}));
-        values["ckbx"] = json!(value["oCheckbox"]["bInitialValue"]
-            .as_bool()
-            .unwrap_or(false));
     }
     let kind = value["nType"].as_i64().unwrap_or(0);
     let buttons: Vec<(&str, i32)> = match kind {
@@ -3418,13 +3608,40 @@ pub fn alert(value: &Value) -> Result<Value> {
         3 => vec![("Yes", 4), ("No", 3), ("Cancel", 2)],
         _ => vec![("OK", 1)],
     };
-    elements.push(json!({"type":"view","align_children":"align_row","elements":buttons.iter().map(|(label,number)|json!({"type":"button","name":label,"item_id":format!("btn{number}")})).collect::<Vec<_>>()}));
+    elements.push(json!({
+        "type":"view",
+        "item_id":"__alert_actions",
+        "align_children":"align_row",
+        "elements":buttons.iter().map(|(label,number)|json!({"type":"button","name":label,"item_id":format!("btn{number}")})).collect::<Vec<_>>()
+    }));
+    let req = json!({
+        "description":{"name":value["cTitle"].as_str().unwrap_or("MPMB"),"elements":elements},
+        "values":values,
+        "enabled":{},
+        "visible":{},
+        "alert_type":kind,
+        "focus":format!("btn{}",buttons[0].1)
+    });
+    (kind, req)
+}
+
+fn initial_alert_values(value: &Value) -> Value {
+    let mut values = json!({});
+    if !value["oCheckbox"].is_null() {
+        values["ckbx"] = json!(value["oCheckbox"]["bInitialValue"]
+            .as_bool()
+            .unwrap_or(false));
+    }
+    values
+}
+
+pub fn alert(value: &Value) -> Result<Value> {
+    let mut values = initial_alert_values(value);
     loop {
-        let reply = modal(
-            &json!({"description":{"name":value["cTitle"].as_str().unwrap_or("MPMB"),"elements":elements},"values":values,"enabled":{},"visible":{},"alert_type":kind,"focus":format!("btn{}",buttons[0].1)}),
-        )?;
+        let (kind, request) = build_alert_request(value, &values);
+        let reply = modal(&request)?;
         if let Some(v) = reply.get("values") {
-            values = v.clone()
+            values = v.clone();
         }
         let event = reply["event"].as_str().unwrap_or("");
         if let Some(n) = event
@@ -4641,5 +4858,91 @@ mod dialog_tests {
             vec![],
         );
         assert_eq!(submit_count, 1);
+    }
+
+    #[test]
+    fn tall_wide_dialog_pins_primary_apply_action_visible_at_default_and_small_sizes() {
+        let mut elements: Vec<Value> = (0..40)
+            .map(|i| json!({"type":"check_box","item_id":format!("cb{i:02}"),"name":format!("Source Book Entry {i}")}))
+            .collect();
+        elements.push(json!({
+            "type": "view",
+            "align_children": "align_distribute",
+            "elements": [
+                {
+                    "type": "static_text",
+                    "item_id": "tx02",
+                    "wrap_name": true,
+                    "width": 510,
+                    "name": "Select which official and third-party sourcebooks are included or excluded before applying changes to the sheet."
+                },
+                {
+                    "type": "ok_cancel",
+                    "item_id": "appl",
+                    "ok_name": "Apply"
+                }
+            ]
+        }));
+        let desc = json!({"name": "SOURCE MATERIAL SELECTION", "elements": elements});
+
+        for (w, h) in [(960.0_f32, 720.0_f32), (420.0_f32, 320.0_f32)] {
+            let ctx = egui::Context::default();
+            let p = theme::apply(&ctx, ThemeMode::Dark);
+            let mut dialog = alert_dialog(None);
+            dialog.description = desc.clone();
+            dialog.focus = Some("appl".into());
+            let mut reply = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            reply = dialog.render_dialog_body_and_footer(ui, &p, 1);
+                        });
+                },
+            );
+            let apply_rects: Vec<egui::Rect> = output
+                .shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Apply" => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(apply_rects.len(), 1, "Apply must appear once ({w}x{h})");
+            let rect = apply_rects[0];
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= w && rect.top() >= 0.0 && rect.bottom() <= h,
+                "Apply button {rect:?} must be reachable without scrolling in {w}x{h}"
+            );
+            // Focused primary Apply responds to Enter on next frame.
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    events: vec![draft_key(egui::Key::Enter, egui::Modifiers::NONE)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            reply = dialog.render_dialog_body_and_footer(ui, &p, 1);
+                        });
+                },
+            );
+            assert_eq!(reply, Some(json!({"result":"ok"})));
+        }
     }
 }
