@@ -3360,29 +3360,6 @@ impl eframe::App for Reader {
             }
         }
         if !self.rt.is_busy() {
-            let elapsed = self.last_tick.elapsed().as_millis() as u64;
-            if elapsed > 100 {
-                self.last_tick = std::time::Instant::now();
-                let has_timers = self
-                    .rt
-                    .call(|rt| {
-                        rt.diagnostics()
-                            .ok()
-                            .and_then(|d| d["timers"].as_u64())
-                            .unwrap_or(0)
-                            > 0
-                    })
-                    .unwrap_or(false);
-                if has_timers {
-                    self.rt.start_action(move |rt| ActionCompletion::Timer {
-                        result: rt.advance(elapsed),
-                    });
-                } else {
-                    let _ = self.rt.call(move |rt| rt.advance(elapsed));
-                }
-            }
-        }
-        if !self.rt.is_busy() {
             let (next_rev, next_js_dirty, next_page) = self
                 .rt
                 .call(|rt| {
@@ -3450,6 +3427,21 @@ impl eframe::App for Reader {
             } else if self.unsaved || self.editor.dirty {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.open_confirm_close();
+            }
+        }
+        // Dispatch callbacks only after this frame's input has been handled.
+        if !self.rt.is_busy() && !self.allow_close {
+            let elapsed = self.last_tick.elapsed().as_millis() as u64;
+            if elapsed >= 100 {
+                self.last_tick = std::time::Instant::now();
+                let idle = self
+                    .rt
+                    .call(move |rt| rt.eval(&format!("__host.advanceIfIdle({elapsed})")));
+                if !matches!(idle, Ok(Ok(Value::Bool(true)))) {
+                    self.rt.start_action(move |rt| ActionCompletion::Timer {
+                        result: rt.advance(elapsed),
+                    });
+                }
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -5134,7 +5126,13 @@ mod dialog_tests {
         ));
         assert!(!unsaved);
 
-        rt.advance(100).unwrap();
+        assert_eq!(rt.eval("__host.advanceIfIdle(49)").unwrap(), true);
+        assert_eq!(rt.eval("__host.advanceIfIdle(1)").unwrap(), false);
+        assert_ne!(
+            rt.eval("getField('PC Name').valueAsString").unwrap(),
+            "Timer Updated"
+        );
+        rt.advance(1).unwrap();
         assert_eq!(
             rt.eval("getField('PC Name').valueAsString").unwrap(),
             json!("Timer Updated")

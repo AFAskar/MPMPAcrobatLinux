@@ -379,6 +379,14 @@ var __host = (function () {
     exportDataObject(params){if(typeof params==='string')params={cName:params};const result=JSON.parse(__attachment(JSON.stringify(params)));attachmentExports.push(result);},
     print(params){const result=JSON.parse(__print(JSON.stringify({params,state:JSON.parse(__host.snapshot())})));printJobs.push(result);return undefined},
     finishStartupLoad(){startupLoad=false},
+    // Desktop input stays live until a timer actually needs to run script.
+    // If one is due, leave the clock untouched for advance(ms) on the worker.
+    advanceIfIdle(ms){
+      const target=clock+ms;
+      for(const timer of timers.values())if(timer.at<=target)return false;
+      clock=target;
+      return true;
+    },
     ready(){
       let n=0;
       while(true){
