@@ -22,7 +22,7 @@ SCHEMA_VERSION = 1
 U64_MAX = (1 << 64) - 1
 PHASES = (
     "pdf_open", "runtime_init", "startup_advance", "edit_simple", "edit_calculate",
-    "ready", "snapshot", "project", "render_page", "save_pdf", "total_workflow",
+    "ready", "snapshot", "project_for_render", "render_page", "save_pdf", "total_workflow",
 )
 
 
@@ -366,7 +366,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
         candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
         diff = compare_reports(baseline, candidate)
-    except (ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(format_comparison_table(diff))

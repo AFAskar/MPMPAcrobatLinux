@@ -21,8 +21,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Ordered phase names emitted by `bench`.
 /// Note: both `edit_simple` (`PC Name`) and `edit_calculate` (`Str`) invoke `user_edit`
 /// and may trigger full document recalculation; phase keys are kept stable for reporting.
-/// Also note: `save_pdf` calls `Pdf::save_new`, which runs an internal `project`,
-/// so do not double-count `project` when interpreting `save_pdf` or `total_workflow`.
+/// Also note: `project_for_render` times the uncompressed in-memory preview projection
+/// (`Pdf::project_for_render`) used by desktop rendering, whereas `save_pdf` calls
+/// `Pdf::save_new` (which runs compressed `Pdf::project` before atomic write);
+/// do not double-count projection when interpreting `save_pdf` or `total_workflow`.
 const ALL_PHASES: &[&str] = &[
     "pdf_open",
     "runtime_init",
@@ -31,7 +33,7 @@ const ALL_PHASES: &[&str] = &[
     "edit_calculate",
     "ready",
     "snapshot",
-    "project",
+    "project_for_render",
     "render_page",
     "save_pdf",
     "total_workflow",
@@ -185,6 +187,7 @@ fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
                        --expected-sha256 <HEX>    Verify input fixture SHA-256 before timing\n\
                      Notes:\n  \
                        Both edit_simple and edit_calculate call user_edit and may recalculate.\n  \
+                       project_for_render times uncompressed render preview projection; save_pdf times compressed Pdf::save_new.\n  \
                        Pass ./-name for paths starting with '-', and ./bench to open a file named 'bench'."
                 );
                 return Ok(None);
@@ -709,8 +712,8 @@ fn run_iteration(
     }
 
     let t0 = Instant::now();
-    let projected = pdf.project(&state)?;
-    timings.insert("project".to_owned(), ns_since(t0));
+    let projected = pdf.project_for_render(&state)?;
+    timings.insert("project_for_render".to_owned(), ns_since(t0));
     if !projected.starts_with(b"%PDF-") {
         bail!("projected output is not a valid PDF");
     }
@@ -1011,6 +1014,8 @@ mod tests {
         assert!(calcs >= 150, "expected >= 150 calcs, got {calcs}");
         assert!(!timings.contains_key("render_page"));
         assert!(timings.contains_key("ready"));
+        assert!(timings.contains_key("project_for_render"));
+        assert!(!timings.contains_key("project"));
         let component_sum: u64 = timings
             .iter()
             .filter(|(k, _)| k.as_str() != "total_workflow")

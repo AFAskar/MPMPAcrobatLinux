@@ -2,7 +2,9 @@
 """Unit tests for tools/native/perf.py."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -97,10 +99,17 @@ class PerfTests(unittest.TestCase):
         extra = _make_case()
         extra["phases"]["bogus"] = extra["phases"]["save_pdf"]
         extra["phase_order"].append("bogus")
-        for bad in (missing, extra, dict(base, skip_render=False), dict(base, skip_render=0),
+        legacy = _make_case("s", {"project_for_render": 100})
+        legacy["phases"]["project"] = legacy["phases"].pop("project_for_render")
+        legacy["phase_order"] = [
+            "project" if p == "project_for_render" else p for p in legacy["phase_order"]
+        ]
+        for bad in (missing, extra, legacy, dict(base, skip_render=False), dict(base, skip_render=0),
                     dict(_make_case(skip_render=False), skip_render=True)):
             with self.assertRaises(ValueError):
                 perf.compare_reports(bad, bad)
+        with self.assertRaises(ValueError):
+            perf.compare_reports(legacy, _make_case("s", {"project_for_render": 100}))
 
         for samples in ([10], [True] * 3, [-1, 0, 0], [perf.U64_MAX + 1] * 3):
             bad = _make_case()
@@ -139,6 +148,20 @@ class PerfTests(unittest.TestCase):
                 pb = Path(tmp) / f"bad-{i}.json"
                 pb.write_text(raw, encoding="utf-8")
                 self.assertEqual(perf.main(["compare", str(pv), str(pb)]), 2)
+
+    def test_compare_missing_file_returns_exit_2(self) -> None:
+        valid = _make_case("s", {"save_pdf": 100})
+        with tempfile.TemporaryDirectory() as tmp:
+            pv = Path(tmp) / "valid.json"
+            missing = Path(tmp) / "missing.json"
+            pv.write_text(json.dumps(valid), encoding="utf-8")
+            for argv in (["compare", str(missing), str(pv)], ["compare", str(pv), str(missing)]):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = perf.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("error:", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
 
     def test_cli_gates_and_threshold_bounds(self) -> None:
         cases = {
