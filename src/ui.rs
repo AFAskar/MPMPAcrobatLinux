@@ -5160,6 +5160,35 @@ mod dialog_tests {
     }
 
     #[test]
+    fn save_after_dialog_drains_resume_chain_without_firing_background_timer() {
+        let rt = Runtime::new(&class_test_pdf(), vec![], vec![], false, None, None).unwrap();
+        rt.eval(
+            r#"
+            var tick = 0, events = [];
+            __host.desktopNow = () => tick;
+            app.setTimeOut("events.push('background')", 5000);
+            tick = 3000; // Time spent in a validation dialog during Save Copy.
+            this.delay = true;
+            function resume() { events.push('resume'); this.delay = false; }
+            app.setTimeOut("app.setTimeOut('resume()', 100)", 100);
+            "#,
+        )
+        .unwrap();
+        rt.ready().unwrap();
+        assert_eq!(rt.eval("events").unwrap(), json!(["resume"]));
+        assert_eq!(
+            rt.eval("tick = 3010; __host.desktopTimersDue()").unwrap(),
+            false
+        );
+        assert_eq!(
+            rt.eval("tick = 5000; __host.desktopTimersDue()").unwrap(),
+            true
+        );
+        rt.advance(0).unwrap();
+        assert_eq!(rt.eval("events").unwrap(), json!(["resume", "background"]));
+    }
+
+    #[test]
     fn default_save_path_targets_writable_source_directory_without_overwriting() {
         let dir = std::env::temp_dir().join(format!("mpmb-default-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

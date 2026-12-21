@@ -323,6 +323,12 @@ var __host = (function () {
     eventRun(f,'U',f.value,mouse,undefined,index);if(globalThis.calculate&&app.calculate)calculateNow();
   }
   function pageWidgets(page){const result=[];for(const n of names){const f=fields[n];f._widgets.forEach((w,index)=>{const display=widgetDisplay(f,index);if(w.page===page&&display!==1&&display!==3)result.push({name:n,index,rect:w.rect,type:f.type,readonly:f.readonly})})}return result;}
+  function syncDesktopClock(host) {
+    if(!host.desktopNow)return;
+    const now=host.desktopNow();
+    clock+=now-lastDesktopTick;
+    lastDesktopTick=now;
+  }
   function advance(ms) {
     const target=clock+ms;let count=0;
     while(true){let due=Array.from(timers.values()).filter(t=>t.at<=target).sort((a,b)=>a.at-b.at||a.id-b.id)[0];if(!due)break;
@@ -383,15 +389,16 @@ var __host = (function () {
     // frame. Overdue callbacks run later on the worker via advance(0).
     desktopNow:null,
     desktopTimersDue(){
-      const now=this.desktopNow();
-      clock+=now-lastDesktopTick;
-      lastDesktopTick=now;
+      syncDesktopClock(this);
       for(const timer of timers.values())if(timer.at<=clock)return true;
       return false;
     },
     ready(){
       let n=0;
       while(true){
+        // A validation or resume dialog can spend time between frames.
+        // Account for it once before advancing to the next virtual deadline.
+        syncDesktopClock(this);
         const list=Array.from(timers.values()).sort((a,b)=>a.at-b.at||a.id-b.id);
         const startup=list.filter(x=>x.startup)[0];
         if(startup){if(++n>100)throw Error('Document startup timers did not settle');advance(Math.max(0,startup.at-clock));continue;}
