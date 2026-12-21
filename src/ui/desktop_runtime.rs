@@ -211,7 +211,20 @@ impl DesktopRuntime {
                     None,
                     Some(worker_bridge),
                     HostCapabilities::desktop(),
-                ) {
+                )
+                .and_then(|rt| {
+                    let start = std::time::Instant::now();
+                    rt.js.with(|ctx| {
+                        let host: rquickjs::Object = ctx.globals().get("__host")?;
+                        host.set(
+                            "desktopNow",
+                            rquickjs::Function::new(ctx.clone(), move || {
+                                start.elapsed().as_secs_f64() * 1000.0
+                            })?,
+                        )
+                    })?;
+                    Ok(rt)
+                }) {
                     Ok(rt) => {
                         let _ = init_tx.send(Ok(()));
                         rt

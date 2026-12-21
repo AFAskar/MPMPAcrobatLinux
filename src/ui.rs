@@ -404,7 +404,6 @@ pub fn main() -> Result<()> {
         editor,
         status: "Ready".into(),
         status_is_error: false,
-        last_tick: std::time::Instant::now(),
         bookmarks_pane_applied: false,
         save_path,
         combat_open: false,
@@ -1074,7 +1073,6 @@ struct Reader {
     editor: SidebarEditor,
     status: String,
     status_is_error: bool,
-    last_tick: std::time::Instant,
     bookmarks_pane_applied: bool,
     save_path: String,
     combat_open: bool,
@@ -3217,15 +3215,19 @@ impl eframe::App for Reader {
 
         // A script may commit edits and then fail. Reconcile the live document
         // before resolving a deferred close, preserving any action error.
+        let mut timers_due = false;
         if self.rt.is_available() {
-            let (next_rev, next_js_dirty, next_page) = self
+            let (next_rev, next_js_dirty, next_page, due) = self
                 .rt
                 .call(|rt| {
                     let (rev, dirty) = query_runtime_state(rt);
-                    let page = rt.eval("pageNum").ok().and_then(|v| v.as_i64());
-                    (rev, dirty, page)
+                    let frame = rt
+                        .eval("[pageNum, __host.desktopTimersDue()]")
+                        .unwrap_or(Value::Null);
+                    (rev, dirty, frame[0].as_i64(), frame[1] == true)
                 })
-                .unwrap_or((None, None, None));
+                .unwrap_or((None, None, None, false));
+            timers_due = due;
             if sync_runtime_dirty(
                 &mut self.render_revision,
                 &mut self.last_js_dirty,
@@ -3431,19 +3433,10 @@ impl eframe::App for Reader {
             }
         }
         // Dispatch callbacks only after this frame's input has been handled.
-        if self.rt.is_available() && !self.allow_close {
-            let elapsed = self.last_tick.elapsed().as_millis() as u64;
-            if elapsed >= 100 {
-                self.last_tick = std::time::Instant::now();
-                let idle = self
-                    .rt
-                    .call(move |rt| rt.eval(&format!("__host.advanceIfIdle({elapsed})")));
-                if !matches!(idle, Ok(Ok(Value::Bool(true)))) {
-                    self.rt.start_action(move |rt| ActionCompletion::Timer {
-                        result: rt.advance(elapsed),
-                    });
-                }
-            }
+        if timers_due && self.rt.is_available() && !self.allow_close {
+            self.rt.start_action(|rt| ActionCompletion::Timer {
+                result: rt.advance(0),
+            });
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -5119,7 +5112,9 @@ mod dialog_tests {
         let mut render_revision = rt.eval("__host.revision").unwrap().as_u64().unwrap();
         let mut unsaved = false;
 
-        // Schedule a timer callback that mutates a field asynchronously.
+        // A callback scheduled after a long action gets its entire delay.
+        rt.eval("var tick = 0, tickCount = 0; __host.desktopNow = () => tick; app.setTimeOut('tickCount++', 100); tick = 120;")
+            .unwrap();
         rt.eval("app.setTimeOut(\"getField('PC Name').value = 'Timer Updated';\", 50);")
             .unwrap();
         assert!(!sync_revision_state(
@@ -5129,13 +5124,24 @@ mod dialog_tests {
         ));
         assert!(!unsaved);
 
-        assert_eq!(rt.eval("__host.advanceIfIdle(49)").unwrap(), true);
-        assert_eq!(rt.eval("__host.advanceIfIdle(1)").unwrap(), false);
+        // A timer that was already waiting can run immediately. Its overdue
+        // deadline must not rewind the clock for the later registration.
+        assert_eq!(rt.eval("__host.desktopTimersDue()").unwrap(), true);
+        rt.advance(0).unwrap();
+        assert_eq!(rt.eval("tickCount").unwrap(), 1);
+        assert_eq!(
+            rt.eval("tick = 169; __host.desktopTimersDue()").unwrap(),
+            false
+        );
+        assert_eq!(
+            rt.eval("tick = 170; __host.desktopTimersDue()").unwrap(),
+            true
+        );
         assert_ne!(
             rt.eval("getField('PC Name').valueAsString").unwrap(),
             "Timer Updated"
         );
-        rt.advance(1).unwrap();
+        rt.advance(0).unwrap();
         assert_eq!(
             rt.eval("getField('PC Name').valueAsString").unwrap(),
             json!("Timer Updated")
