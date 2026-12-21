@@ -108,7 +108,7 @@ class PerfTests(unittest.TestCase):
                     dict(_make_case(skip_render=False), skip_render=True)):
             with self.assertRaises(ValueError):
                 perf.compare_reports(bad, bad)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "project_for_render"):
             perf.compare_reports(legacy, _make_case("s", {"project_for_render": 100}))
 
         for samples in ([10], [True] * 3, [-1, 0, 0], [perf.U64_MAX + 1] * 3):

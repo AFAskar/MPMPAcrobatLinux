@@ -19,12 +19,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Ordered phase names emitted by `bench`.
-/// Note: both `edit_simple` (`PC Name`) and `edit_calculate` (`Str`) invoke `user_edit`
-/// and may trigger full document recalculation; phase keys are kept stable for reporting.
-/// Also note: `project_for_render` times the uncompressed in-memory preview projection
-/// (`Pdf::project_for_render`) used by desktop rendering, whereas `save_pdf` calls
-/// `Pdf::save_new` (which runs compressed `Pdf::project` before atomic write);
-/// do not double-count projection when interpreting `save_pdf` or `total_workflow`.
+/// Both edits can trigger full recalculation. Desktop previews skip the final
+/// compression pass. Saving includes a separate compressed projection and write.
 const ALL_PHASES: &[&str] = &[
     "pdf_open",
     "runtime_init",
@@ -187,7 +183,7 @@ fn parse_args(args: &[String]) -> Result<Option<BenchConfig>> {
                        --expected-sha256 <HEX>    Verify input fixture SHA-256 before timing\n\
                      Notes:\n  \
                        Both edit_simple and edit_calculate call user_edit and may recalculate.\n  \
-                       project_for_render times uncompressed render preview projection; save_pdf times compressed Pdf::save_new.\n  \
+                       project_for_render measures desktop preview preparation. save_pdf includes compression and writing.\n  \
                        Pass ./-name for paths starting with '-', and ./bench to open a file named 'bench'."
                 );
                 return Ok(None);

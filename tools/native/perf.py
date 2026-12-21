@@ -144,6 +144,8 @@ def _validate_case(fixture: str, report: dict[str, Any], role: str) -> dict[str,
     expected = tuple(p for p in PHASES if not (skip_render and p == "render_page"))
     expected_set = set(expected)
     phases = report.get("phases")
+    if isinstance(phases, dict) and "project" in phases:
+        raise ValueError(f"{role} '{fixture}' measured compressed projection. Regenerate with project_for_render.")
     if not isinstance(phases, dict) or set(phases) != expected_set:
         raise ValueError(f"{role} '{fixture}': phases must match schema {SCHEMA_VERSION} phases")
     order = report.get("phase_order", list(phases))
@@ -366,7 +368,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
         candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
         diff = compare_reports(baseline, candidate)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(format_comparison_table(diff))
