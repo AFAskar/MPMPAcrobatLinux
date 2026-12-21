@@ -298,6 +298,16 @@ pub fn main() -> Result<()> {
         std::fs::create_dir_all(dir)?;
         std::env::set_var("MPMB_UI_SMOKE_DIR", dir);
     }
+    let app = build_reader(pdf, reader_theme, smoke)?;
+    eframe::run_native(
+        "MPMB Linux Reader",
+        options(),
+        Box::new(|_| Ok(Box::new(app))),
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))
+}
+
+fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) -> Result<Reader> {
     let mut smoke_dialogs = if smoke.is_some() {
         vec![json!({"result":"ok"})]
     } else {
@@ -362,7 +372,7 @@ pub fn main() -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     );
-    let app = Reader {
+    Ok(Reader {
         doc_title,
         menu_images: BTreeMap::new(),
         render_revision: initial_rev,
@@ -410,14 +420,9 @@ pub fn main() -> Result<()> {
         combat_state: CombatDashboardState::default(),
         combat_snapshot: CombatSheetSnapshot::default(),
         combat_snapshot_rev: None,
-    };
-    eframe::run_native(
-        "MPMB Linux Reader",
-        options(),
-        Box::new(|_| Ok(Box::new(app))),
-    )
-    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    })
 }
+
 fn options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -5070,44 +5075,7 @@ mod dialog_tests {
 
     #[test]
     fn timer_revision_change_marks_document_unsaved_for_close_prompt() {
-        let mut doc = lopdf::Document::new();
-        let page = doc.add_object(lopdf::dictionary! {
-            "Type" => "Page",
-            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()]
-        });
-        let pages = doc.add_object(lopdf::dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![page.into()],
-            "Count" => 1
-        });
-        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
-        let field = doc.add_object(lopdf::dictionary! {
-            "FT" => "Tx",
-            "T" => lopdf::Object::string_literal("PC Name"),
-            "V" => lopdf::Object::string_literal("Initial"),
-            "Subtype" => "Widget",
-            "Rect" => vec![10.into(), 10.into(), 120.into(), 30.into()],
-            "P" => page,
-            "F" => 4
-        });
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", vec![field.into()]);
-        let form = doc.add_object(lopdf::dictionary! {"Fields" => vec![field.into()]});
-        let root = doc.add_object(lopdf::dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages,
-            "AcroForm" => form
-        });
-        doc.trailer.set("Root", root);
-
-        let dir = std::env::temp_dir().join(format!("mpmb-timer-unsaved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("timer.pdf");
-        doc.save(&path).unwrap();
-
-        let pdf = Arc::new(Pdf::open(&path).unwrap());
+        let pdf = single_field_pdf("PC Name", "Initial");
         let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         let mut render_revision = rt.eval("__host.revision").unwrap().as_u64().unwrap();
         let mut unsaved = false;
@@ -5156,7 +5124,81 @@ mod dialog_tests {
             unsaved,
             "timer-driven field change must mark document unsaved"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_close_after_failed_action_protects_only_completed_edits() {
+        if !crate::render::resolve_pdfium_path().is_file()
+            && std::env::var("MPMB_PDFIUM")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            return;
+        }
+        let pdf = single_field_pdf("PC Name", "Initial");
+        for (timer, edited) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut reader = build_reader(Arc::clone(&pdf), ThemeMode::Dark, None).unwrap();
+            let ctx = egui::Context::default();
+            reader.bridge.attach_context(&ctx);
+            let edit = if edited {
+                "getField('PC Name').value = 'Completed';"
+            } else {
+                ""
+            };
+            let script = format!("{edit} app.alert('Waiting'); throw Error('action failed')");
+            if timer {
+                reader
+                    .rt
+                    .call(move |rt| rt.eval(&format!("app.setTimeOut({}, 1)", json!(script))))
+                    .unwrap()
+                    .unwrap();
+            } else {
+                reader.start_standard_action(move |rt| rt.eval(&script).map(|_| ()), false);
+            }
+
+            // Request close while the worker is blocked on the alert.
+            let mut frame = eframe::Frame::_new_kittest();
+            let start = std::time::Instant::now();
+            let mut sent_close = false;
+            while !sent_close || reader.rt.is_busy() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "timer={timer}, edited={edited}"
+                );
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960., 640.),
+                    )),
+                    ..Default::default()
+                };
+                if !sent_close && !reader.dialog_stack.is_empty() {
+                    input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .events
+                        .push(egui::ViewportEvent::Close);
+                    sent_close = true;
+                }
+                let _ = ctx.run(input, |ctx| {
+                    eframe::App::update(&mut reader, ctx, &mut frame)
+                });
+            }
+            assert!(sent_close && !reader.pending_close);
+            assert_eq!(
+                reader.editor.value,
+                if edited { "Completed" } else { "Initial" }
+            );
+            assert!(
+                reader.status_is_error && reader.status.contains("action failed"),
+                "{}",
+                reader.status
+            );
+            assert_eq!(reader.confirm_close, edited, "timer={timer}");
+            assert_eq!(reader.allow_close, !edited, "timer={timer}");
+        }
     }
 
     #[test]
@@ -5349,6 +5391,10 @@ mod dialog_tests {
     }
 
     fn class_test_pdf() -> Arc<Pdf> {
+        single_field_pdf("Class and Levels", "Fighter 1")
+    }
+
+    fn single_field_pdf(name: &str, value: &str) -> Arc<Pdf> {
         let mut doc = lopdf::Document::new();
         let page = doc.add_object(lopdf::dictionary! {
             "Type" => "Page",
@@ -5362,8 +5408,8 @@ mod dialog_tests {
         doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
         let field = doc.add_object(lopdf::dictionary! {
             "FT" => "Tx",
-            "T" => lopdf::Object::string_literal("Class and Levels"),
-            "V" => lopdf::Object::string_literal("Fighter 1"),
+            "T" => lopdf::Object::string_literal(name),
+            "V" => lopdf::Object::string_literal(value),
             "Subtype" => "Widget",
             "Rect" => vec![10.into(), 10.into(), 120.into(), 30.into()],
             "P" => page,
