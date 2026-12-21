@@ -4,7 +4,7 @@ use rquickjs::{Context, Ctx, Exception, Function, Runtime as Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock, Mutex},
@@ -35,6 +35,22 @@ pub struct HostCapabilities {
     pub allow_host_fs: bool,
     pub allow_native_dialogs: bool,
     pub script_timeout: Option<Duration>,
+}
+
+// Fields are ordered alphabetically to preserve the top-level JSON key order
+// previously produced by `serde_json::json!` (backed by `BTreeMap`).
+#[derive(serde::Serialize)]
+struct InitialPayload<'a> {
+    attachments: &'a [Value],
+    bookmarks: &'a Value,
+    fields: &'a BTreeMap<String, crate::pdf::Field>,
+    file: &'a str,
+    info: &'a Value,
+    order: &'a [crate::pdf::CalculationEntry],
+    pages: usize,
+    path: &'a Value,
+    templates: &'a BTreeMap<&'a str, bool>,
+    trace: &'a [&'a str],
 }
 
 const DEFAULT_SERVER_SCRIPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -581,7 +597,11 @@ impl Runtime {
             )?,
         )?;
         let attachments = crate::attachments::read(&pdf.doc)?;
-        let attachment_metadata: Vec<_> = attachments.values().cloned().collect();
+        // Preserve the public dataObjects key order without copying attachment bytes.
+        let attachment_metadata = attachments
+            .values()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()?;
         let exporter = std::cell::RefCell::new(crate::attachments::Exporter::default());
         ctx.globals().set(
             "__attachment",
@@ -861,13 +881,42 @@ impl Runtime {
                 },
             )?,
         )?;
+        let template_pdf = Arc::clone(pdf);
+        let template_loader = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx, name: String| -> rquickjs::Result<String> {
+                let Some(tpl) = template_pdf.templates.get(&name) else {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        &format!("Unknown template {name}"),
+                    ));
+                };
+                serde_json::to_string(tpl)
+                    .map_err(|e| Exception::throw_message(&ctx, &format!("{e:#}")))
+            },
+        )?;
         let exposed_file = pdf.path.file_name().unwrap_or_default().to_string_lossy();
         let exposed_path: Value = if capabilities.allow_host_fs {
             json!(pdf.path)
         } else {
             json!(format!("/{exposed_file}"))
         };
-        let initial = json!({"attachments":attachment_metadata,"templates":pdf.templates,"trace":std::env::var("MPMB_TRACE_FIELDS").unwrap_or_default().split(',').collect::<Vec<_>>(),"bookmarks":pdf.bookmarks,"fields":pdf.fields,"order":pdf.order,"info":pdf.info,"file":exposed_file,"path":exposed_path,"pages":pdf.doc.get_pages().len()});
+        let trace_env = std::env::var("MPMB_TRACE_FIELDS").unwrap_or_default();
+        let trace_list: Vec<&str> = trace_env.split(',').collect();
+        let template_flags: BTreeMap<&str, bool> =
+            pdf.templates.keys().map(|k| (k.as_str(), true)).collect();
+        let initial_json = serde_json::to_string(&InitialPayload {
+            attachments: &attachment_metadata,
+            bookmarks: &pdf.bookmarks,
+            fields: &pdf.fields,
+            file: &exposed_file,
+            info: &pdf.info,
+            order: &pdf.order,
+            pages: pdf.doc.get_pages().len(),
+            path: &exposed_path,
+            templates: &template_flags,
+            trace: &trace_list,
+        })?;
         ctx.globals().set(
             "__roundRichMetric",
             Function::new(ctx.clone(), round_rich_metric)?,
@@ -876,10 +925,16 @@ impl Runtime {
             "__normalizePdfText",
             Function::new(ctx.clone(), normalize_pdf_text)?,
         )?;
-        ctx.globals().set("__initial", initial.to_string())?;
-        ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
-            .map_err(|e| anyhow!("Acrobat host: {e}: {:?}", ctx.catch()))?;
-        ctx.globals().remove("__initial")?;
+        ctx.globals().set("__templateData", template_loader)?;
+        ctx.globals().set("__initial", initial_json)?;
+        let init = ctx
+            .eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
+            .map_err(|e| anyhow!("Acrobat host: {e}: {:?}", ctx.catch()));
+        let remove_initial = ctx.globals().remove("__initial");
+        let remove_template = ctx.globals().remove("__templateData");
+        init?;
+        remove_initial?;
+        remove_template?;
         for (name, code) in &pdf.scripts {
             Self::eval_in(&ctx, code)
                 .with_context(|| format!("original document script {name}"))?;
@@ -2307,5 +2362,271 @@ mod tests {
         );
         // Subsequent valid evaluation still works on the same runtime.
         assert_eq!(rt.eval("1 + 2").unwrap(), json!(3));
+    }
+
+    fn build_template_fixture_pdf(scripts: &[(&str, &str)]) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let alpha_page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let beta_page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1,
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let alpha_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Note"),
+            "V" => Object::string_literal("tpl-default"),
+            "Rect" => vec![10.into(), 700.into(), 120.into(), 720.into()],
+            "P" => alpha_page, "F" => 4,
+        });
+        let beta_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Other"),
+            "V" => Object::string_literal("beta-default"),
+            "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
+            "P" => beta_page, "F" => 4,
+        });
+        let main_field = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("Zebra"),
+            "V" => Object::string_literal("last"),
+            "Rect" => vec![10.into(), 640.into(), 120.into(), 660.into()],
+            "P" => page, "F" => 4,
+        });
+        doc.get_dictionary_mut(alpha_page)
+            .unwrap()
+            .set("Annots", vec![alpha_field.into()]);
+        doc.get_dictionary_mut(beta_page)
+            .unwrap()
+            .set("Annots", vec![beta_field.into()]);
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Annots", vec![main_field.into()]);
+        let form = doc.add_object(dictionary! {
+            "Fields" => vec![main_field.into(), alpha_field.into(), beta_field.into()],
+        });
+        // Intentionally insert Beta before Alpha in the name tree; BTreeMap sorts them.
+        let templates_tree = doc.add_object(dictionary! {
+            "Names" => vec![
+                Object::string_literal("Beta"), Object::Reference(beta_page),
+                Object::string_literal("Alpha"), Object::Reference(alpha_page),
+            ],
+        });
+        let mut names_dict = dictionary! {
+            "Templates" => templates_tree,
+        };
+        if !scripts.is_empty() {
+            let mut js_names = Vec::with_capacity(scripts.len() * 2);
+            for (name, code) in scripts {
+                let s = doc.add_object(dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::string_literal(*code),
+                });
+                js_names.push(Object::string_literal(*name));
+                js_names.push(Object::Reference(s));
+            }
+            let js_tree = doc.add_object(dictionary! { "Names" => js_names });
+            names_dict.set("JavaScript", js_tree);
+        }
+        let names = doc.add_object(names_dict);
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages, "AcroForm" => form, "Names" => names,
+        });
+        doc.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn initial_payload_matches_legacy_json_value_and_top_level_key_order() {
+        let bytes = build_template_fixture_pdf(&[]);
+        let pdf = Pdf::open_bytes(PathBuf::from("/virtual/fixture.pdf"), &bytes).unwrap();
+        let attachments = vec![crate::attachments::DataObject {
+            name: "FAQ.pdf".into(),
+            path: "FAQ.pdf".into(),
+            size: 42,
+            mime_type: "application/pdf".into(),
+            bytes: vec![1, 2, 3],
+        }];
+        let order = vec![
+            crate::pdf::CalculationEntry::Field("Note".into()),
+            crate::pdf::CalculationEntry::Preserved { reference: (99, 0) },
+        ];
+        let trace_list = vec!["Note", "Zebra"];
+        let exposed_file = "fixture.pdf";
+        let exposed_path = json!("/virtual/fixture.pdf");
+        let pages = pdf.doc.get_pages().len();
+        let template_flags: BTreeMap<&str, bool> =
+            pdf.templates.keys().map(|k| (k.as_str(), true)).collect();
+
+        let typed_json = serde_json::to_string(&InitialPayload {
+            attachments: &serde_json::to_value(&attachments)
+                .unwrap()
+                .as_array()
+                .unwrap()[..],
+            bookmarks: &pdf.bookmarks,
+            fields: &pdf.fields,
+            file: exposed_file,
+            info: &pdf.info,
+            order: &order,
+            pages,
+            path: &exposed_path,
+            templates: &template_flags,
+            trace: &trace_list,
+        })
+        .unwrap();
+        let legacy = json!({
+            "attachments": attachments,
+            "templates": template_flags,
+            "trace": trace_list,
+            "bookmarks": pdf.bookmarks,
+            "fields": pdf.fields,
+            "order": order,
+            "info": pdf.info,
+            "file": exposed_file,
+            "path": exposed_path,
+            "pages": pages,
+        });
+        let parsed_typed: Value = serde_json::from_str(&typed_json).unwrap();
+        assert_eq!(parsed_typed, legacy);
+        assert!(typed_json.contains(r#""attachments":[{"MIMEType":"application/pdf","name":"FAQ.pdf","path":"FAQ.pdf","size":42}]"#));
+        // Attachments must never serialize raw `bytes`.
+        assert!(parsed_typed["attachments"][0].get("bytes").is_none());
+
+        // Top-level key order and field/template key order match the legacy `json!` string.
+        let engine = Engine::new().unwrap();
+        let context = Context::full(&engine).unwrap();
+        context.with(|ctx| {
+            ctx.globals().set("__a", typed_json).unwrap();
+            ctx.globals().set("__b", legacy.to_string()).unwrap();
+            let same_order: bool = ctx
+                .eval(
+                    r#"
+                    var a = JSON.parse(__a), b = JSON.parse(__b);
+                    JSON.stringify(Object.keys(a)) === JSON.stringify(Object.keys(b))
+                        && JSON.stringify(Object.keys(a.fields)) === JSON.stringify(Object.keys(b.fields))
+                        && JSON.stringify(Object.keys(a.templates)) === JSON.stringify(Object.keys(b.templates))
+                    "#,
+                )
+                .unwrap();
+            assert!(same_order);
+        });
+
+        // Each lazily serialized template matches its `json!(tpl)` value.
+        for tpl in pdf.templates.values() {
+            let parsed_tpl: Value =
+                serde_json::from_str(&serde_json::to_string(tpl).unwrap()).unwrap();
+            assert_eq!(parsed_tpl, json!(tpl));
+        }
+    }
+
+    #[test]
+    fn lazy_template_loading_survives_global_clobbering_and_preserves_spawns() {
+        let bytes = build_template_fixture_pdf(&[
+            (
+                "01_CheckClean",
+                "var hadTemplateDataGlobal = '__templateData' in globalThis;",
+            ),
+            ("02_VarCollide", "var __templateData = 'from-doc-script';"),
+            (
+                "03_ConstShadow",
+                "const __templateData = 'const-shadow'; var scriptAfterShadow = true;",
+            ),
+        ]);
+        let pdf = Arc::new(Pdf::open_bytes(PathBuf::from("/fixture.pdf"), &bytes).unwrap());
+        let rt = Runtime::new_with_capabilities(
+            &pdf,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            HostCapabilities::server_restricted(),
+        )
+        .unwrap();
+        assert_eq!(rt.loaded, 3);
+        let res = rt
+            .eval(
+                r#"
+                var alphaBefore = __host.data.templates.Alpha === true;
+                var betaBefore = __host.data.templates.Beta === true;
+                var listed = templates.map(function(t) { return t.name; }).join(',');
+                var missingNull = getTemplate('Missing') === null;
+                var protoNull = getTemplate('toString') === null && getTemplate('constructor') === null;
+                var fieldOrder = [];
+                for (var i = 0; i < numFields; i++) fieldOrder.push(getNthFieldName(i));
+
+                function throws(fn) { try { fn(); return false; } catch (e) { return true; } }
+                var skippedInvalid = throws(() => getTemplate('Alpha').spawn(99, true, false))
+                    && throws(() => getTemplate('Alpha').spawn(0, true, true))
+                    && __host.data.templates.Alpha === true;
+
+                // Clobber the global name with a throwing function before first spawn.
+                globalThis.__templateData = function() { throw Error('clobbered'); };
+                getTemplate('Alpha').spawn(1, true, false);
+                var first = __host.data.templates.Alpha;
+                var betaStillLazy = __host.data.templates.Beta === true;
+
+                // Mutate spawned field and delete the global before repeated spawn.
+                getField('P1.Alpha.Note').value = 'edited';
+                delete globalThis.__templateData;
+                getTemplate('Alpha').spawn(2, true, false);
+
+                // Shared (non-renaming) spawn reuses the base field.
+                var widgetsBefore = getField('Note')._widgets.length;
+                getTemplate('Alpha').spawn(3, false, false);
+                var widgetsAfter = getField('Note')._widgets.length;
+
+                var unknownThrew = false;
+                try { __host.spawn('Missing', 1, true, false); } catch (e) { unknownThrew = true; }
+                var protoThrew = false;
+                try { __host.spawn('toString', 1, true, false); } catch (e) { protoThrew = true; }
+                ({
+                    hadTemplateDataGlobal: hadTemplateDataGlobal,
+                    scriptAfterShadow: scriptAfterShadow,
+                    alphaBefore: alphaBefore,
+                    betaBefore: betaBefore,
+                    listed: listed,
+                    missingNull: missingNull,
+                    protoNull: protoNull,
+                    fieldOrder: fieldOrder.join(','),
+                    skippedInvalid: skippedInvalid,
+                    cached: typeof first === 'object' && first === __host.data.templates.Alpha,
+                    betaStillLazy: betaStillLazy,
+                    p1: getField('P1.Alpha.Note').valueAsString,
+                    p2: getField('P2.Alpha.Note').valueAsString,
+                    sharedAdded: widgetsAfter === widgetsBefore + 1,
+                    unknownThrew: unknownThrew,
+                    protoThrew: protoThrew
+                })
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            res,
+            json!({
+                "hadTemplateDataGlobal":false, "scriptAfterShadow":true,
+                "alphaBefore":true, "betaBefore":true, "listed":"Alpha,Beta",
+                "missingNull":true, "protoNull":true, "fieldOrder":"Note,Other,Zebra",
+                "skippedInvalid":true, "cached":true, "betaStillLazy":true,
+                "p1":"edited", "p2":"tpl-default", "sharedAdded":true,
+                "unknownThrew":true, "protoThrew":true
+            })
+        );
     }
 }

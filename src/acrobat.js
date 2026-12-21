@@ -12,6 +12,7 @@ String.prototype.replace=function(pattern,replacement){
   });
 };
 var __host = (function () {
+  const loadTemplate=typeof globalThis.__templateData==='function'?globalThis.__templateData:null;
   const data=JSON.parse(__initial), fields={}, names=[], journal=[];
   const timers=new Map(), menus={}, gaps=[], errors=[], printJobs=[], attachmentExports=[], xfdfImports=[], launchedUrls=[], assigning=new Set(), formatDirty=new Set(), formatting=new Set();
   let clock=0, timerId=0, calculating=false, pending=false, revision=0, importBatch=0, importActive=0, paneState='', startupLoad=true;
@@ -167,10 +168,17 @@ var __host = (function () {
   }
   for(const n of Object.keys(data.fields))addField(n,data.fields[n]);
   function spawn(template,index,rename,overlay){
-    const t=data.templates&&data.templates[template];if(!t)throw Error('Unknown template '+template);
+    const key=String(template);
+    let t=data.templates&&Object.prototype.hasOwnProperty.call(data.templates,key)?data.templates[key]:null;
+    if(!t)throw Error('Unknown template '+template);
     if(overlay)return unsupported('Template.spawn overlay');
     index=index===undefined?0:Number(index);rename=rename===undefined?true:!!rename;
     if(!Number.isInteger(index)||index<0||index>globalThis.numPages)throw Error('Invalid spawn page index');
+    if(t===true){
+      if(!loadTemplate)throw Error('Template loader unavailable for '+template);
+      t=JSON.parse(loadTemplate(key));
+      data.templates[key]=t;
+    }
 
     const prefix=rename?'P'+index+'.'+template+'.':'';
     for(const n of Object.keys(t.fields))if(rename&&fields[prefix+n])throw Error('Duplicate template field '+prefix+n);
@@ -598,7 +606,7 @@ Object.assign(globalThis,{
   importDataObject(){return __host.unsupported('Doc.importDataObject')},
   getNthFieldName(i){return __host.names[i]},calculateNow:__host.calculateNow,
   resetForm(list){if(typeof list==='string')list=[list];for(const n of __host.names){if(!list||list.some(x=>n===x||n.startsWith(x+'.')))__host.fields[n].value=__host.fields[n].defaultValue;}},
-  getTemplate(n){return __host.data.templates&&__host.data.templates[n]?{name:n,spawn(index,rename,overlay){return __host.spawn(n,index,rename,overlay)}}:null},
+  getTemplate(n){return __host.data.templates&&Object.prototype.hasOwnProperty.call(__host.data.templates,n)&&__host.data.templates[n]?{name:n,spawn(index,rename,overlay){return __host.spawn(n,index,rename,overlay)}}:null},
   get templates(){return Object.keys(__host.data.templates||{}).map(n=>getTemplate(n))},
   removeField:__host.removeField,deletePages:__host.deletePages,
   getPrintParams(){return {firstPage:0,lastPage:numPages-1,interactive:0,DuplexType:1,constants:{interactionLevel:{full:0,automatic:1,silent:2},duplexTypes:{Simplex:1,DuplexFlipLongEdge:2,DuplexFlipShortEdge:3}}}},
