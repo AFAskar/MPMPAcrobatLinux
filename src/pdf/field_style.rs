@@ -26,8 +26,13 @@ pub fn plain_text_inset(doc: &Document, widget: ObjectId) -> Result<f32> {
     Ok(if width == Some(0.) { 0. } else { 1. })
 }
 
+#[cfg(test)]
 pub fn color(appearance: &str) -> Result<Value> {
     let tokens: Vec<_> = appearance.split_whitespace().collect();
+    color_tokens(&tokens)
+}
+
+pub(super) fn color_tokens(tokens: &[&str]) -> Result<Value> {
     let mut result = json!(["G", 0]);
     for (index, token) in tokens.iter().enumerate() {
         let (space, count) = match *token {

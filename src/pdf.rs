@@ -13,7 +13,7 @@ use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFo
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 use structure::Template;
@@ -209,15 +209,9 @@ fn walk(
 ) -> Result<()> {
     let id = r.as_reference()?;
     let obj = resolved(d, r)?.as_dict()?;
-    let mut attrs = inherited.clone();
-    for (k, v) in obj {
-        if k != b"Kids" {
-            attrs.set(k.clone(), v.clone());
-        }
-    }
     let partial = obj.get(b"T").map(|v| text(d, v)).unwrap_or_default();
     let name = if prefix.is_empty() {
-        partial.clone()
+        partial
     } else if partial.is_empty() {
         prefix.into()
     } else {
@@ -226,8 +220,8 @@ fn walk(
     let kids = obj
         .get(b"Kids")
         .and_then(Object::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let named: Vec<_> = kids
         .iter()
         .filter(|k| {
@@ -237,6 +231,12 @@ fn walk(
         })
         .collect();
     if !named.is_empty() {
+        let mut attrs = inherited.clone();
+        for (k, v) in obj {
+            if k != b"Kids" {
+                attrs.set(k.clone(), v.clone());
+            }
+        }
         for k in named {
             walk(d, k, &name, &attrs, page_map, out)?;
         }
@@ -245,30 +245,39 @@ fn walk(
     if name.is_empty() {
         return Ok(());
     }
-    let val = |key: &[u8]| attrs.get(key).map(|x| text(d, x)).unwrap_or_default();
+    let get_attr = |key: &[u8]| obj.get(key).ok().or_else(|| inherited.get(key).ok());
+    let val = |key: &[u8]| get_attr(key).map(|x| text(d, x)).unwrap_or_default();
     let mut actions = BTreeMap::new();
-    for node in [&attrs, obj] {
-        if let Ok(aa) = node
-            .get(b"AA")
-            .and_then(|v| resolved(d, v).map_err(|_| lopdf::Error::ObjectNotFound(id)))
-            .and_then(Object::as_dict)
-        {
-            for (k, v) in aa {
-                actions.insert(String::from_utf8_lossy(k).into(), action(d, v));
-            }
+    // Preserve legacy semantics where a leaf's /AA dictionary (even if null or
+    // unresolved) overrides inherited /AA because attrs previously copied obj
+    // over inherited before reading /AA.
+    if let Some(aa) = get_attr(b"AA")
+        .and_then(|v| resolved(d, v).ok())
+        .and_then(|v| v.as_dict().ok())
+    {
+        for (k, v) in aa {
+            actions.insert(String::from_utf8_lossy(k).into(), action(d, v));
         }
     }
     let mut export_values = Vec::new();
     let mut widgets = Vec::new();
-    let refs = if obj.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget") {
-        vec![r.clone()]
+    let is_merged_widget = obj.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget");
+    let refs = if is_merged_widget {
+        std::slice::from_ref(r)
     } else {
         kids
     };
+    let mut style_widget: Option<&Dictionary> = None;
     let mut display = 0;
     for w in refs {
-        let wid = w.as_reference()?;
-        let wd = resolved(d, &w)?.as_dict()?;
+        let (wid, wd) = if is_merged_widget {
+            (id, obj)
+        } else {
+            (w.as_reference()?, resolved(d, w)?.as_dict()?)
+        };
+        if style_widget.is_none() {
+            style_widget = Some(wd);
+        }
         if let Ok(normal) = wd
             .get(b"AP")
             .and_then(|v| d.dereference(v).map(|(_, v)| v))
@@ -308,7 +317,12 @@ fn walk(
                 widget_actions.entry("U".into()).or_insert(code);
             }
         }
-        let flags = wd.get(b"F").and_then(Object::as_i64).unwrap_or(4);
+        let flags = wd
+            .get(b"F")
+            .ok()
+            .and_then(|v| resolved(d, v).ok())
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(4);
         display = if flags & 2 != 0 {
             1
         } else if flags & 32 != 0 {
@@ -335,9 +349,7 @@ fn walk(
             actions: widget_actions,
         });
     }
-    let items = attrs
-        .get(b"Opt")
-        .ok()
+    let items = get_attr(b"Opt")
         .and_then(|v| resolved(d, v).ok())
         .and_then(|v| v.as_array().ok())
         .map(|a| {
@@ -351,7 +363,6 @@ fn walk(
         .unwrap_or_default();
     // Reader base-field getters use widget zero even when it belongs to an
     // inactive template. Do not prefer a visible widget over PDF Kids order.
-    let style_widget = widgets.first().and_then(|w| d.get_dictionary(w.id).ok());
     let da = style_widget
         .and_then(|widget| widget.get(b"DA").ok())
         .map(|appearance| text(d, appearance))
@@ -359,7 +370,7 @@ fn walk(
     let alignment = style_widget
         .and_then(|widget| widget.get(b"Q").ok())
         .and_then(|q| q.as_i64().ok())
-        .unwrap_or_else(|| attrs.get(b"Q").and_then(Object::as_i64).unwrap_or(0));
+        .unwrap_or_else(|| get_attr(b"Q").and_then(|v| v.as_i64().ok()).unwrap_or(0));
     let tokens: Vec<_> = da.split_whitespace().collect();
     let font_pos = tokens.iter().position(|t| *t == "Tf");
     let text_size = font_pos
@@ -380,8 +391,8 @@ fn walk(
         "ZaDb" => "ZapfDingbats".into(),
         _ => text_font,
     };
-    let text_color =
-        field_style::color(&da).with_context(|| format!("Default appearance color in {name}"))?;
+    let text_color = field_style::color_tokens(&tokens)
+        .with_context(|| format!("Default appearance color in {name}"))?;
     let fill_color = style_widget
         .and_then(|wd| widget_mk_color(d, wd, b"BG"))
         .unwrap_or_else(|| json!(["T"]));
@@ -392,9 +403,9 @@ fn walk(
         .map(|wd| widget_border(d, wd))
         .unwrap_or_else(|| (1.0, "solid".into()));
     let kind = val(b"FT");
-    let flags = attrs.get(b"Ff").and_then(Object::as_i64).unwrap_or(0);
+    let flags = get_attr(b"Ff").and_then(|v| v.as_i64().ok()).unwrap_or(0);
     let value: Value = if kind == "Ch" && flags & 2097152 != 0 {
-        match attrs.get(b"V").ok().and_then(|v| resolved(d, v).ok()) {
+        match get_attr(b"V").and_then(|v| resolved(d, v).ok()) {
             Some(Object::Array(arr)) => {
                 json!(arr.iter().map(|o| text(d, o)).collect::<Vec<_>>())
             }
@@ -657,8 +668,8 @@ fn widgets_caption(d: &Document, field: &Dictionary) -> String {
         .get(b"Kids")
         .ok()
         .and_then(|v| v.as_array().ok())
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     std::iter::once(field)
         .chain(
             nodes
@@ -675,7 +686,12 @@ fn widgets_caption(d: &Document, field: &Dictionary) -> String {
         })
         .unwrap_or_default()
 }
-fn bookmarks(d: &Document, first: Option<&Object>, depth: usize) -> Result<Vec<Value>> {
+fn bookmarks(
+    d: &Document,
+    first: Option<&Object>,
+    depth: usize,
+    page_index: &HashMap<ObjectId, usize>,
+) -> Result<Vec<Value>> {
     if depth > 64 {
         bail!("bookmark depth limit")
     }
@@ -701,8 +717,8 @@ fn bookmarks(d: &Document, first: Option<&Object>, depth: usize) -> Result<Vec<V
             .and_then(|a| a.as_array().ok())
             .and_then(|a| a.first())
             .and_then(|p| p.as_reference().ok())
-            .and_then(|id| d.get_pages().values().position(|p| *p == id));
-        let mut bookmark = json!({"id":r.as_reference().ok(),"name":dict.get(b"Title").map(|v|text(d,v)).unwrap_or_default(),"code":dict.get(b"A").map(|v|action(d,v)).unwrap_or_default(),"style":dict.get(b"F").and_then(Object::as_i64).unwrap_or(0)&3,"open":dict.get(b"Count").and_then(Object::as_i64).unwrap_or(0)>0,"children":bookmarks(d,dict.get(b"First").ok(),depth+1)?});
+            .and_then(|id| page_index.get(&id).copied());
+        let mut bookmark = json!({"id":r.as_reference().ok(),"name":dict.get(b"Title").map(|v|text(d,v)).unwrap_or_default(),"code":dict.get(b"A").map(|v|action(d,v)).unwrap_or_default(),"style":dict.get(b"F").and_then(Object::as_i64).unwrap_or(0)&3,"open":dict.get(b"Count").and_then(Object::as_i64).unwrap_or(0)>0,"children":bookmarks(d,dict.get(b"First").ok(),depth+1,page_index)?});
         if let Some(page) = destination_page {
             bookmark["destinationPage"] = json!(page);
             bookmark["destinationApproximate"] = json!(true);
@@ -860,8 +876,11 @@ impl Pdf {
     fn from_document(path: PathBuf, doc: Document, canonicalize_path: bool) -> Result<Self> {
         let path = path.as_path();
         eprintln!("PDF: parsed {} objects", doc.objects.len());
+        let pages = doc.get_pages();
         let mut page_map = BTreeMap::new();
-        for (n, id) in doc.get_pages() {
+        let mut page_index = HashMap::with_capacity(pages.len());
+        for (pos, (n, id)) in pages.into_iter().enumerate() {
+            page_index.entry(id).or_insert(pos);
             if let Ok(a) = doc
                 .get_dictionary(id)?
                 .get(b"Annots")
@@ -890,11 +909,11 @@ impl Pdf {
         {
             names(&doc, js, &mut scripts)?;
         }
-        let id_names: BTreeMap<_, _> = fields
+        let id_names: HashMap<ObjectId, &str> = fields
             .values()
             .flat_map(|f| {
-                std::iter::once((f.id, f.name.clone()))
-                    .chain(f.widgets.iter().map(|w| (w.id, f.name.clone())))
+                std::iter::once((f.id, f.name.as_str()))
+                    .chain(f.widgets.iter().map(|w| (w.id, f.name.as_str())))
             })
             .collect();
         let mut order = Vec::new();
@@ -903,8 +922,8 @@ impl Pdf {
                 let id = entry
                     .as_reference()
                     .context("Non-reference calculation order entry")?;
-                if let Some(name) = id_names.get(&id) {
-                    order.push(CalculationEntry::Field(name.clone()));
+                if let Some(&name) = id_names.get(&id) {
+                    order.push(CalculationEntry::Field(name.to_owned()));
                 } else {
                     let node = doc.get_dictionary(id)?;
                     if let Ok(code) = node
@@ -948,7 +967,7 @@ impl Pdf {
             .ok()
             .and_then(|v| resolved(&doc, v).ok())
             .and_then(|v| v.as_dict().ok());
-        let bookmarks = json!({"name":"Root","children":bookmarks(&doc,bkm.and_then(|v|v.get(b"First").ok()),0)?});
+        let bookmarks = json!({"name":"Root","children":bookmarks(&doc,bkm.and_then(|v|v.get(b"First").ok()),0,&page_index)?});
         eprintln!(
             "PDF: {} fields, {} original scripts",
             fields.len(),
@@ -2792,5 +2811,191 @@ mod action_tests {
             "unsupported"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_preserves_aa_override_indirect_flags_rich_metadata_and_caption() {
+        let mut doc = Document::new();
+        let indirect_flag = doc.add_object(Object::Integer(2)); // Hidden
+        let child_override = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("Override"),
+            "AA" => dictionary! {
+                "F" => dictionary! {"S" => "JavaScript", "JS" => Object::string_literal("event.value='fmt';")}
+            },
+            "MK" => dictionary! {"CA" => Object::string_literal("TextCaption")},
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => Object::Reference(indirect_flag),
+        });
+        let child_null_aa = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("NullAA"),
+            "AA" => Object::Null,
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => 2,
+        });
+        let child_inherit = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("Inherit"),
+            "DA" => Object::string_literal("/HeBo 9 Tf 1 0 0 rg"),
+            "Q" => 2,
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => 4,
+        });
+        let child_dangling_flag = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("DanglingFlag"),
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => Object::Reference((999, 0)),
+        });
+        let parent = doc.add_object(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal("Parent"),
+            "DA" => Object::string_literal("/Helv 12 Tf 0 g"),
+            "Q" => 1,
+            "AA" => dictionary! {
+                "V" => dictionary! {"S" => "JavaScript", "JS" => Object::string_literal("event.rc=false;")}
+            },
+            "Kids" => vec![
+                Object::Reference(child_override),
+                Object::Reference(child_null_aa),
+                Object::Reference(child_inherit),
+                Object::Reference(child_dangling_flag),
+            ],
+        });
+        let mut fields = BTreeMap::new();
+        walk(
+            &doc,
+            &Object::Reference(parent),
+            "",
+            &Dictionary::new(),
+            &BTreeMap::new(),
+            &mut fields,
+        )
+        .unwrap();
+
+        let ov = &fields["Parent.Override"];
+        assert_eq!(
+            ov.actions.get("F").map(String::as_str),
+            Some("event.value='fmt';")
+        );
+        assert!(!ov.actions.contains_key("V"));
+        // Indirect /F resolves to the same flags/display as direct /F = 2 (hidden).
+        let null_aa = &fields["Parent.NullAA"];
+        assert_eq!(ov.widgets[0].flags, 2);
+        assert_eq!(ov.display, 1);
+        assert_eq!(ov.widgets[0].flags, null_aa.widgets[0].flags);
+        assert_eq!(ov.display, null_aa.display);
+        // Non-Btn /MK /CA and default rich_metadata remain populated.
+        assert_eq!(ov.caption, "TextCaption");
+        assert_eq!(ov.rich_metadata["spans"], json!([]));
+        assert_eq!(
+            ov.rich_metadata["defaultStyle"]["alignment"],
+            json!("center")
+        );
+        assert_eq!(
+            ov.rich_metadata["defaultStyle"]["fontFamily"],
+            json!(["Helvetica"])
+        );
+
+        // Null /AA on the leaf still suppresses inherited parent /AA.
+        assert!(null_aa.actions.is_empty());
+
+        // Leaf without /AA inherits parent /AA; widget-local /DA and /Q win.
+        let inh = &fields["Parent.Inherit"];
+        assert_eq!(
+            inh.actions.get("V").map(String::as_str),
+            Some("event.rc=false;")
+        );
+        assert_eq!(inh.widgets[0].flags, 4);
+        assert_eq!(inh.display, 0);
+        assert_eq!(inh.text_font, "Helvetica-Bold");
+        assert_eq!(inh.text_size, 9.0);
+        assert_eq!(inh.alignment, 2);
+        assert_eq!(inh.text_color, json!(["RGB", 1.0, 0.0, 0.0]));
+
+        // Unresolvable indirect /F falls back to 4 (visible).
+        let dangling = &fields["Parent.DanglingFlag"];
+        assert_eq!(dangling.widgets[0].flags, 4);
+        assert_eq!(dangling.display, 0);
+    }
+
+    #[test]
+    fn separate_widgets_use_first_kid_for_field_style() {
+        let mut doc = Document::new();
+        let first = doc.add_object(dictionary! {
+            "Subtype" => "Widget", "Rect" => vec![0.into(),0.into(),20.into(),10.into()],
+            "DA" => Object::string_literal("/HeBo 9 Tf 1 0 0 rg"), "Q" => 2,
+            "MK" => dictionary!{"BG"=>vec![0.into()], "BC"=>vec![1.into()]},
+        });
+        let second = doc.add_object(dictionary! {
+            "Subtype" => "Widget", "Rect" => vec![0.into(),0.into(),20.into(),10.into()],
+            "DA" => Object::string_literal("/Helv 10 Tf 0 g"), "Q" => 1,
+            "MK" => dictionary!{"BG"=>vec![1.into()], "BC"=>vec![0.into()]},
+        });
+        let parent = doc.add_object(dictionary! {
+            "T"=>Object::string_literal("Name"), "FT"=>"Tx",
+            "DA"=>Object::string_literal("/Helv 12 Tf 0 g"), "Q"=>0,
+            "Kids"=>vec![first.into(),second.into()],
+        });
+        let mut fields = BTreeMap::new();
+        walk(
+            &doc,
+            &parent.into(),
+            "",
+            &Dictionary::new(),
+            &BTreeMap::new(),
+            &mut fields,
+        )
+        .unwrap();
+        let f = &fields["Name"];
+        assert_eq!(f.widgets.len(), 2);
+        assert_eq!(f.text_font, "Helvetica-Bold");
+        assert_eq!(f.text_size, 9.0);
+        assert_eq!(f.alignment, 2);
+        assert_eq!(f.fill_color, json!(["G", 0.0]));
+        assert_eq!(f.stroke_color, json!(["G", 1.0]));
+    }
+
+    #[test]
+    fn bookmarks_resolve_destination_pages_via_page_index() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let p0 = doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id});
+        let p1 = doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id});
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(p0), Object::Reference(p1)],
+                "Count" => 2,
+            }),
+        );
+        let missing = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Missing"),
+            "Dest" => vec![Object::Reference((999, 0)), "Fit".into()],
+        });
+        let child = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Second"),
+            "A" => dictionary! {"S"=>"GoTo", "D"=>vec![p1.into(), "Fit".into()]},
+            "Next" => missing,
+        });
+        let first = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("First"),
+            "Dest" => vec![p0.into(), "Fit".into()],
+            "First" => child,
+        });
+        let root = doc.add_object(dictionary! {
+            "Type"=>"Catalog","Pages"=>pages_id,
+            "AcroForm"=>dictionary! {"Fields"=>Vec::<Object>::new()},
+            "Outlines"=>dictionary! {"First"=>first},
+        });
+        doc.trailer.set("Root", root);
+        let pdf = Pdf::from_document("bookmarks.pdf".into(), doc, false).unwrap();
+        let parent = &pdf.bookmarks["children"][0];
+        assert_eq!(parent["destinationPage"], json!(0));
+        assert_eq!(parent["children"][0]["destinationPage"], json!(1));
+        assert_eq!(parent["children"][1]["name"], "Missing");
+        assert!(parent["children"][1].get("destinationPage").is_none());
     }
 }
