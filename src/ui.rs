@@ -333,8 +333,7 @@ pub fn main() -> Result<()> {
             Ok(())
         })??;
     }
-    let mut editor = SidebarEditor::new("PC Name");
-    let _ = refresh_editor_via_worker(&mut editor, &rt);
+    let editor = load_editor(&rt, "PC Name")?;
     let initial_tab = if std::env::var_os("MPMB_UI_SMOKE_BOOKMARK").is_some() {
         SidebarTab::Bookmarks
     } else {
@@ -961,19 +960,14 @@ impl SidebarEditor {
     }
 }
 
-fn refresh_editor_via_worker(editor: &mut SidebarEditor, rt: &DesktopRuntime) -> Result<()> {
-    let name = editor.name.clone();
-    let mut temp = SidebarEditor::new(&name);
-    let updated = rt.call(move |rt| -> Result<SidebarEditor> {
-        temp.refresh(rt)?;
-        Ok(temp)
-    })??;
-    editor.value = updated.value;
-    editor.kind = updated.kind;
-    editor.editable = updated.editable;
-    editor.readonly = updated.readonly;
-    editor.items = updated.items;
-    Ok(())
+// Load the name and all inspector state together. A failed field query must
+// never pair the previous value with a different edit target.
+fn load_editor(rt: &DesktopRuntime, name: &str) -> Result<SidebarEditor> {
+    let mut editor = SidebarEditor::new(name);
+    rt.call(move |rt| {
+        editor.refresh(rt)?;
+        Ok(editor)
+    })?
 }
 
 struct ModalDialogSlot {
@@ -1165,7 +1159,8 @@ impl Reader {
         if self.rt.is_busy() {
             return Ok(());
         }
-        refresh_editor_via_worker(&mut self.editor, &self.rt)
+        self.editor = load_editor(&self.rt, &self.editor.name)?;
+        Ok(())
     }
 
     fn pending_draft(&self) -> Option<(String, String)> {
@@ -1223,7 +1218,7 @@ impl Reader {
                 select_field: None,
                 refresh_combat: false,
                 reveal_canvas_editor: false,
-                mark_unsaved: ok,
+                mark_unsaved: false,
                 target_page: None,
             }
         });
@@ -1251,8 +1246,7 @@ impl Reader {
         if self.rt.is_busy() {
             return Ok(());
         }
-        refresh_editor_via_worker(&mut self.editor, &self.rt)?;
-        self.editor.dirty = false;
+        self.refresh_editor()?;
         self.status = "Draft discarded".into();
         self.status_is_error = false;
         self.texture = None;
@@ -1290,12 +1284,12 @@ impl Reader {
                 }
             });
         } else {
-            self.editor.name = name.to_owned();
-            if let Err(error) = self.refresh_editor() {
-                self.result(Err(error));
-            } else {
-                self.editor.dirty = false;
-                self.reveal_editor = true;
+            match load_editor(&self.rt, name) {
+                Ok(editor) => {
+                    self.editor = editor;
+                    self.reveal_editor = true;
+                }
+                Err(error) => self.result(Err(error)),
             }
         }
     }
@@ -1576,6 +1570,10 @@ impl Reader {
     }
 
     fn result(&mut self, r: Result<()>) {
+        self.result_with_selection(r, None);
+    }
+
+    fn result_with_selection(&mut self, mut r: Result<()>, selection: Option<&str>) {
         if r.is_ok() {
             let (next_rev, next_js_dirty) =
                 self.rt.call(query_runtime_state).unwrap_or((None, None));
@@ -1586,15 +1584,15 @@ impl Reader {
                 next_js_dirty,
                 &mut self.unsaved,
             );
-            self.status_is_error = false;
             self.cache.invalidate_all();
             self.cached_metadata_rev = None;
-            if !self.editor.dirty {
+            if let Some(name) = selection {
+                r = load_editor(&self.rt, name).map(|editor| self.editor = editor);
+            } else if !self.editor.dirty {
                 let _ = self.refresh_editor();
             }
-        } else {
-            self.status_is_error = true;
         }
+        self.status_is_error = r.is_err();
         self.status = match r {
             Ok(_) => "Completed".into(),
             Err(e) => format!("{e:#}"),
@@ -1688,23 +1686,18 @@ impl Reader {
                 if mark_unsaved {
                     self.unsaved = true;
                 }
-                if let Some(name) = select_field {
-                    self.editor.name = name;
-                    self.editor.dirty = false;
-                    if !reveal_canvas_editor {
-                        self.reveal_editor = true;
-                    }
+                self.result_with_selection(result, select_field.as_deref());
+                if !self.status_is_error && select_field.is_some() && !reveal_canvas_editor {
+                    self.reveal_editor = true;
                 }
                 if let Some(next_page) = target_page {
                     self.page = next_page;
                     self.page_jump_buf = (next_page + 1).to_string();
                 }
-                let ok = result.is_ok();
-                self.result(result);
                 if refresh_combat {
                     self.combat_snapshot_rev = None;
                 }
-                if ok
+                if !self.status_is_error
                     && reveal_canvas_editor
                     && self.editor.can_edit()
                     && matches!(self.editor.kind.as_str(), "text" | "combobox" | "listbox")
