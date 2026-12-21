@@ -5320,7 +5320,7 @@ mod dialog_tests {
         assert!(!launcher.status_is_error);
         assert!(launcher.status.is_empty());
         let opened = chosen.lock().unwrap().take().expect("valid PDF chosen");
-        assert_eq!(opened.0.path, valid);
+        assert_eq!(opened.0.path, valid.canonicalize().unwrap());
         assert!(out_ok.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::Close));
