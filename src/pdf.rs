@@ -317,7 +317,12 @@ fn walk(
                 widget_actions.entry("U".into()).or_insert(code);
             }
         }
-        let flags = wd.get(b"F").and_then(Object::as_i64).unwrap_or(4);
+        let flags = wd
+            .get(b"F")
+            .ok()
+            .and_then(|v| resolved(d, v).ok())
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(4);
         display = if flags & 2 != 0 {
             1
         } else if flags & 32 != 0 {
@@ -2811,7 +2816,7 @@ mod action_tests {
     #[test]
     fn walk_preserves_aa_override_indirect_flags_rich_metadata_and_caption() {
         let mut doc = Document::new();
-        let indirect_flag = doc.add_object(Object::Integer(2)); // Hidden, if resolved
+        let indirect_flag = doc.add_object(Object::Integer(2)); // Hidden
         let child_override = doc.add_object(dictionary! {
             "Subtype" => "Widget",
             "T" => Object::string_literal("Override"),
@@ -2827,7 +2832,7 @@ mod action_tests {
             "T" => Object::string_literal("NullAA"),
             "AA" => Object::Null,
             "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
-            "F" => 4,
+            "F" => 2,
         });
         let child_inherit = doc.add_object(dictionary! {
             "Subtype" => "Widget",
@@ -2836,6 +2841,12 @@ mod action_tests {
             "Q" => 2,
             "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
             "F" => 4,
+        });
+        let child_dangling_flag = doc.add_object(dictionary! {
+            "Subtype" => "Widget",
+            "T" => Object::string_literal("DanglingFlag"),
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()],
+            "F" => Object::Reference((999, 0)),
         });
         let parent = doc.add_object(dictionary! {
             "FT" => "Tx",
@@ -2849,6 +2860,7 @@ mod action_tests {
                 Object::Reference(child_override),
                 Object::Reference(child_null_aa),
                 Object::Reference(child_inherit),
+                Object::Reference(child_dangling_flag),
             ],
         });
         let mut fields = BTreeMap::new();
@@ -2868,9 +2880,12 @@ mod action_tests {
             Some("event.value='fmt';")
         );
         assert!(!ov.actions.contains_key("V"));
-        // Indirect /F is intentionally not resolved (defaults to 4 / visible).
-        assert_eq!(ov.widgets[0].flags, 4);
-        assert_eq!(ov.display, 0);
+        // Indirect /F resolves to the same flags/display as direct /F = 2 (hidden).
+        let null_aa = &fields["Parent.NullAA"];
+        assert_eq!(ov.widgets[0].flags, 2);
+        assert_eq!(ov.display, 1);
+        assert_eq!(ov.widgets[0].flags, null_aa.widgets[0].flags);
+        assert_eq!(ov.display, null_aa.display);
         // Non-Btn /MK /CA and default rich_metadata remain populated.
         assert_eq!(ov.caption, "TextCaption");
         assert_eq!(ov.rich_metadata["spans"], json!([]));
@@ -2884,7 +2899,7 @@ mod action_tests {
         );
 
         // Null /AA on the leaf still suppresses inherited parent /AA.
-        assert!(fields["Parent.NullAA"].actions.is_empty());
+        assert!(null_aa.actions.is_empty());
 
         // Leaf without /AA inherits parent /AA; widget-local /DA and /Q win.
         let inh = &fields["Parent.Inherit"];
@@ -2892,10 +2907,17 @@ mod action_tests {
             inh.actions.get("V").map(String::as_str),
             Some("event.rc=false;")
         );
+        assert_eq!(inh.widgets[0].flags, 4);
+        assert_eq!(inh.display, 0);
         assert_eq!(inh.text_font, "Helvetica-Bold");
         assert_eq!(inh.text_size, 9.0);
         assert_eq!(inh.alignment, 2);
         assert_eq!(inh.text_color, json!(["RGB", 1.0, 0.0, 0.0]));
+
+        // Unresolvable indirect /F falls back to 4 (visible).
+        let dangling = &fields["Parent.DanglingFlag"];
+        assert_eq!(dangling.widgets[0].flags, 4);
+        assert_eq!(dangling.display, 0);
     }
 
     #[test]
