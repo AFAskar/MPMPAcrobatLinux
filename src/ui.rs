@@ -1724,31 +1724,12 @@ impl Reader {
                 self.status_is_error = true;
                 self.unsaved = true;
             }
-            ActionCompletion::Timer { result } => match result {
-                Ok(()) => {
-                    let (next_rev, next_js_dirty) =
-                        self.rt.call(query_runtime_state).unwrap_or((None, None));
-                    if sync_runtime_dirty(
-                        &mut self.render_revision,
-                        &mut self.last_js_dirty,
-                        next_rev,
-                        next_js_dirty,
-                        &mut self.unsaved,
-                    ) {
-                        self.cache.invalidate_all();
-                        self.cached_metadata_rev = None;
-                        self.combat_snapshot_rev = None;
-                        if !self.editor.dirty {
-                            let _ = self.refresh_editor();
-                        }
-                        self.texture = None;
-                    }
-                }
-                Err(e) => {
+            ActionCompletion::Timer { result } => {
+                if let Err(e) = result {
                     self.status = format!("Timer failed: {e:#}");
                     self.status_is_error = true;
                 }
-            },
+            }
             ActionCompletion::SaveCopy {
                 target,
                 result,
@@ -1807,15 +1788,6 @@ impl Reader {
                 if std::env::var_os("MPMB_UI_SMOKE_BOOKMARK").is_none() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }
-        }
-        if self.pending_close {
-            self.pending_close = false;
-            if self.unsaved || self.editor.dirty || self.save_error.is_some() {
-                self.open_confirm_close();
-            } else {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -3243,6 +3215,59 @@ impl eframe::App for Reader {
         self.poll_dialog_events();
         self.finish_pending_action(ctx);
 
+        // A script may commit edits and then fail. Reconcile the live document
+        // before resolving a deferred close, preserving any action error.
+        if self.rt.is_available() {
+            let (next_rev, next_js_dirty, next_page) = self
+                .rt
+                .call(|rt| {
+                    let (rev, dirty) = query_runtime_state(rt);
+                    let page = rt.eval("pageNum").ok().and_then(|v| v.as_i64());
+                    (rev, dirty, page)
+                })
+                .unwrap_or((None, None, None));
+            if sync_runtime_dirty(
+                &mut self.render_revision,
+                &mut self.last_js_dirty,
+                next_rev,
+                next_js_dirty,
+                &mut self.unsaved,
+            ) {
+                self.cache.invalidate_all();
+                self.combat_snapshot_rev = None;
+                self.cached_metadata_rev = None;
+                if !self.editor.dirty {
+                    let _ = self.refresh_editor();
+                }
+                self.texture = None;
+            }
+            if self.cached_metadata_rev != Some(self.render_revision) {
+                let pdf = Arc::clone(&self.pdf);
+                let rev = self.render_revision;
+                let mut cache = std::mem::take(&mut self.cache);
+                if let Ok(next_cache) = self.rt.call(move |rt| {
+                    cache.ensure_metadata(rt, &pdf, rev);
+                    cache
+                }) {
+                    self.cache = next_cache;
+                    self.cached_metadata_rev = Some(rev);
+                }
+            }
+            let page_count = self.cache.page_count;
+            if let Some(p) = next_page {
+                self.page = p.clamp(0, (page_count - 1).max(0) as i64) as i32;
+            }
+        }
+        if self.pending_close && !self.rt.is_busy() {
+            self.pending_close = false;
+            if self.unsaved || self.editor.dirty || self.save_error.is_some() {
+                self.open_confirm_close();
+            } else {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
         // Dismissal must not pass shortcuts through to the reader in this frame.
         let modal_at_start = self.confirm_close
             || self.save_modal_open
@@ -3372,45 +3397,6 @@ impl eframe::App for Reader {
             if self.smoke_phase == 4 && capture(ctx, &dir.join("bookmark-navigation.png")) {
                 self.smoke_phase = 5;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        if self.rt.is_available() {
-            let (next_rev, next_js_dirty, next_page) = self
-                .rt
-                .call(|rt| {
-                    let (rev, dirty) = query_runtime_state(rt);
-                    let page = rt.eval("pageNum").ok().and_then(|v| v.as_i64());
-                    (rev, dirty, page)
-                })
-                .unwrap_or((None, None, None));
-            if sync_runtime_dirty(
-                &mut self.render_revision,
-                &mut self.last_js_dirty,
-                next_rev,
-                next_js_dirty,
-                &mut self.unsaved,
-            ) {
-                self.cached_metadata_rev = None;
-                if !self.editor.dirty {
-                    let _ = self.refresh_editor();
-                }
-                self.texture = None;
-            }
-            if self.cached_metadata_rev != Some(self.render_revision) {
-                let pdf = Arc::clone(&self.pdf);
-                let rev = self.render_revision;
-                let mut cache = std::mem::take(&mut self.cache);
-                if let Ok(next_cache) = self.rt.call(move |rt| {
-                    cache.ensure_metadata(rt, &pdf, rev);
-                    cache
-                }) {
-                    self.cache = next_cache;
-                    self.cached_metadata_rev = Some(rev);
-                }
-            }
-            let page_count = self.cache.page_count;
-            if let Some(p) = next_page {
-                self.page = p.clamp(0, (page_count - 1).max(0) as i64) as i32;
             }
         }
         let page_count = self.cache.page_count;
