@@ -1,4 +1,5 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, Shadow, Stroke, TextStyle};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -203,7 +204,68 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         egui::FontId::new(12.5, egui::FontFamily::Monospace),
     );
     ctx.set_style(style);
+    install_unicode_fallback_fonts(ctx);
     p
+}
+
+fn install_unicode_fallback_fonts(ctx: &egui::Context) {
+    let key = egui::Id::new("mpmb-unicode-fallback-fonts-installed");
+    let already_installed = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    if already_installed {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, true));
+
+    // Append installed system symbol/math fallback fonts so glyphs like ✓ (U+2713),
+    // arrows, bullets, and Mathematical Alphanumerics never render as tofu squares.
+    let candidates: &[(&str, &[&str])] = &[
+        (
+            "mpmb-symbols",
+            &[
+                "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+                "/usr/share/fonts/google-noto/NotoSansSymbols-Regular.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+                "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
+                "C:\\Windows\\Fonts\\seguisym.ttf",
+            ],
+        ),
+        (
+            "mpmb-math",
+            &[
+                "/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf",
+                "/usr/share/fonts/stix-fonts/STIXTwoMath-Regular.otf",
+                "/usr/share/fonts/gdouros-symbola/Symbola.ttf",
+                "C:\\Windows\\Fonts\\cambria.ttc",
+            ],
+        ),
+    ];
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut added = Vec::new();
+    for (name, paths) in candidates {
+        for path in *paths {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts.font_data.insert(
+                    (*name).to_owned(),
+                    Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                added.push((*name).to_owned());
+                break;
+            }
+        }
+    }
+    if !added.is_empty() {
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(list) = fonts.families.get_mut(&family) {
+                for name in &added {
+                    list.push(name.clone());
+                }
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
 }
 
 pub fn card_frame(p: &Palette) -> egui::Frame {

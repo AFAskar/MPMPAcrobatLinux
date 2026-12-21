@@ -14,9 +14,7 @@ use anyhow::{bail, Result};
 use desktop_runtime::{ActionCompletion, DesktopBridge, DesktopRuntime, DialogEvent};
 use eframe::egui::{self, ColorImage};
 use serde_json::{json, Value};
-use state::{
-    filter_fields, pdf_rect_to_screen, FieldFilter, ProjectionCache, SidebarTab, ZoomState,
-};
+use state::{pdf_rect_to_screen, ProjectionCache, ZoomState};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -116,13 +114,30 @@ fn math_alnum_ascii(ch: char) -> Option<char> {
     None
 }
 
+fn readable_display_char(ch: char) -> Option<Option<char>> {
+    if let Some(ascii) = math_alnum_ascii(ch) {
+        return Some(Some(ascii));
+    }
+    match ch {
+        // Strip zero-width sort/formatting characters MPMB uses in list labels.
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' => Some(None),
+        // Normalize en/em/narrow spaces to standard ASCII space so they never render as tofu.
+        '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => Some(Some(' ')),
+        _ => None,
+    }
+}
+
 fn readable_display_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.chars().any(|ch| math_alnum_ascii(ch).is_some()) {
+    if !text.chars().any(|ch| readable_display_char(ch).is_some()) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        out.push(math_alnum_ascii(ch).unwrap_or(ch));
+        match readable_display_char(ch) {
+            Some(Some(mapped)) => out.push(mapped),
+            Some(None) => {}
+            None => out.push(ch),
+        }
     }
     std::borrow::Cow::Owned(out)
 }
@@ -153,7 +168,11 @@ pub fn main() -> Result<()> {
     let pdf = if let Some(first) = args.first() {
         let pdf_path = PathBuf::from(first);
         set_active_theme(reader_theme);
-        Arc::new(Pdf::open(&pdf_path)?)
+        let opened = Arc::new(Pdf::open(&pdf_path)?);
+        if std::env::var_os("MPMB_UI_SMOKE_DIR").is_none() {
+            record_recent_file(&opened.path);
+        }
+        opened
     } else {
         match run_launcher_window()? {
             Some((opened, mode)) => {
@@ -344,11 +363,6 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         })??;
     }
     let editor = load_editor(&rt, "PC Name")?;
-    let initial_tab = if std::env::var_os("MPMB_UI_SMOKE_BOOKMARK").is_some() {
-        SidebarTab::Bookmarks
-    } else {
-        SidebarTab::Fields
-    };
     let doc_title = pdf
         .path
         .file_name()
@@ -384,12 +398,13 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         theme_applied: None,
         sidebar_open: true,
         reveal_editor: false,
-        sidebar_tab: initial_tab,
-        field_filter: FieldFilter::All,
+        active_field_editor_open: false,
+        mpmb_tools_open: true,
+        cached_menu_items: None,
+        recent_files: load_recent_files(),
+        pending_open_path: None,
+        open_file_menu_requested: false,
         zoom: ZoomState::default(),
-        rendered_width: 0,
-        rendered_page: -1,
-        rendered_rev: u64::MAX,
         hovered_field: None,
         page_jump_buf: "1".into(),
         save_modal_open: false,
@@ -409,8 +424,11 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         next_dialog_id: 0,
         renderer: Renderer::new()?,
         page: 0,
-        texture: None,
-        filter: String::new(),
+        last_js_page: 0,
+        scroll_to_page: None,
+        page_frame_tick: 0,
+        page_textures: BTreeMap::new(),
+        page_widgets_cache: BTreeMap::new(),
         editor,
         status: "Ready".into(),
         status_is_error: false,
@@ -607,6 +625,79 @@ fn save_path_input_row(
     enter_submit
 }
 
+const MAX_RECENT_FILES: usize = 10;
+
+fn recent_files_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(base.join("mpmb-reader").join("recent.json"))
+}
+
+fn load_recent_files_from(store: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(store) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let p = PathBuf::from(entry);
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+            if out.len() >= MAX_RECENT_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn load_recent_files() -> Vec<PathBuf> {
+    recent_files_path()
+        .map(|p| load_recent_files_from(&p))
+        .unwrap_or_default()
+}
+
+fn record_recent_file_in(store: &std::path::Path, path: &std::path::Path) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut list = load_recent_files_from(store);
+    list.retain(|p| p != &canonical);
+    list.insert(0, canonical);
+    list.truncate(MAX_RECENT_FILES);
+    if let Some(parent) = store.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let strings: Vec<String> = list
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&strings) {
+        let _ = std::fs::write(store, json);
+    }
+}
+
+fn record_recent_file(path: &std::path::Path) {
+    if let Some(store) = recent_files_path() {
+        record_recent_file_in(&store, path);
+    }
+}
+
+fn clear_recent_files() {
+    if let Some(store) = recent_files_path() {
+        let _ = std::fs::write(store, "[]");
+    }
+}
+
 type LauncherSelection = Arc<Mutex<Option<(Arc<Pdf>, ThemeMode)>>>;
 
 struct Launcher {
@@ -616,6 +707,7 @@ struct Launcher {
     status_is_error: bool,
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
+    recent_files: Vec<PathBuf>,
 }
 
 impl Launcher {
@@ -627,6 +719,7 @@ impl Launcher {
         }
         match Pdf::open(&path) {
             Ok(pdf) => {
+                record_recent_file(&pdf.path);
                 *self.chosen.lock().unwrap() = Some((Arc::new(pdf), self.theme_mode));
                 self.status.clear();
                 self.status_is_error = false;
@@ -741,6 +834,46 @@ impl Launcher {
                     );
                 });
         }
+        if !self.recent_files.is_empty() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Recent sheets")
+                        .small()
+                        .strong()
+                        .color(p.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Clear").small()).frame(false))
+                        .clicked()
+                    {
+                        clear_recent_files();
+                        self.recent_files.clear();
+                    }
+                });
+            });
+            let mut chosen_recent = None;
+            for recent in &self.recent_files {
+                let label = recent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| recent.to_string_lossy().into_owned());
+                if ui
+                    .add(egui::Button::selectable(false, label).truncate())
+                    .on_hover_text(recent.to_string_lossy().as_ref())
+                    .clicked()
+                {
+                    chosen_recent = Some(recent.clone());
+                }
+            }
+            if let Some(recent) = chosen_recent {
+                self.path_buf = recent.to_string_lossy().into_owned();
+                if self.open_candidate(&ctx, recent, "Recent file not found") {
+                    return;
+                }
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -801,6 +934,7 @@ fn run_launcher_window() -> Result<Option<(Arc<Pdf>, ThemeMode)>> {
         status_is_error: false,
         theme_mode: ThemeMode::from_env(),
         theme_applied: None,
+        recent_files: load_recent_files(),
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1036,6 +1170,14 @@ fn default_modal_size(screen: egui::Vec2, is_alert: bool) -> egui::Vec2 {
     }
 }
 
+struct CachedPageTexture {
+    texture: egui::TextureHandle,
+    page_size: (f32, f32),
+    width_px: usize,
+    rev: u64,
+    last_used: u64,
+}
+
 struct Reader {
     doc_title: String,
     menu_images: BTreeMap<String, egui::TextureHandle>,
@@ -1048,12 +1190,13 @@ struct Reader {
     theme_applied: Option<ThemeMode>,
     sidebar_open: bool,
     reveal_editor: bool,
-    sidebar_tab: SidebarTab,
-    field_filter: FieldFilter,
+    active_field_editor_open: bool,
+    mpmb_tools_open: bool,
+    cached_menu_items: Option<(u64, Vec<Value>)>,
+    recent_files: Vec<PathBuf>,
+    pending_open_path: Option<PathBuf>,
+    open_file_menu_requested: bool,
     zoom: ZoomState,
-    rendered_width: usize,
-    rendered_page: i32,
-    rendered_rev: u64,
     hovered_field: Option<(String, String)>,
     page_jump_buf: String,
     save_modal_open: bool,
@@ -1073,8 +1216,11 @@ struct Reader {
     next_dialog_id: u64,
     renderer: Renderer,
     page: i32,
-    texture: Option<egui::TextureHandle>,
-    filter: String,
+    last_js_page: i32,
+    scroll_to_page: Option<i32>,
+    page_frame_tick: u64,
+    page_textures: BTreeMap<i32, CachedPageTexture>,
+    page_widgets_cache: BTreeMap<i32, (u64, Arc<[Value]>)>,
     editor: SidebarEditor,
     status: String,
     status_is_error: bool,
@@ -1085,6 +1231,7 @@ struct Reader {
     combat_snapshot: CombatSheetSnapshot,
     combat_snapshot_rev: Option<u64>,
 }
+#[cfg(test)]
 fn search_requested(ctx: &egui::Context, blocked: bool, reveal_editor: &mut bool) -> bool {
     if blocked || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
         return false;
@@ -1094,6 +1241,7 @@ fn search_requested(ctx: &egui::Context, blocked: bool, reveal_editor: &mut bool
     true
 }
 
+#[cfg(test)]
 fn field_search(ui: &mut egui::Ui, filter: &mut String, search: bool) {
     ui.horizontal(|ui| {
         let response = ui.add(
@@ -1252,49 +1400,8 @@ impl Reader {
         self.refresh_editor()?;
         self.status = "Draft discarded".into();
         self.status_is_error = false;
-        self.texture = None;
+        self.page_textures.clear();
         Ok(())
-    }
-
-    fn select_editor(&mut self, name: &str) {
-        if self.editor.dirty {
-            let target_name = name.to_owned();
-            let draft = self.pending_draft();
-            self.rt.start_action(move |rt| {
-                let mut committed_draft = false;
-                if let Some((field, val)) = draft {
-                    if let Err(err) = rt.user_edit(&field, &json!(val)) {
-                        return ActionCompletion::Standard {
-                            result: Err(err),
-                            committed_draft: false,
-                            select_field: None,
-                            refresh_combat: false,
-                            reveal_canvas_editor: false,
-                            mark_unsaved: false,
-                            target_page: None,
-                        };
-                    }
-                    committed_draft = true;
-                }
-                ActionCompletion::Standard {
-                    result: Ok(()),
-                    committed_draft,
-                    select_field: Some(target_name),
-                    refresh_combat: false,
-                    reveal_canvas_editor: false,
-                    mark_unsaved: committed_draft,
-                    target_page: None,
-                }
-            });
-        } else {
-            match load_editor(&self.rt, name) {
-                Ok(editor) => {
-                    self.editor = editor;
-                    self.reveal_editor = true;
-                }
-                Err(error) => self.result(Err(error)),
-            }
-        }
     }
 
     fn start_save_copy(&mut self, close_after: bool) {
@@ -1372,11 +1479,12 @@ impl Reader {
         self.save_modal_focus = true;
     }
 
-    fn ensure_page_widgets(&mut self) -> Arc<[Value]> {
-        let page = self.page;
+    fn ensure_page_widgets_for(&mut self, page: i32) -> Arc<[Value]> {
         let rev = self.render_revision;
-        if let Some(widgets) = self.cache.cached_widgets(page, rev) {
-            return widgets;
+        if let Some((cached_rev, widgets)) = self.page_widgets_cache.get(&page) {
+            if *cached_rev == rev {
+                return Arc::clone(widgets);
+            }
         }
         if !self.rt.is_available() {
             return Arc::default();
@@ -1387,6 +1495,8 @@ impl Reader {
             (cache, widgets)
         }) {
             self.cache = next_cache;
+            self.page_widgets_cache
+                .insert(page, (rev, Arc::clone(&widgets)));
             widgets
         } else {
             Arc::default()
@@ -1472,7 +1582,7 @@ impl Reader {
         let import_failure = std::env::var_os("MPMB_UI_SMOKE_IMPORT_SOURCE").is_some();
         let step = (|| -> Result<bool> {
             match self.smoke_phase {
-                0 if self.texture.is_some() => {
+                0 if !self.page_textures.is_empty() => {
                     self.rt.call(move |rt| {
                         if import_failure {
                             rt.command("console.clear();DirectImport(true)")
@@ -1606,7 +1716,7 @@ impl Reader {
             Ok(_) => "Completed".into(),
             Err(e) => format!("{e:#}"),
         };
-        self.texture = None;
+        self.page_textures.clear();
     }
 
     fn go_to_page(&mut self, target: i32, page_count: i32) {
@@ -1647,9 +1757,10 @@ impl Reader {
         }
         if next != self.page {
             self.page = next;
+            self.last_js_page = next;
+            self.scroll_to_page = Some(next);
             self.page_jump_buf = (next + 1).to_string();
             let _ = self.rt.call(move |rt| rt.eval(&format!("pageNum={next}")));
-            self.texture = None;
         }
     }
 
@@ -1704,6 +1815,8 @@ impl Reader {
                 }
                 if let Some(next_page) = target_page {
                     self.page = next_page;
+                    self.last_js_page = next_page;
+                    self.scroll_to_page = Some(next_page);
                     self.page_jump_buf = (next_page + 1).to_string();
                 }
                 if refresh_combat {
@@ -1714,9 +1827,7 @@ impl Reader {
                     && self.editor.can_edit()
                     && matches!(self.editor.kind.as_str(), "text" | "combobox" | "listbox")
                 {
-                    self.sidebar_open = true;
-                    self.sidebar_tab = SidebarTab::Fields;
-                    self.bookmarks_pane_applied = true;
+                    self.active_field_editor_open = true;
                     self.reveal_editor = true;
                 }
             }
@@ -1751,12 +1862,17 @@ impl Reader {
                         self.last_js_dirty = false;
                         self.save_error = None;
                         let saved_display = target.to_string_lossy().into_owned();
+                        record_recent_file(&target);
+                        self.recent_files = load_recent_files();
                         self.save_path =
                             next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
                         self.status = format!("Saved copy to {saved_display}");
                         self.status_is_error = false;
                         self.save_modal_open = false;
-                        if close_after {
+                        if let Some(next_pdf) = self.pending_open_path.take() {
+                            self.confirm_close = false;
+                            self.switch_to_pdf(ctx, next_pdf);
+                        } else if close_after {
                             self.confirm_close = false;
                             self.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1847,8 +1963,9 @@ impl Reader {
 
         let frame = egui::Frame::window(&ctx.style())
             .fill(p.panel_bg)
-            .stroke(egui::Stroke::new(1.5_f32, p.accent))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke))
             .inner_margin(egui::Margin::ZERO);
+        let allow_close_button = slot.dialog.alert_type != Some(2);
         egui::Modal::new(egui::Id::new(("mpmb-dialog-modal", slot.id)))
             .frame(frame)
             .show(ctx, |ui| {
@@ -1876,15 +1993,16 @@ impl Reader {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    interactive,
-                                                    egui::Button::new(
-                                                        egui::RichText::new("×").size(16.0),
-                                                    ),
-                                                )
-                                                .on_hover_text("Close dialog")
-                                                .clicked()
+                                            if allow_close_button
+                                                && ui
+                                                    .add_enabled(
+                                                        interactive,
+                                                        egui::Button::new(
+                                                            egui::RichText::new("×").size(16.0),
+                                                        ),
+                                                    )
+                                                    .on_hover_text("Close dialog")
+                                                    .clicked()
                                             {
                                                 reply = Some(json!({"result":"cancel"}));
                                             }
@@ -1917,10 +2035,165 @@ impl Reader {
         }
     }
 
+    fn browse_and_open_pdf(&mut self, ctx: &egui::Context) {
+        if !self.rt.is_available() {
+            return;
+        }
+        match crate::platform::open_file_dialog(
+            "Open MPMB Character Sheet",
+            "PDF documents",
+            &["*.pdf"],
+            self.pdf.path.parent(),
+            false,
+        ) {
+            Ok(Some(path)) => self.request_open_pdf(ctx, path),
+            Ok(None) => {}
+            Err(e) => {
+                self.status = format!("File picker unavailable: {e:#}");
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    fn request_open_pdf(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.unsaved || self.editor.dirty || self.save_error.is_some() {
+            self.pending_open_path = Some(path);
+            self.open_confirm_close();
+        } else {
+            self.switch_to_pdf(ctx, path);
+        }
+    }
+
+    fn switch_to_pdf(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !path.is_file() {
+            self.status = format!("File not found: {}", path.display());
+            self.status_is_error = true;
+            return;
+        }
+        let pdf = match Pdf::open(&path) {
+            Ok(p) => Arc::new(p),
+            Err(err) => {
+                self.status = format!("Could not open {}: {err:#}", path.display());
+                self.status_is_error = true;
+                return;
+            }
+        };
+        let (dialog_tx, dialog_rx) = mpsc::channel();
+        let bridge = Arc::new(DesktopBridge::new(dialog_tx));
+        bridge.attach_context(ctx);
+        let rt = match DesktopRuntime::spawn(
+            Arc::clone(&pdf),
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&bridge),
+        ) {
+            Ok(rt) => rt,
+            Err(err) => {
+                self.status = format!("Failed to start runtime for {}: {err:#}", path.display());
+                self.status_is_error = true;
+                return;
+            }
+        };
+        let editor = load_editor(&rt, "PC Name").unwrap_or_else(|_| SidebarEditor::new("PC Name"));
+        let (initial_rev, initial_js_dirty) = rt
+            .call(|rt| {
+                let (rev, dirty) = query_runtime_state(rt);
+                (rev.unwrap_or(0), dirty.unwrap_or(false))
+            })
+            .unwrap_or((0, false));
+        let pdf_for_meta = Arc::clone(&pdf);
+        let cache = rt
+            .call(move |rt| {
+                let mut cache = ProjectionCache::default();
+                cache.ensure_metadata(rt, &pdf_for_meta, initial_rev);
+                cache
+            })
+            .unwrap_or_default();
+        let doc_title = pdf
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Character Sheet".into());
+        let save_path = default_save_path(&pdf.path, now_millis());
+
+        self.bridge.mark_closed();
+        self.cancel_active_dialogs();
+        self.pdf = pdf;
+        self.rt = rt;
+        self.bridge = bridge;
+        self.dialog_rx = dialog_rx;
+        self.dialog_stack.clear();
+        self.doc_title = doc_title;
+        self.menu_images.clear();
+        self.cached_menu_items = None;
+        self.render_revision = initial_rev;
+        self.last_js_dirty = initial_js_dirty;
+        self.cache = cache;
+        self.cached_metadata_rev = Some(initial_rev);
+        self.console_view = Value::Null;
+        self.page = 0;
+        self.last_js_page = 0;
+        self.scroll_to_page = Some(0);
+        self.page_jump_buf = "1".into();
+        self.page_textures.clear();
+        self.page_widgets_cache.clear();
+        self.editor = editor;
+        self.active_field_editor_open = false;
+        self.reveal_editor = false;
+        self.save_modal_open = false;
+        self.save_error = None;
+        self.save_path = save_path;
+        self.unsaved = false;
+        self.confirm_close = false;
+        self.pending_open_path = None;
+        self.combat_open = false;
+        self.combat_snapshot_rev = None;
+        self.bookmarks_pane_applied = false;
+        self.status = format!("Opened {}", self.doc_title);
+        self.status_is_error = false;
+        record_recent_file(&self.pdf.path);
+        self.recent_files = load_recent_files();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "MPMB Reader — {}",
+            self.doc_title
+        )));
+    }
+
+    fn ensure_menu_items(&mut self) -> Vec<Value> {
+        let rev = self.render_revision;
+        if let Some((cached_rev, items)) = &self.cached_menu_items {
+            if *cached_rev == rev {
+                return items.clone();
+            }
+        }
+        if !self.rt.is_available() {
+            return self
+                .cached_menu_items
+                .as_ref()
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default();
+        }
+        if let Ok(Ok(Value::Array(items))) = self.rt.call(|rt| rt.eval("__host.menuItems()")) {
+            self.cached_menu_items = Some((rev, items.clone()));
+            items
+        } else {
+            Vec::new()
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, page_count: i32) {
         let typing = ctx.wants_keyboard_input();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.browse_and_open_pdf(ctx);
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.open_save_modal();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F)) {
+            self.open_file_menu_requested = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
@@ -1949,8 +2222,250 @@ impl Reader {
         }
     }
 
+    fn draw_menu_bar(&mut self, ctx: &egui::Context, p: &Palette) {
+        let menu_frame = egui::Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+        let busy = !self.rt.is_available();
+        let mut open_recent_target: Option<PathBuf> = None;
+        let mut trigger_browse_open = false;
+        let mut trigger_close = false;
+        egui::TopBottomPanel::top("menu-bar")
+            .frame(menu_frame)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        let file_resp = ui.menu_button("File", |ui| {
+                            if ui.button("Open PDF…    Ctrl+O").clicked() {
+                                trigger_browse_open = true;
+                                ui.close();
+                            }
+                            ui.menu_button("Open Recent", |ui| {
+                                if self.recent_files.is_empty() {
+                                    ui.add_enabled(false, egui::Button::new("No recent sheets"));
+                                } else {
+                                    for recent in &self.recent_files {
+                                        let label = recent
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| {
+                                                recent.to_string_lossy().into_owned()
+                                            });
+                                        if ui
+                                            .button(label)
+                                            .on_hover_text(recent.to_string_lossy().as_ref())
+                                            .clicked()
+                                        {
+                                            open_recent_target = Some(recent.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Clear Recent").clicked() {
+                                        clear_recent_files();
+                                        self.recent_files.clear();
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            if ui.button("Save Copy…    Ctrl+S").clicked() {
+                                self.open_save_modal();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Close    Ctrl+Q").clicked() {
+                                trigger_close = true;
+                                ui.close();
+                            }
+                        });
+                        if std::mem::take(&mut self.open_file_menu_requested) {
+                            file_resp.response.request_focus();
+                            egui::Popup::open_id(ctx, file_resp.response.id.with("menu"));
+                        }
+
+                        ui.menu_button("View", |ui| {
+                            if ui
+                                .selectable_label(self.sidebar_open, "Sidebar    Ctrl+B")
+                                .clicked()
+                            {
+                                self.sidebar_open = !self.sidebar_open;
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(self.mpmb_tools_open, "MPMB Tools Bar")
+                                .clicked()
+                            {
+                                self.mpmb_tools_open = !self.mpmb_tools_open;
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(self.combat_open, "Combat Dashboard    Ctrl+D")
+                                .clicked()
+                            {
+                                self.combat_open = !self.combat_open;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Zoom In    Ctrl+=").clicked() {
+                                self.zoom.zoom_in();
+                                ui.close();
+                            }
+                            if ui.button("Zoom Out    Ctrl+-").clicked() {
+                                self.zoom.zoom_out();
+                                ui.close();
+                            }
+                            if ui.button("Fit Width    Ctrl+0").clicked() {
+                                self.zoom.set_fit_width();
+                                ui.close();
+                            }
+                            ui.separator();
+                            let theme_label = match self.theme_mode {
+                                ThemeMode::Dark => "Switch to Light Mode",
+                                ThemeMode::Light => "Switch to Dark Mode",
+                            };
+                            if ui.button(theme_label).clicked() {
+                                self.theme_mode = self.theme_mode.toggled();
+                                set_active_theme(self.theme_mode);
+                                ui.close();
+                            }
+                        });
+
+                        ui.menu_button("Sheets", |ui| {
+                            for (label, code) in [
+                                ("Add Companion Page", "DoTemplate('AScomp','Add',null,true)"),
+                                (
+                                    "Add Wild-Shape Page",
+                                    "DoTemplate('WSfront','Add',null,true)",
+                                ),
+                                ("Generate Spell Sheet…", "GenerateSpellSheet()"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    self.start_standard_action(move |rt| rt.command(code), false);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Import User Script…").clicked() {
+                                self.start_standard_action(
+                                    |rt| rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).map(|_| ()),
+                                    false,
+                                );
+                                ui.close();
+                            }
+                            if ui.button("Recalculate Sheet").clicked() {
+                                self.start_standard_action(
+                                    |rt| rt.eval("calculateNow()").map(|_| ()),
+                                    false,
+                                );
+                                ui.close();
+                            }
+                            if ui.button("JavaScript Console").clicked() {
+                                match self.rt.call(|rt| rt.eval("console.show()")) {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(error)) | Err(error) => {
+                                        self.status = format!("Console failed: {error:#}");
+                                        self.status_is_error = true;
+                                    }
+                                }
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            });
+        if trigger_browse_open {
+            self.browse_and_open_pdf(ctx);
+        } else if let Some(path) = open_recent_target {
+            self.request_open_pdf(ctx, path);
+        } else if trigger_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn draw_mpmb_tools_bar(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.mpmb_tools_open || self.combat_open {
+            return;
+        }
+        let items = self.ensure_menu_items();
+        if items.is_empty() {
+            return;
+        }
+        let bar_frame = egui::Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(egui::Margin::symmetric(12, 5))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+        let busy = !self.rt.is_available();
+        egui::TopBottomPanel::top("mpmb-tools-bar")
+            .frame(bar_frame)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                        for item in &items {
+                            let name = item["name"].as_str().unwrap_or("");
+                            if !self.menu_images.contains_key(name) {
+                                if let Some(image) = argb_image(&item["icon"]) {
+                                    self.menu_images.insert(
+                                        name.into(),
+                                        ctx.load_texture(name, image, Default::default()),
+                                    );
+                                }
+                            }
+                            let label =
+                                readable_display_text(item["label"].as_str().unwrap_or(name));
+                            let tooltip =
+                                readable_display_text(item["tooltip"].as_str().unwrap_or(""));
+                            let text = if item["marked"] == true {
+                                format!("✓ {label}")
+                            } else {
+                                label.into_owned()
+                            };
+                            let btn = if let Some(image) = self.menu_images.get(name) {
+                                egui::Button::image_and_text(
+                                    egui::Image::new(image)
+                                        .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                    text,
+                                )
+                            } else {
+                                egui::Button::new(text)
+                            };
+                            let resp = ui.add_enabled(item["enabled"] == true, btn);
+                            let resp = if !tooltip.is_empty() {
+                                resp.on_hover_text(tooltip.as_ref())
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() {
+                                let code = format!(
+                                    "__host.invokeMenu({})",
+                                    serde_json::to_string(name).unwrap()
+                                );
+                                self.start_standard_action(
+                                    move |rt| rt.eval(&code).map(|_| ()),
+                                    false,
+                                );
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide MPMB Tools bar")
+                                .clicked()
+                            {
+                                self.mpmb_tools_open = false;
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
     fn draw_toolbar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
         header::show(ctx, p, &self.doc_title, self.unsaved || self.editor.dirty);
+        self.draw_menu_bar(ctx, p);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
             .inner_margin(egui::Margin::symmetric(12, 8))
@@ -1969,6 +2484,13 @@ impl Reader {
                             .clicked()
                         {
                             self.sidebar_open = !self.sidebar_open;
+                        }
+                        if ui
+                            .selectable_label(self.mpmb_tools_open, "MPMB Tools")
+                            .on_hover_text("Pop out or hide the MPMB Tools bar")
+                            .clicked()
+                        {
+                            self.mpmb_tools_open = !self.mpmb_tools_open;
                         }
                         ui.selectable_value(&mut self.combat_open, false, "Sheet")
                             .on_hover_text("Return to the PDF sheet (Ctrl+D)");
@@ -2039,131 +2561,6 @@ impl Reader {
 
                             ui.separator();
                         }
-                        // Primary MPMB actions
-                        if ui
-                            .button("Classes…")
-                            .on_hover_text("Open original MPMB Class Selection dialog")
-                            .clicked()
-                        {
-                            self.start_standard_action(
-                                |rt| rt.eval("__host.invokeMenu('ClassesButton')").map(|_| ()),
-                                false,
-                            );
-                        }
-
-                        ui.menu_button("Tools", |ui| {
-                            let menu_res = if !self.rt.is_available() {
-                                Ok(Value::Array(Vec::new()))
-                            } else {
-                                self.rt
-                                    .call(|rt| rt.eval("__host.menuItems()"))
-                                    .and_then(|r| r)
-                            };
-                            match menu_res {
-                                Ok(items) => {
-                                    if let Some(items) = items.as_array() {
-                                        for item in items {
-                                            let name = item["name"].as_str().unwrap_or("");
-                                            if !self.menu_images.contains_key(name) {
-                                                if let Some(image) = argb_image(&item["icon"]) {
-                                                    self.menu_images.insert(
-                                                        name.into(),
-                                                        ctx.load_texture(
-                                                            name,
-                                                            image,
-                                                            Default::default(),
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            ui.horizontal(|ui| {
-                                                if let Some(image) = self.menu_images.get(name) {
-                                                    ui.image(image);
-                                                }
-                                                let label = readable_display_text(
-                                                    item["label"].as_str().unwrap_or(name),
-                                                );
-                                                let tooltip = readable_display_text(
-                                                    item["tooltip"].as_str().unwrap_or(""),
-                                                );
-                                                if ui
-                                                    .add_enabled(
-                                                        item["enabled"] == true,
-                                                        egui::Button::new(format!(
-                                                            "{}{}",
-                                                            if item["marked"] == true {
-                                                                "[x] "
-                                                            } else {
-                                                                ""
-                                                            },
-                                                            label
-                                                        )),
-                                                    )
-                                                    .on_hover_text(tooltip.as_ref())
-                                                    .clicked()
-                                                {
-                                                    let code = format!(
-                                                        "__host.invokeMenu({})",
-                                                        serde_json::to_string(name).unwrap()
-                                                    );
-                                                    self.start_standard_action(
-                                                        move |rt| rt.eval(&code).map(|_| ()),
-                                                        false,
-                                                    );
-                                                    ui.close();
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    ui.label(format!("Menu error: {e:#}"));
-                                }
-                            }
-                        });
-
-                        ui.menu_button("Sheets", |ui| {
-                            for (label, code) in [
-                                ("Add Companion Page", "DoTemplate('AScomp','Add',null,true)"),
-                                (
-                                    "Add Wild-Shape Page",
-                                    "DoTemplate('WSfront','Add',null,true)",
-                                ),
-                                ("Generate Spell Sheet…", "GenerateSpellSheet()"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.start_standard_action(move |rt| rt.command(code), false);
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Import User Script…").clicked() {
-                                self.start_standard_action(
-                                    |rt| rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).map(|_| ()),
-                                    false,
-                                );
-                                ui.close();
-                            }
-                            if ui.button("Recalculate Sheet").clicked() {
-                                self.start_standard_action(
-                                    |rt| rt.eval("calculateNow()").map(|_| ()),
-                                    false,
-                                );
-                                ui.close();
-                            }
-                            if ui.button("JavaScript Console").clicked() {
-                                match self.rt.call(|rt| rt.eval("console.show()")) {
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(error)) | Err(error) => {
-                                        self.status = format!("Console failed: {error:#}");
-                                        self.status_is_error = true;
-                                    }
-                                }
-                                ui.close();
-                            }
-                        });
-
-                        ui.separator();
 
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
@@ -2193,6 +2590,7 @@ impl Reader {
                     });
                 });
             });
+        self.draw_mpmb_tools_bar(ctx, p);
     }
 
     fn draw_save_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2338,32 +2736,9 @@ impl Reader {
         });
     }
 
-    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette, modal_at_start: bool) {
-        let search = search_requested(
-            ctx,
-            modal_at_start || self.save_modal_open,
-            &mut self.reveal_editor,
-        );
-        if search {
-            self.sidebar_open = true;
-            self.sidebar_tab = SidebarTab::Fields;
-            self.bookmarks_pane_applied = true;
-        }
+    fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.sidebar_open {
             return;
-        }
-        let want_bookmarks = !self.bookmarks_pane_applied
-            && self.rt.is_available()
-            && self
-                .rt
-                .call(|rt| rt.eval("pane"))
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|v| v.as_str().map(|s| s == "bookmarks"))
-                .unwrap_or(false);
-        if want_bookmarks {
-            self.bookmarks_pane_applied = true;
-            self.sidebar_tab = SidebarTab::Bookmarks;
         }
         let side_frame = egui::Frame::new()
             .fill(p.panel_bg)
@@ -2372,360 +2747,146 @@ impl Reader {
         let busy = !self.rt.is_available();
         egui::SidePanel::left("fields")
             .frame(side_frame)
-            .default_width(330.0)
-            .min_width(270.0)
-            .max_width(480.0)
+            .default_width(310.0)
+            .min_width(250.0)
+            .max_width(460.0)
             .show(ctx, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
+                    self.draw_character_card(ui, p);
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Bookmarks")
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.separator();
+                    let mut action = None;
+                    let tree = self.cache.bookmarks.clone();
                     egui::ScrollArea::vertical()
-                        .id_salt("sidebar-content")
+                        .id_salt("bookmarks")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.spacing_mut().button_padding.x = 6.;
-                            self.draw_character_card(ui, p);
-                            ui.add_space(8.0);
-
-                            // Tab bar
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(
-                                    &mut self.sidebar_tab,
-                                    SidebarTab::Fields,
-                                    "Fields",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sidebar_tab,
-                                    SidebarTab::Bookmarks,
-                                    "Bookmarks",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sidebar_tab,
-                                    SidebarTab::Diagnostics,
-                                    "Diagnostics",
-                                );
-                            });
-                            ui.separator();
-
-                            match self.sidebar_tab {
-                                SidebarTab::Fields => {
-                                    field_search(ui, &mut self.filter, search);
-                                    ui.horizontal(|ui| {
-                                        ui.selectable_value(
-                                            &mut self.field_filter,
-                                            FieldFilter::All,
-                                            "All",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.field_filter,
-                                            FieldFilter::CurrentPage,
-                                            "This page",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.field_filter,
-                                            FieldFilter::Writable,
-                                            "Writable",
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-
-                                    let page_widget_names: BTreeSet<String> = self
-                                        .ensure_page_widgets()
-                                        .iter()
-                                        .filter_map(|w| w["name"].as_str().map(str::to_owned))
-                                        .collect();
-
-                                    let filtered = filter_fields(
-                                        &self.cache.field_catalog,
-                                        &self.filter,
-                                        self.field_filter,
-                                        &page_widget_names,
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} {}",
-                                            filtered.len(),
-                                            if filtered.len() == 1 {
-                                                "matching field"
-                                            } else {
-                                                "matching fields"
-                                            }
-                                        ))
-                                        .small()
-                                        .color(p.text_muted),
-                                    );
-                                    let list_height =
-                                        (ui.available_height() - 184.0).clamp(78.0, 520.0);
-                                    let mut selected = None;
-                                    let row_height = ui.spacing().interact_size.y.max(
-                                        ui.text_style_height(&egui::TextStyle::Button)
-                                            + 2. * ui.spacing().button_padding.y,
-                                    );
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("field-catalog")
-                                        .auto_shrink([false, false])
-                                        .max_height(list_height)
-                                        .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                                            for entry in &filtered[range] {
-                                                let is_sel = self.editor.name == entry.name;
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(entry.short_type())
-                                                            .monospace()
-                                                            .small()
-                                                            .color(if entry.readonly {
-                                                                p.text_muted
-                                                            } else {
-                                                                p.accent
-                                                            }),
-                                                    );
-                                                    let label = if entry.readonly {
-                                                        format!("{} [RO]", entry.name)
-                                                    } else {
-                                                        entry.name.clone()
-                                                    };
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::selectable(is_sel, label)
-                                                                .truncate(),
-                                                        )
-                                                        .on_hover_text(&entry.name)
-                                                        .clicked()
-                                                    {
-                                                        selected = Some(entry.name.clone());
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    if let Some(name) = selected {
-                                        self.select_editor(&name);
-                                    }
-
-                                    ui.add_space(8.0);
-                                    // Field Inspector Card
-                                    let mut chosen = None;
-                                    let mut commit_clicked = false;
-                                    let mut discard_clicked = false;
-                                    let inspector = theme::card_frame(p).show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&self.editor.name).strong(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&self.editor.name);
-                                            theme::badge(
-                                                ui,
-                                                &self.editor.kind,
-                                                p.text_secondary,
-                                                p.ro_badge_bg,
-                                            );
-                                            if self.editor.readonly {
-                                                theme::badge(ui, "Read-only", p.warn, p.warn_bg);
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                        let editable_here = self.editor.can_edit();
-                                        let is_choice = matches!(
-                                            self.editor.kind.as_str(),
-                                            "combobox" | "listbox"
-                                        );
-                                        ui.add_enabled_ui(editable_here, |ui| {
-                                            if is_choice && !self.editor.items.is_empty() {
-                                                let selected_label = self
-                                                    .editor
-                                                    .items
-                                                    .iter()
-                                                    .find(|(exp, _)| *exp == self.editor.value)
-                                                    .map(|(_, label)| label.clone())
-                                                    .unwrap_or_else(|| self.editor.value.clone());
-                                                egui::ComboBox::from_id_salt((
-                                                    "sidebar-choice",
-                                                    &self.editor.name,
-                                                ))
-                                                .width(ui.available_width())
-                                                .selected_text(
-                                                    readable_display_text(&selected_label).as_ref(),
-                                                )
-                                                .show_ui(ui, |ui| {
-                                                    for (exp, label) in &self.editor.items {
-                                                        let display = if label.is_empty() {
-                                                            std::borrow::Cow::Borrowed("(blank)")
-                                                        } else {
-                                                            readable_display_text(label)
-                                                        };
-                                                        if ui
-                                                            .selectable_label(
-                                                                self.editor.value == *exp,
-                                                                display.as_ref(),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            chosen = Some(exp.clone());
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                            if !is_choice
-                                                || self.editor.editable
-                                                || self.editor.items.is_empty()
-                                            {
-                                                match self.editor.draw_text(
-                                                    ui,
-                                                    self.reveal_editor && editable_here,
-                                                ) {
-                                                    Some(DraftAction::Apply) => {
-                                                        commit_clicked = true
-                                                    }
-                                                    Some(DraftAction::Discard) => {
-                                                        discard_clicked = true
-                                                    }
-                                                    None => {}
-                                                }
-                                            }
-                                        });
-                                        if editable_here || self.editor.dirty {
-                                            ui.add_space(6.0);
-                                            ui.horizontal(|ui| {
-                                                if editable_here
-                                                    && theme::accent_button(ui, p, "Apply Edit")
-                                                        .on_hover_text("Commit edit (Ctrl+Enter)")
-                                                        .clicked()
-                                                {
-                                                    commit_clicked = true;
-                                                }
-                                                if self.editor.dirty
-                                                    && ui
-                                                        .button("Discard")
-                                                        .on_hover_text(
-                                                            "Revert uncommitted draft (Esc)",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    discard_clicked = true;
-                                                }
-                                            });
-                                        }
-                                    });
-                                    if std::mem::take(&mut self.reveal_editor) {
-                                        inspector.response.scroll_to_me(None);
-                                    }
-                                    if let Some(exp) = chosen {
-                                        self.commit_choice(&exp);
-                                    }
-                                    if commit_clicked {
-                                        self.commit_editor();
-                                    }
-                                    if discard_clicked {
-                                        if let Err(error) = self.discard_editor() {
-                                            self.result(Err(error));
-                                        }
-                                    }
-                                }
-                                SidebarTab::Bookmarks => {
-                                    let mut action = None;
-                                    let tree = self.cache.bookmarks.clone();
-                                    egui::ScrollArea::vertical().id_salt("bookmarks").show(
-                                        ui,
-                                        |ui| {
-                                            bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
-                                        },
-                                    );
-                                    if let Some(code) = action {
-                                        self.start_standard_action(
-                                            move |rt| rt.eval(&code).map(|_| ()),
-                                            false,
-                                        );
-                                    }
-                                }
-                                SidebarTab::Diagnostics => {
-                                    let d = &self.cache.diagnostics;
-                                    theme::card_frame(p).show(ui, |ui| {
-                                        let rows = [
-                                            (
-                                                "Fields",
-                                                d["field_count"].as_u64().unwrap_or(0).to_string(),
-                                            ),
-                                            (
-                                                "Menus",
-                                                d["menus"]
-                                                    .as_array()
-                                                    .map(|a| a.len())
-                                                    .unwrap_or(0)
-                                                    .to_string(),
-                                            ),
-                                            (
-                                                "Pending timers",
-                                                d["timers"].as_u64().unwrap_or(0).to_string(),
-                                            ),
-                                            (
-                                                "Script errors",
-                                                d["errors"]
-                                                    .as_array()
-                                                    .map(|a| a.len())
-                                                    .unwrap_or(0)
-                                                    .to_string(),
-                                            ),
-                                            (
-                                                "API gaps",
-                                                d["gaps"]
-                                                    .as_array()
-                                                    .map(|a| a.len())
-                                                    .unwrap_or(0)
-                                                    .to_string(),
-                                            ),
-                                            (
-                                                "Script overrides",
-                                                d["repairs"]
-                                                    .as_array()
-                                                    .map(|a| a.len())
-                                                    .unwrap_or(0)
-                                                    .to_string(),
-                                            ),
-                                            (
-                                                "PDF projections",
-                                                self.cache.projection_builds.to_string(),
-                                            ),
-                                        ];
-                                        egui::Grid::new("diag-grid")
-                                            .num_columns(2)
-                                            .spacing(egui::vec2(16.0, 4.0))
-                                            .show(ui, |ui| {
-                                                for (k, v) in rows {
-                                                    ui.label(
-                                                        egui::RichText::new(k)
-                                                            .color(p.text_secondary),
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new(v).strong().monospace(),
-                                                    );
-                                                    ui.end_row();
-                                                }
-                                            });
-                                    });
-                                    ui.add_space(6.0);
-                                    egui::CollapsingHeader::new("Raw diagnostics JSON").show(
-                                        ui,
-                                        |ui| {
-                                            egui::ScrollArea::vertical().max_height(260.0).show(
-                                                ui,
-                                                |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            serde_json::to_string_pretty(d)
-                                                                .unwrap_or_else(|_| d.to_string()),
-                                                        )
-                                                        .monospace()
-                                                        .small(),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
-                            }
+                            bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
                         });
+                    if let Some(code) = action {
+                        self.start_standard_action(move |rt| rt.eval(&code).map(|_| ()), false);
+                    }
                 });
             });
+    }
+
+    fn draw_field_editor_bar(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.active_field_editor_open || self.combat_open {
+            return;
+        }
+        let bar_frame = egui::Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+        let busy = !self.rt.is_available();
+        let mut chosen = None;
+        let mut commit_clicked = false;
+        let mut discard_clicked = false;
+        let mut close_clicked = false;
+        egui::TopBottomPanel::bottom("field-editor-bar")
+            .frame(bar_frame)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&self.editor.name).strong());
+                        if self.editor.readonly {
+                            theme::badge(ui, "Read-only", p.warn, p.warn_bg);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Close field editor")
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                            if self.editor.dirty
+                                && ui
+                                    .button("Discard")
+                                    .on_hover_text("Revert uncommitted draft (Esc)")
+                                    .clicked()
+                            {
+                                discard_clicked = true;
+                            }
+                            if self.editor.can_edit()
+                                && theme::accent_button(ui, p, "Apply")
+                                    .on_hover_text("Commit edit (Ctrl+Enter)")
+                                    .clicked()
+                            {
+                                commit_clicked = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let editable_here = self.editor.can_edit();
+                    let is_choice = matches!(self.editor.kind.as_str(), "combobox" | "listbox");
+                    ui.add_enabled_ui(editable_here, |ui| {
+                        if is_choice && !self.editor.items.is_empty() {
+                            let selected_label = self
+                                .editor
+                                .items
+                                .iter()
+                                .find(|(exp, _)| *exp == self.editor.value)
+                                .map(|(_, label)| label.clone())
+                                .unwrap_or_else(|| self.editor.value.clone());
+                            egui::ComboBox::from_id_salt((
+                                "active-field-choice",
+                                &self.editor.name,
+                            ))
+                            .width(ui.available_width().min(420.0))
+                            .selected_text(readable_display_text(&selected_label).as_ref())
+                            .show_ui(ui, |ui| {
+                                for (exp, label) in &self.editor.items {
+                                    let display = if label.is_empty() {
+                                        std::borrow::Cow::Borrowed("(blank)")
+                                    } else {
+                                        readable_display_text(label)
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            self.editor.value == *exp,
+                                            display.as_ref(),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(exp.clone());
+                                    }
+                                }
+                            });
+                        }
+                        if !is_choice || self.editor.editable || self.editor.items.is_empty() {
+                            let reveal = std::mem::take(&mut self.reveal_editor);
+                            match self.editor.draw_text(ui, reveal && editable_here) {
+                                Some(DraftAction::Apply) => commit_clicked = true,
+                                Some(DraftAction::Discard) => discard_clicked = true,
+                                None => {}
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(exp) = chosen {
+            self.commit_choice(&exp);
+        }
+        if commit_clicked {
+            self.commit_editor();
+        }
+        if discard_clicked {
+            if let Err(error) = self.discard_editor() {
+                self.result(Err(error));
+            }
+        }
+        if close_clicked {
+            if self.editor.dirty {
+                self.commit_editor();
+            }
+            self.active_field_editor_open = false;
+        }
     }
 
     fn draw_combat_panel(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2860,22 +3021,35 @@ impl Reader {
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ctx, |ui| {
-                // Support Ctrl+Scroll wheel zooming only when pointer is over the sheet canvas
-                let scroll_zoom = if ui.rect_contains_pointer(ui.max_rect()) {
-                    ctx.input(|i| {
-                        if i.modifiers.command {
-                            i.smooth_scroll_delta.y
+                // Support Ctrl+Scroll wheel & pinch zooming when pointer is over the sheet canvas.
+                // In egui, Ctrl+MouseWheel is converted into `zoom_delta()` (and clears smooth_scroll_delta).
+                let modal_open =
+                    !self.dialog_stack.is_empty() || self.save_modal_open || self.confirm_close;
+                if !modal_open && ui.rect_contains_pointer(ui.max_rect()) {
+                    let (zoom_delta, wheel_fallback) = ctx.input(|i| {
+                        let zd = i.zoom_delta();
+                        let wf = if (zd - 1.0).abs() <= 0.001
+                            && (i.modifiers.ctrl || i.modifiers.command)
+                        {
+                            i.events.iter().fold(0.0_f32, |acc, ev| {
+                                if let egui::Event::MouseWheel { delta, .. } = ev {
+                                    acc + delta.y
+                                } else {
+                                    acc
+                                }
+                            })
                         } else {
                             0.0
-                        }
-                    })
-                } else {
-                    0.0
-                };
-                if scroll_zoom > 4.0 {
-                    self.zoom.zoom_in();
-                } else if scroll_zoom < -4.0 {
-                    self.zoom.zoom_out();
+                        };
+                        (zd, wf)
+                    });
+                    if (zoom_delta - 1.0).abs() > 0.001 {
+                        self.zoom.zoom_by(zoom_delta);
+                    } else if wheel_fallback > 0.1 {
+                        self.zoom.zoom_in();
+                    } else if wheel_fallback < -0.1 {
+                        self.zoom.zoom_out();
+                    }
                 }
 
                 let avail_w = ui.available_width();
@@ -2883,193 +3057,349 @@ impl Reader {
                     .zoom
                     .render_pixel_width(avail_w, ctx.pixels_per_point());
                 let display_w = self.zoom.display_width(avail_w);
-                let need_render = self.rt.is_available()
-                    && (self.texture.is_none()
-                        || self.rendered_page != self.page
-                        || self.rendered_rev != self.render_revision
-                        || self.rendered_width != target_px);
-                if need_render {
-                    let pdf = Arc::clone(&self.pdf);
-                    let rev = self.render_revision;
-                    let mut cache = std::mem::take(&mut self.cache);
-                    let proj_res = self.rt.call(move |rt| {
-                        let bytes = cache.projected_bytes(rt, &pdf, rev);
-                        (cache, bytes)
-                    });
-                    match proj_res {
-                        Ok((next_cache, bytes_res)) => {
-                            self.cache = next_cache;
-                            match bytes_res
-                                .and_then(|bytes| self.renderer.render(&bytes, self.page, target_px))
-                            {
-                                Ok((w, h, pixels)) => {
-                                    self.texture = Some(ctx.load_texture(
-                                        "PDF page",
-                                        ColorImage::from_rgba_unmultiplied([w, h], &pixels),
-                                        egui::TextureOptions::LINEAR,
-                                    ));
-                                    self.rendered_width = target_px;
-                                    self.rendered_page = self.page;
-                                    self.rendered_rev = self.render_revision;
+                let page_count = self.cache.page_count.max(1);
+                self.page_frame_tick = self.page_frame_tick.wrapping_add(1);
+                let tick = self.page_frame_tick;
+
+                self.hovered_field = None;
+                let mut projected_bytes: Option<Arc<Vec<u8>>> = None;
+                let mut most_visible_page = self.page.clamp(0, page_count - 1);
+                let mut best_overlap: f32 = 0.0;
+                let mut clicked_activation: Option<(String, Value, i32, Value)> = None;
+
+                egui::ScrollArea::both()
+                    .id_salt("pdf-canvas-scroll")
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, viewport| {
+                        let page_gap = 16.0_f32;
+                        let content_min_w = (display_w + 4.0).max(viewport.width());
+                        ui.set_min_width(content_min_w);
+
+                        for p_idx in 0..page_count {
+                            let aspect = self
+                                .page_textures
+                                .get(&p_idx)
+                                .map(|entry| {
+                                    let s = entry.texture.size_vec2();
+                                    if s.x > 0.0 {
+                                        s.y / s.x
+                                    } else {
+                                        1.294
+                                    }
+                                })
+                                .unwrap_or(1.294);
+                            let img_size = egui::vec2(display_w, display_w * aspect);
+                            let slot_h = img_size.y + 2.0;
+
+                            let cur_y = ui.cursor().top() - ui.min_rect().top();
+                            let slot_top = cur_y;
+                            let slot_bottom = cur_y + slot_h;
+                            let in_view = slot_bottom >= viewport.top() - 160.0
+                                && slot_top <= viewport.bottom() + 160.0;
+                            let overlap = (slot_bottom.min(viewport.bottom())
+                                - slot_top.max(viewport.top()))
+                            .max(0.0);
+                            if overlap > best_overlap {
+                                best_overlap = overlap;
+                                most_visible_page = p_idx;
+                            }
+
+                            let scroll_target = self.scroll_to_page == Some(p_idx);
+                            if in_view || scroll_target {
+                                let need_render = self.rt.is_available()
+                                    && match self.page_textures.get(&p_idx) {
+                                        Some(entry) => {
+                                            entry.rev != self.render_revision
+                                                || entry.width_px != target_px
+                                        }
+                                        None => true,
+                                    };
+                                if need_render {
+                                    if projected_bytes.is_none() {
+                                        let pdf = Arc::clone(&self.pdf);
+                                        let rev = self.render_revision;
+                                        let mut cache = std::mem::take(&mut self.cache);
+                                        match self.rt.call(move |rt| {
+                                            let bytes = cache.projected_bytes(rt, &pdf, rev);
+                                            (cache, bytes)
+                                        }) {
+                                            Ok((next_cache, Ok(bytes))) => {
+                                                self.cache = next_cache;
+                                                projected_bytes = Some(bytes);
+                                            }
+                                            Ok((next_cache, Err(e))) => {
+                                                self.cache = next_cache;
+                                                self.status = format!("Render failed: {e:#}");
+                                                self.status_is_error = true;
+                                            }
+                                            Err(e) => {
+                                                self.status = format!("Render failed: {e:#}");
+                                                self.status_is_error = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some(bytes) = &projected_bytes {
+                                        match self.renderer.render(bytes, p_idx, target_px) {
+                                            Ok((w, h, pixels)) => {
+                                                let tex = ctx.load_texture(
+                                                    format!("PDF page {p_idx}"),
+                                                    ColorImage::from_rgba_unmultiplied(
+                                                        [w, h],
+                                                        &pixels,
+                                                    ),
+                                                    egui::TextureOptions::LINEAR,
+                                                );
+                                                let ps = self.renderer.page_size.get();
+                                                self.page_textures.insert(
+                                                    p_idx,
+                                                    CachedPageTexture {
+                                                        texture: tex,
+                                                        page_size: ps,
+                                                        width_px: target_px,
+                                                        rev: self.render_revision,
+                                                        last_used: tick,
+                                                    },
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status = format!("Render failed: {e:#}");
+                                                self.status_is_error = true;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(entry) = self.page_textures.get_mut(&p_idx) {
+                                    entry.last_used = tick;
                                 }
-                                Err(e) => {
-                                    self.status = format!("Render failed: {e:#}");
-                                    self.status_is_error = true;
+
+                                let widgets = self.ensure_page_widgets_for(p_idx);
+                                let tex_info = self.page_textures.get(&p_idx).map(|entry| {
+                                    let ts = entry.texture.size_vec2();
+                                    let a = if ts.x > 0.0 { ts.y / ts.x } else { 1.294 };
+                                    (
+                                        entry.texture.id(),
+                                        egui::vec2(display_w, display_w * a),
+                                        entry.page_size,
+                                    )
+                                });
+
+                                let inner_resp = ui.vertical_centered(|ui| {
+                                    if let Some((tex_id, draw_size, page_size)) = tex_info {
+                                        let page_frame = egui::Frame::new()
+                                            .fill(egui::Color32::WHITE)
+                                            .shadow(p.page_shadow)
+                                            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+                                        let inner = page_frame.show(ui, |ui| {
+                                            ui.add(
+                                                egui::Image::new((tex_id, draw_size))
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                        });
+                                        let response = inner.inner;
+                                        let painter = ui.painter();
+
+                                        // Highlight currently selected field on this page
+                                        for w in widgets.iter() {
+                                            if w["name"].as_str() == Some(self.editor.name.as_str())
+                                            {
+                                                if let Some(rect) =
+                                                    w["rect"].as_array().and_then(|r| {
+                                                        pdf_rect_to_screen(
+                                                            r,
+                                                            page_size,
+                                                            response.rect,
+                                                        )
+                                                    })
+                                                {
+                                                    painter.rect(
+                                                        rect,
+                                                        egui::CornerRadius::same(2),
+                                                        p.widget_selected_fill,
+                                                        egui::Stroke::new(
+                                                            1.5_f32,
+                                                            p.widget_selected_stroke,
+                                                        ),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        // Hover readout + subtle highlight
+                                        if let Some(hover_pos) = response.hover_pos() {
+                                            let (pw, ph) = page_size;
+                                            if pw > 0.0 && ph > 0.0 {
+                                                let x = (hover_pos.x - response.rect.left())
+                                                    / response.rect.width()
+                                                    * pw;
+                                                let y = ph
+                                                    - (hover_pos.y - response.rect.top())
+                                                        / response.rect.height()
+                                                        * ph;
+                                                if let Some(hit) = page_widget_hit(&widgets, x, y) {
+                                                    let hname = hit["name"]
+                                                        .as_str()
+                                                        .unwrap_or("")
+                                                        .to_owned();
+                                                    let htype = hit["type"]
+                                                        .as_str()
+                                                        .unwrap_or("field")
+                                                        .to_owned();
+                                                    let hro =
+                                                        hit["readonly"].as_bool().unwrap_or(false);
+                                                    if let Some(rect) =
+                                                        hit["rect"].as_array().and_then(|r| {
+                                                            pdf_rect_to_screen(
+                                                                r,
+                                                                page_size,
+                                                                response.rect,
+                                                            )
+                                                        })
+                                                    {
+                                                        painter.rect(
+                                                            rect,
+                                                            egui::CornerRadius::same(2),
+                                                            p.widget_hover_fill,
+                                                            egui::Stroke::new(
+                                                                1.25_f32,
+                                                                p.widget_hover_stroke,
+                                                            ),
+                                                            egui::StrokeKind::Outside,
+                                                        );
+                                                    }
+                                                    if !hro {
+                                                        ctx.set_cursor_icon(if htype == "text" {
+                                                            egui::CursorIcon::Text
+                                                        } else {
+                                                            egui::CursorIcon::PointingHand
+                                                        });
+                                                    }
+                                                    self.hovered_field = Some((
+                                                        hname,
+                                                        if hro {
+                                                            format!("{htype}, read-only")
+                                                        } else {
+                                                            htype
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        }
+
+                                        if response.clicked() && self.rt.is_available() {
+                                            if let Some((pos, modifiers)) = ctx.input(|input| {
+                                                activation_input(&input.events, response.rect)
+                                            }) {
+                                                let (width, height) = page_size;
+                                                let x = (pos.x - response.rect.left())
+                                                    / response.rect.width()
+                                                    * width;
+                                                let y = height
+                                                    - (pos.y - response.rect.top())
+                                                        / response.rect.height()
+                                                        * height;
+                                                if let Some(w) = page_widget_hit(&widgets, x, y) {
+                                                    let target_name =
+                                                        w["name"].as_str().unwrap_or("").to_owned();
+                                                    clicked_activation = Some((
+                                                        target_name,
+                                                        w["index"].clone(),
+                                                        p_idx,
+                                                        modifiers,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        response
+                                    } else {
+                                        let (_, resp) =
+                                            ui.allocate_exact_size(img_size, egui::Sense::hover());
+                                        resp
+                                    }
+                                });
+                                if scroll_target {
+                                    inner_resp.inner.scroll_to_me(Some(egui::Align::TOP));
+                                    self.scroll_to_page = None;
                                 }
+                            } else {
+                                ui.vertical_centered(|ui| {
+                                    ui.allocate_exact_size(
+                                        egui::vec2(display_w, slot_h),
+                                        egui::Sense::hover(),
+                                    );
+                                });
+                            }
+
+                            if p_idx + 1 < page_count {
+                                ui.add_space(page_gap);
                             }
                         }
-                        Err(e) => {
-                            self.status = format!("Render failed: {e:#}");
-                            self.status_is_error = true;
-                        }
+                    });
+
+                // Evict least-recently-used page textures beyond 8 pages to bound GPU memory.
+                while self.page_textures.len() > 8 {
+                    if let Some((&oldest_key, _)) = self
+                        .page_textures
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                    {
+                        self.page_textures.remove(&oldest_key);
+                    } else {
+                        break;
                     }
                 }
 
-                self.hovered_field = None;
-                let widgets = self.ensure_page_widgets();
-                let page_size = self.renderer.page_size.get();
+                // Sync current page indicator with scroll position when not programmatically jumping.
+                if self.scroll_to_page.is_none() && most_visible_page != self.page {
+                    self.page = most_visible_page;
+                    self.last_js_page = most_visible_page;
+                    self.page_jump_buf = (most_visible_page + 1).to_string();
+                    if self.rt.is_available() {
+                        let p_num = most_visible_page;
+                        let _ = self.rt.call(move |rt| rt.eval(&format!("pageNum={p_num}")));
+                    }
+                }
 
-                egui::ScrollArea::both().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        if let Some(t) = &self.texture {
-                            let tex_size = t.size_vec2();
-                            let aspect = if tex_size.x > 0.0 {
-                                tex_size.y / tex_size.x
-                            } else {
-                                1.294
-                            };
-                            let img_size = egui::vec2(display_w, display_w * aspect);
-                            let page_frame = egui::Frame::new()
-                                .fill(egui::Color32::WHITE)
-                                .shadow(p.page_shadow)
-                                .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
-                            let inner = page_frame.show(ui, |ui| {
-                                ui.add(
-                                    egui::Image::new((t.id(), img_size))
-                                        .sense(egui::Sense::click()),
-                                )
-                            });
-                            let response = inner.inner;
-                            let painter = ui.painter();
-
-                            // Highlight currently selected sidebar field on this page
-                            for w in widgets.iter() {
-                                if w["name"].as_str() == Some(self.editor.name.as_str()) {
-                                    if let Some(rect) = w["rect"].as_array().and_then(|r| {
-                                        pdf_rect_to_screen(r, page_size, response.rect)
-                                    }) {
-                                        painter.rect(
-                                            rect,
-                                            egui::CornerRadius::same(2),
-                                            p.widget_selected_fill,
-                                            egui::Stroke::new(1.5_f32, p.widget_selected_stroke),
-                                            egui::StrokeKind::Outside,
-                                        );
-                                    }
-                                }
+                if let Some((target_name, widget_index, clicked_page, modifiers)) =
+                    clicked_activation
+                {
+                    self.page = clicked_page;
+                    self.last_js_page = clicked_page;
+                    self.page_jump_buf = (clicked_page + 1).to_string();
+                    let draft = self.pending_draft();
+                    self.rt.start_action(move |rt| {
+                        let mut committed_draft = false;
+                        if let Some((field, val)) = draft {
+                            if let Err(err) = rt.user_edit(&field, &json!(val)) {
+                                return ActionCompletion::Standard {
+                                    result: Err(err),
+                                    committed_draft: false,
+                                    select_field: None,
+                                    refresh_combat: false,
+                                    reveal_canvas_editor: false,
+                                    mark_unsaved: false,
+                                    target_page: None,
+                                };
                             }
-
-                            // Hover readout + subtle highlight
-                            if let Some(hover_pos) = response.hover_pos() {
-                                let (pw, ph) = page_size;
-                                if pw > 0.0 && ph > 0.0 {
-                                    let x = (hover_pos.x - response.rect.left())
-                                        / response.rect.width()
-                                        * pw;
-                                    let y = ph
-                                        - (hover_pos.y - response.rect.top())
-                                            / response.rect.height()
-                                            * ph;
-                                    if let Some(hit) = page_widget_hit(&widgets, x, y) {
-                                        let hname = hit["name"].as_str().unwrap_or("").to_owned();
-                                        let htype =
-                                            hit["type"].as_str().unwrap_or("field").to_owned();
-                                        let hro = hit["readonly"].as_bool().unwrap_or(false);
-                                        if let Some(rect) = hit["rect"].as_array().and_then(|r| {
-                                            pdf_rect_to_screen(r, page_size, response.rect)
-                                        }) {
-                                            painter.rect(
-                                                rect,
-                                                egui::CornerRadius::same(2),
-                                                p.widget_hover_fill,
-                                                egui::Stroke::new(1.25_f32, p.widget_hover_stroke),
-                                                egui::StrokeKind::Outside,
-                                            );
-                                        }
-                                        if !hro {
-                                            ctx.set_cursor_icon(if htype == "text" {
-                                                egui::CursorIcon::Text
-                                            } else {
-                                                egui::CursorIcon::PointingHand
-                                            });
-                                        }
-                                        self.hovered_field = Some((
-                                            hname,
-                                            if hro {
-                                                format!("{htype}, read-only")
-                                            } else {
-                                                htype
-                                            },
-                                        ));
-                                    }
-                                }
-                            }
-
-                            if response.clicked() && self.rt.is_available() {
-                                if let Some((pos, modifiers)) = ctx
-                                    .input(|input| activation_input(&input.events, response.rect))
-                                {
-                                    let (width, height) = page_size;
-                                    let x = (pos.x - response.rect.left()) / response.rect.width()
-                                        * width;
-                                    let y = height
-                                        - (pos.y - response.rect.top()) / response.rect.height()
-                                            * height;
-                                    if let Some(w) = page_widget_hit(&widgets, x, y) {
-                                        let target_name =
-                                            w["name"].as_str().unwrap_or("").to_owned();
-                                        let widget_index = w["index"].clone();
-                                        let draft = self.pending_draft();
-                                        self.rt.start_action(move |rt| {
-                                            let mut committed_draft = false;
-                                            if let Some((field, val)) = draft {
-                                                if let Err(err) = rt.user_edit(&field, &json!(val))
-                                                {
-                                                    return ActionCompletion::Standard {
-                                                        result: Err(err),
-                                                        committed_draft: false,
-                                                        select_field: None,
-                                                        refresh_combat: false,
-                                                        reveal_canvas_editor: false,
-                                                        mark_unsaved: false,
-                                                        target_page: None,
-                                                    };
-                                                }
-                                                committed_draft = true;
-                                            }
-                                            let result = (|| -> Result<()> {
-                                                let name = serde_json::to_string(&target_name)?;
-                                                rt.eval(&format!(
-                                                    "__host.activate({name},{widget_index},{modifiers})"
-                                                ))?;
-                                                Ok(())
-                                            })();
-                                            ActionCompletion::Standard {
-                                                result,
-                                                committed_draft,
-                                                select_field: Some(target_name),
-                                                refresh_combat: false,
-                                                reveal_canvas_editor: true,
-                                                mark_unsaved: committed_draft,
-                                                target_page: None,
-                                            }
-                                        });
-                                    }
-                                }
-                            }
+                            committed_draft = true;
+                        }
+                        let result = (|| -> Result<()> {
+                            let name = serde_json::to_string(&target_name)?;
+                            rt.eval(&format!(
+                                "__host.activate({name},{widget_index},{modifiers})"
+                            ))?;
+                            Ok(())
+                        })();
+                        ActionCompletion::Standard {
+                            result,
+                            committed_draft,
+                            select_field: Some(target_name),
+                            refresh_combat: false,
+                            reveal_canvas_editor: true,
+                            mark_unsaved: committed_draft,
+                            target_page: None,
                         }
                     });
-                });
+                }
             });
     }
 
@@ -3246,7 +3576,8 @@ impl eframe::App for Reader {
                 if !self.editor.dirty {
                     let _ = self.refresh_editor();
                 }
-                self.texture = None;
+                self.page_textures.clear();
+                self.page_widgets_cache.clear();
             }
             if self.cached_metadata_rev != Some(self.render_revision) {
                 let pdf = Arc::clone(&self.pdf);
@@ -3262,7 +3593,13 @@ impl eframe::App for Reader {
             }
             let page_count = self.cache.page_count;
             if let Some(p) = next_page {
-                self.page = p.clamp(0, (page_count - 1).max(0) as i64) as i32;
+                let clamped = p.clamp(0, (page_count - 1).max(0) as i64) as i32;
+                if clamped != self.last_js_page {
+                    self.last_js_page = clamped;
+                    self.page = clamped;
+                    self.page_jump_buf = (clamped + 1).to_string();
+                    self.scroll_to_page = Some(clamped);
+                }
             }
         }
         if self.pending_close && !self.rt.is_busy() {
@@ -3282,22 +3619,33 @@ impl eframe::App for Reader {
             || !self.rt.is_available();
         if self.confirm_close && self.dialog_stack.is_empty() {
             let busy = self.rt.is_busy();
+            let opening_next = self.pending_open_path.is_some();
+            let mut discard_and_open: Option<PathBuf> = None;
             let modal = egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
                 ui.set_width(448.0);
                 if !busy && !self.rt.is_available() {
                     ui.heading("Close without saving?");
                     ui.label("The document worker stopped. Unsaved changes will be lost.");
                     if ui.button("Close without saving").clicked() {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        if let Some(next_pdf) = self.pending_open_path.take() {
+                            discard_and_open = Some(next_pdf);
+                        } else {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirm_close = false;
+                        self.pending_open_path = None;
                     }
                     return;
                 }
                 ui.heading("Save your changes?");
-                ui.label("The current document has changes. Save a new copy before closing.");
+                ui.label(if opening_next {
+                    "The current document has changes. Save a new copy before opening another PDF."
+                } else {
+                    "The current document has changes. Save a new copy before closing."
+                });
                 ui.add_space(6.0);
                 let mut submit = false;
                 ui.add_enabled_ui(!busy, |ui| {
@@ -3315,27 +3663,33 @@ impl eframe::App for Reader {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if theme::accent_button(
-                            ui,
-                            &palette,
-                            if busy { "Saving…" } else { "Save and close" },
-                        )
-                        .clicked()
-                        {
+                        let primary_label = if busy {
+                            "Saving…"
+                        } else if opening_next {
+                            "Save and open"
+                        } else {
+                            "Save and close"
+                        };
+                        if theme::accent_button(ui, &palette, primary_label).clicked() {
                             submit = true;
                         }
                         if ui.button("Discard changes").clicked() {
-                            self.allow_close = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            if let Some(next_pdf) = self.pending_open_path.take() {
+                                discard_and_open = Some(next_pdf);
+                            } else {
+                                self.allow_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
                         if ui.button("Cancel").clicked() {
                             self.confirm_close = false;
+                            self.pending_open_path = None;
                             self.clear_save_error();
                         }
                     });
                 });
                 if submit && !busy {
-                    self.start_save_copy(true);
+                    self.start_save_copy(!opening_next);
                 }
                 if let Some(error) = &self.save_error {
                     ui.add_space(4.0);
@@ -3348,8 +3702,12 @@ impl eframe::App for Reader {
                         });
                 }
             });
-            if modal.should_close() && !self.rt.is_busy() {
+            if let Some(next_pdf) = discard_and_open {
                 self.confirm_close = false;
+                self.switch_to_pdf(ctx, next_pdf);
+            } else if modal.should_close() && !self.rt.is_busy() {
+                self.confirm_close = false;
+                self.pending_open_path = None;
                 self.clear_save_error();
             }
         }
@@ -3365,7 +3723,7 @@ impl eframe::App for Reader {
             .clone()
             .filter(|_| std::env::var_os("MPMB_UI_SMOKE_CONSOLE").is_none())
         {
-            if self.texture.is_some() && self.smoke_phase == 0 {
+            if !self.page_textures.is_empty() && self.smoke_phase == 0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.smoke_phase = 1;
             }
@@ -3396,7 +3754,7 @@ impl eframe::App for Reader {
             }
             if self.smoke_phase == 3
                 && std::env::var_os("MPMB_UI_SMOKE_BOOKMARK").is_some()
-                && self.texture.is_some()
+                && !self.page_textures.is_empty()
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.smoke_phase = 4;
@@ -3413,7 +3771,8 @@ impl eframe::App for Reader {
         }
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
-        self.draw_sidebar(ctx, &palette, modal_at_start);
+        self.draw_field_editor_bar(ctx, &palette);
+        self.draw_sidebar(ctx, &palette);
         if self.combat_open {
             self.draw_combat_panel(ctx, &palette);
         } else {
@@ -3899,6 +4258,7 @@ impl Dialog {
                     Some("align_row" | "align_distribute")
                 ) {
                     ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.vertical(|ui| {
@@ -3939,9 +4299,12 @@ impl Dialog {
             };
             let is_red = self.red[id] == true;
             let is_bold = e["bold"].as_bool().unwrap_or(false);
+            let is_heading = e["font"].as_str() == Some("heading");
             let styled_text = |s: &str| {
                 let mut text = egui::RichText::new(readable_display_text(s).into_owned());
-                if is_bold {
+                if is_heading {
+                    text = text.size(14.5).strong();
+                } else if is_bold {
                     text = text.strong();
                 }
                 if is_red {
@@ -4041,22 +4404,47 @@ impl Dialog {
                     let mut leaves = Vec::new();
                     option_leaves(value, &mut Vec::new(), &mut leaves);
                     if matches!(kind, "list_box" | "hier_list_box") {
-                        egui::ScrollArea::vertical()
-                            .id_salt(id)
-                            .max_height(180.)
-                            .show(ui, |ui| {
-                                for (path, selection) in &leaves {
-                                    let joined = path.join(" › ");
-                                    let label = readable_display_text(&joined);
-                                    if ui
-                                        .selectable_label(*selection > 0, label.as_ref())
-                                        .clicked()
-                                    {
-                                        select_option(value, path, ui.input(|i| i.modifiers.ctrl));
-                                        reply = Some(json!({"event":id}));
+                        let list_w = e["width"]
+                            .as_f64()
+                            .map(|w| (w as f32).clamp(200.0, 380.0))
+                            .unwrap_or(260.0);
+                        let list_h = e["height"]
+                            .as_f64()
+                            .map(|h| (h as f32).clamp(180.0, 360.0))
+                            .unwrap_or(200.0);
+                        let list_frame = egui::Frame::new()
+                            .fill(ui.visuals().extreme_bg_color)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                ui.visuals().widgets.noninteractive.bg_stroke.color,
+                            ))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(6));
+                        list_frame.show(ui, |ui| {
+                            ui.set_width(list_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt(id)
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (path, selection) in &leaves {
+                                        let joined = path.join(" › ");
+                                        let label = readable_display_text(&joined);
+                                        if ui
+                                            .selectable_label(*selection > 0, label.as_ref())
+                                            .clicked()
+                                        {
+                                            select_option(
+                                                value,
+                                                path,
+                                                ui.input(|i| i.modifiers.ctrl),
+                                            );
+                                            reply = Some(json!({"event":id}));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
                     } else {
                         let selected = leaves
                             .iter()
@@ -4082,13 +4470,19 @@ impl Dialog {
                     }
                 }
                 "edit_text" => {
+                    let readonly = e["readonly"].as_bool().unwrap_or(false);
                     let mut text = value
                         .as_str()
-                        .map(str::to_owned)
+                        .map(|s| {
+                            if readonly {
+                                readable_display_text(s).into_owned()
+                            } else {
+                                s.to_owned()
+                            }
+                        })
                         .unwrap_or_else(|| value.to_string());
                     let width =
                         (e["char_width"].as_f64().unwrap_or(25.) as f32 * 7.).clamp(25., 600.);
-                    let readonly = e["readonly"].as_bool().unwrap_or(false);
                     let spin = e["SpinEdit"].as_bool().unwrap_or(false)
                         && !e["PopupEdit"].as_bool().unwrap_or(false)
                         && !readonly;
@@ -5353,6 +5747,7 @@ mod dialog_tests {
             status_is_error: false,
             theme_mode: ThemeMode::Dark,
             theme_applied: Some(ThemeMode::Dark),
+            recent_files: Vec::new(),
         };
         let ctx = egui::Context::default();
         let p = theme::apply(&ctx, ThemeMode::Dark);
@@ -5897,5 +6292,94 @@ mod dialog_tests {
             .unwrap();
         assert_eq!(val, json!("Fighter 2"));
         drop(rt);
+    }
+
+    #[test]
+    fn readonly_edit_text_and_zero_width_display_fallback_preserve_stored_values() {
+        assert_eq!(
+            readable_display_text(
+                "\u{200B}\u{200B}• \u{1D5E1}\u{1D5D8}\u{1D5EA}\u{2002}Antimatter rifle"
+            ),
+            "• NEW Antimatter rifle"
+        );
+        let raw_value = "• \u{1D5E1}\u{1D5D8}\u{1D5EA} Antimatter rifle (DMG'24 73)";
+        let ctx = egui::Context::default();
+        let mut dialog = Dialog {
+            description: json!({
+                "name": "Sources",
+                "elements": [{
+                    "type": "edit_text",
+                    "item_id": "excl",
+                    "multiline": true,
+                    "readonly": true
+                }]
+            }),
+            values: BTreeMap::from([("excl".to_owned(), json!(raw_value))]),
+            enabled: json!({}),
+            visible: json!({}),
+            red: json!({}),
+            popup_options: BTreeMap::new(),
+            images: BTreeMap::new(),
+            result: Arc::new(Mutex::new(json!({}))),
+            capture_requested: false,
+            theme_mode: ThemeMode::Dark,
+            theme_applied: false,
+            focus: None,
+            focus_requested: false,
+            edited_controls: BTreeSet::new(),
+            alert_type: None,
+        };
+        let mut rendered = Vec::new();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let desc = dialog.description.clone();
+                let _ = dialog.element(ui, &desc);
+            });
+        });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                rendered.push(text.galley.text().to_owned());
+            }
+        }
+        assert!(
+            rendered.iter().any(|s| s.contains("NEW Antimatter rifle")),
+            "expected readable fallback in readonly edit_text: {rendered:?}"
+        );
+        assert_eq!(dialog.values["excl"], json!(raw_value));
+    }
+
+    #[test]
+    fn zoom_by_scales_and_clamps_for_ctrl_wheel() {
+        let mut zoom = ZoomState::default();
+        zoom.zoom_by(1.25);
+        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 1.25).abs() < 1e-4));
+        zoom.zoom_by(10.0);
+        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 2.5).abs() < 1e-4));
+        zoom.zoom_by(0.01);
+        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
+        zoom.zoom_by(f32::NAN);
+        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
+    }
+
+    #[test]
+    fn recent_files_persist_deduplicate_and_filter_missing() {
+        let dir = std::env::temp_dir().join(format!("mpmb-recent-test-{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("recent.json");
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        std::fs::write(&a, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&b, b"%PDF-1.4\n").unwrap();
+        record_recent_file_in(&store, &a);
+        record_recent_file_in(&store, &b);
+        record_recent_file_in(&store, &a);
+        let loaded = load_recent_files_from(&store);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], a.canonicalize().unwrap());
+        assert_eq!(loaded[1], b.canonicalize().unwrap());
+        std::fs::remove_file(&b).unwrap();
+        let after_delete = load_recent_files_from(&store);
+        assert_eq!(after_delete, vec![a.canonicalize().unwrap()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

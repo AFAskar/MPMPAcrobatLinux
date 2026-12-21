@@ -1,17 +1,13 @@
 use anyhow::Result;
 use eframe::egui;
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::{pdf::Pdf, runtime::Runtime};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarTab {
-    Fields,
-    Bookmarks,
-    Diagnostics,
-}
-
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldFilter {
     All,
@@ -24,20 +20,6 @@ pub struct FieldCatalogEntry {
     pub name: String,
     pub kind: String,
     pub readonly: bool,
-}
-
-impl FieldCatalogEntry {
-    pub fn short_type(&self) -> &'static str {
-        match self.kind.as_str() {
-            "text" => "Tx",
-            "combobox" => "Cb",
-            "listbox" => "Lb",
-            "checkbox" => "Ck",
-            "radiobutton" => "Rd",
-            "button" => "Bn",
-            _ => "Fd",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -182,6 +164,15 @@ impl ZoomState {
         self.last_effective = next;
     }
 
+    pub fn zoom_by(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let next = (self.last_effective * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.mode = ZoomMode::Manual(next);
+        self.last_effective = next;
+    }
+
     pub fn set_fit_width(&mut self) {
         self.mode = ZoomMode::FitWidth;
     }
@@ -282,11 +273,6 @@ impl ProjectionCache {
         Ok(Arc::clone(&self.projected.as_ref().unwrap().1))
     }
 
-    pub fn cached_widgets(&self, page: i32, revision: u64) -> Option<Arc<[Value]>> {
-        let (p, rev, widgets) = self.page_widgets.as_ref()?;
-        (*p == page && *rev == revision).then(|| Arc::clone(widgets))
-    }
-
     pub fn widgets_for_page(&mut self, rt: &Runtime, page: i32, revision: u64) -> Arc<[Value]> {
         let widgets: Arc<[Value]> = match rt.eval(&format!("__host.pageWidgets({page})")) {
             Ok(Value::Array(widgets)) => widgets.into(),
@@ -297,6 +283,7 @@ impl ProjectionCache {
     }
 }
 
+#[cfg(test)]
 pub fn filter_fields<'a>(
     catalog: &'a [FieldCatalogEntry],
     query: &str,
