@@ -85,7 +85,10 @@ pub fn draw_combat_dashboard(
     state.prune_stale_turn_results(snapshot);
 
     // Keyboard shortcuts when no text field has focus
-    if !ctx.wants_keyboard_input() && ctx.memory(|m| m.top_modal_layer().is_none()) {
+    if ui.is_enabled()
+        && !ctx.wants_keyboard_input()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             if let Err(err) = roll_all_with_rng(snapshot, state, &mut default_roll_die) {
                 state.last_error = Some(err);
@@ -509,7 +512,7 @@ pub fn draw_combat_dashboard(
                                         } else {
                                             ab.save_mod.trim()
                                         };
-                                        let star = if ab.save_prof { "● " } else { "" };
+                                        let star = if ab.save_prof { "• " } else { "" };
                                         if ui
                                             .small_button(format!("Save {star}{save_txt}"))
                                             .clicked()
@@ -1091,7 +1094,7 @@ fn draw_extra_sources_card(
                             p.accent_soft,
                         );
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         remove_idx = Some(idx);
                     }
                 });
@@ -1268,7 +1271,7 @@ fn draw_resources_and_slots_card(
                                     .small(),
                             );
                             for (idx, b) in sl.boxes.iter().enumerate() {
-                                let txt = if b.checked { "●" } else { "○" };
+                                let txt = if b.checked { "•" } else { "○" };
                                 if ui
                                     .selectable_label(b.checked, format!("{txt}{}", idx + 1))
                                     .on_hover_text(&b.field)
@@ -1394,6 +1397,11 @@ mod tests {
                         || text.galley.text().starts_with("Save ")
                     {
                         let rect = text.visual_bounding_rect();
+                        assert!(
+                            !text.galley.text().contains('\u{25CF}'),
+                            "unsupported U+25CF black circle in proportional combat text: {}",
+                            text.galley.text()
+                        );
                         assert!(
                             rect.left() >= 0. && rect.right() <= width,
                             "{width}: {rect:?}"

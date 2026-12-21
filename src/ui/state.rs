@@ -1,7 +1,7 @@
 use anyhow::Result;
 use eframe::egui;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{pdf::Pdf, runtime::Runtime};
 
@@ -197,8 +197,8 @@ impl ZoomState {
 
 #[derive(Default)]
 pub struct ProjectionCache {
-    projected: Option<(u64, Vec<u8>)>,
-    page_widgets: Option<(i32, u64, Vec<Value>)>,
+    projected: Option<(u64, Arc<Vec<u8>>)>,
+    page_widgets: Option<(i32, u64, Arc<[Value]>)>,
     metadata_revision: Option<u64>,
     pub page_count: i32,
     pub field_catalog: Vec<FieldCatalogEntry>,
@@ -263,7 +263,12 @@ impl ProjectionCache {
     }
 
     /// Returns cached disposable render-only PDF bytes for `revision`.
-    pub fn projected_bytes(&mut self, rt: &Runtime, pdf: &Pdf, revision: u64) -> Result<&[u8]> {
+    pub fn projected_bytes(
+        &mut self,
+        rt: &Runtime,
+        pdf: &Pdf,
+        revision: u64,
+    ) -> Result<Arc<Vec<u8>>> {
         let needs_build = self
             .projected
             .as_ref()
@@ -271,26 +276,24 @@ impl ProjectionCache {
         if needs_build {
             let snap = rt.snapshot()?;
             let bytes = pdf.project_for_render(&snap)?;
-            self.projected = Some((revision, bytes));
+            self.projected = Some((revision, Arc::new(bytes)));
             self.projection_builds += 1;
         }
-        Ok(&self.projected.as_ref().unwrap().1)
+        Ok(Arc::clone(&self.projected.as_ref().unwrap().1))
     }
 
-    pub fn widgets_for_page(&mut self, rt: &Runtime, page: i32, revision: u64) -> &[Value] {
-        let needs_fetch = self
-            .page_widgets
-            .as_ref()
-            .is_none_or(|(p, r, _)| *p != page || *r != revision);
-        if needs_fetch {
-            let widgets = rt
-                .eval(&format!("__host.pageWidgets({page})"))
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-            self.page_widgets = Some((page, revision, widgets));
-        }
-        &self.page_widgets.as_ref().unwrap().2
+    pub fn cached_widgets(&self, page: i32, revision: u64) -> Option<Arc<[Value]>> {
+        let (p, rev, widgets) = self.page_widgets.as_ref()?;
+        (*p == page && *rev == revision).then(|| Arc::clone(widgets))
+    }
+
+    pub fn widgets_for_page(&mut self, rt: &Runtime, page: i32, revision: u64) -> Arc<[Value]> {
+        let widgets: Arc<[Value]> = match rt.eval(&format!("__host.pageWidgets({page})")) {
+            Ok(Value::Array(widgets)) => widgets.into(),
+            _ => Arc::default(),
+        };
+        self.page_widgets = Some((page, revision, Arc::clone(&widgets)));
+        widgets
     }
 }
 
@@ -301,7 +304,7 @@ pub fn filter_fields<'a>(
     page_widget_names: &BTreeSet<String>,
 ) -> Vec<&'a FieldCatalogEntry> {
     let needle = query.trim().to_ascii_lowercase();
-    catalog
+    let mut matches: Vec<&'a FieldCatalogEntry> = catalog
         .iter()
         .filter(|entry| {
             if !needle.is_empty() && !entry.name.to_ascii_lowercase().contains(&needle) {
@@ -313,7 +316,11 @@ pub fn filter_fields<'a>(
                 FieldFilter::Writable => !entry.readonly && entry.kind != "button",
             }
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        matches.sort_by_key(|entry| !entry.name.eq_ignore_ascii_case(&needle));
+    }
+    matches
 }
 
 pub fn pdf_rect_to_screen(
@@ -419,6 +426,59 @@ mod tests {
     }
 
     #[test]
+    fn field_filter_ranks_exact_name_match_first_and_preserves_remaining_order() {
+        let catalog = vec![
+            FieldCatalogEntry {
+                name: "AC.Str".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+            FieldCatalogEntry {
+                name: "Extra.Str.Bonus".into(),
+                kind: "text".into(),
+                readonly: false,
+            },
+            FieldCatalogEntry {
+                name: "Str Mod".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+            FieldCatalogEntry {
+                name: "Str".into(),
+                kind: "text".into(),
+                readonly: false,
+            },
+            FieldCatalogEntry {
+                name: "Str Save".into(),
+                kind: "text".into(),
+                readonly: true,
+            },
+        ];
+        let on_page = BTreeSet::from(["AC.Str".into(), "Str".into(), "Str Save".into()]);
+        assert_eq!(
+            filter_fields(&catalog, "str", FieldFilter::All, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "AC.Str", "Extra.Str.Bonus", "Str Mod", "Str Save"]
+        );
+        assert_eq!(
+            filter_fields(&catalog, "  STR  ", FieldFilter::CurrentPage, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "AC.Str", "Str Save"]
+        );
+        assert_eq!(
+            filter_fields(&catalog, "Str", FieldFilter::Writable, &on_page)
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Str", "Extra.Str.Bonus"]
+        );
+    }
+
+    #[test]
     fn pdf_rect_maps_bottom_left_origin_to_screen_top_left() {
         let image = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(612.0, 792.0));
         let mapped = pdf_rect_to_screen(
@@ -462,9 +522,9 @@ mod tests {
         let rt = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         let mut cache = ProjectionCache::default();
         let rev0 = rt.eval("__host.revision").unwrap().as_u64().unwrap();
-        let first_len = cache.projected_bytes(&rt, &pdf, rev0).unwrap().len();
-        let second_len = cache.projected_bytes(&rt, &pdf, rev0).unwrap().len();
-        assert_eq!(first_len, second_len);
+        let first = cache.projected_bytes(&rt, &pdf, rev0).unwrap();
+        let second = cache.projected_bytes(&rt, &pdf, rev0).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(cache.projection_builds, 1);
 
         rt.edit("PC Name", &json!("Lyra")).unwrap();
@@ -472,7 +532,7 @@ mod tests {
         assert_ne!(rev0, rev1);
         let cached = cache.projected_bytes(&rt, &pdf, rev1).unwrap();
         let snapshot = rt.snapshot().unwrap();
-        assert!(cached == pdf.project_for_render(&snapshot).unwrap());
+        assert!(*cached == pdf.project_for_render(&snapshot).unwrap());
         assert!(cached.len() > pdf.project(&snapshot).unwrap().len());
         assert_eq!(cache.projection_builds, 2);
 
