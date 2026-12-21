@@ -377,6 +377,8 @@ pub fn main() -> Result<()> {
         hovered_field: None,
         page_jump_buf: "1".into(),
         save_modal_open: false,
+        save_modal_focus: false,
+        save_error: None,
         unsaved: false,
         confirm_close: false,
         allow_close: false,
@@ -436,6 +438,158 @@ fn default_save_path(source_pdf: &std::path::Path, stamp_ms: u128) -> String {
     dir.join(format!("{stem}-copy-{stamp_ms}.pdf"))
         .to_string_lossy()
         .into_owned()
+}
+
+fn base_copy_stem(stem: &str) -> &str {
+    if let Some((prefix, suffix)) = stem.rsplit_once("-copy-") {
+        if !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return prefix;
+        }
+    }
+    stem
+}
+
+fn next_unused_save_path(
+    current_path: &str,
+    source_pdf: &std::path::Path,
+    stamp_ms: u128,
+) -> String {
+    let trimmed = current_path.trim();
+    let current = if trimmed.is_empty() {
+        None
+    } else {
+        Some(std::path::Path::new(trimmed))
+    };
+    let dir = current
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .or_else(|| {
+            source_pdf
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let raw_stem = current
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            source_pdf
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("character-sheet");
+    let stem = base_copy_stem(raw_stem);
+    let first = dir.join(format!("{stem}-copy-{stamp_ms}.pdf"));
+    if !first.exists() && first != source_pdf {
+        return first.to_string_lossy().into_owned();
+    }
+    for index in 2u32.. {
+        let candidate = dir.join(format!("{stem}-copy-{stamp_ms}-{index}.pdf"));
+        if !candidate.exists() && candidate != source_pdf {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    first.to_string_lossy().into_owned()
+}
+
+fn same_existing_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn validate_desktop_save_target(raw_path: &str, source_pdf: &std::path::Path) -> Result<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        bail!("Enter a new PDF file path to save a copy.");
+    }
+    let target = PathBuf::from(trimmed);
+    if target.is_dir() {
+        bail!("That path is a folder. Choose a new .pdf filename instead.");
+    }
+    if target.exists() {
+        if same_existing_path(&target, source_pdf) {
+            bail!("Cannot overwrite the original PDF. Choose a new filename for the copy.");
+        }
+        bail!(
+            "File already exists: {}. Existing files are never overwritten — choose a new filename.",
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+fn friendly_save_error(
+    target: &std::path::Path,
+    source_pdf: &std::path::Path,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if format!("{err:#}").contains("save requires a new disposable path") {
+        if same_existing_path(target, source_pdf) {
+            return anyhow::anyhow!(
+                "Cannot overwrite the original PDF. Choose a new filename for the copy."
+            );
+        }
+        return anyhow::anyhow!(
+            "File already exists: {}. Existing files are never overwritten — choose a new filename.",
+            target.display()
+        );
+    }
+    err
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn save_path_input_row(
+    ui: &mut egui::Ui,
+    save_path: &mut String,
+    save_error: &mut Option<String>,
+    request_focus: &mut bool,
+    width: f32,
+) -> bool {
+    let mut enter_submit = false;
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(save_path)
+                .desired_width(width)
+                .hint_text("output/testing/my-character.pdf"),
+        );
+        if std::mem::take(request_focus) {
+            resp.request_focus();
+        }
+        if resp.changed() {
+            *save_error = None;
+        }
+        if resp.lost_focus()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            enter_submit = true;
+        }
+        if ui.button("Browse…").clicked() {
+            if let Some(chosen) = browse_save_path(save_path) {
+                *save_path = chosen;
+                *save_error = None;
+            }
+        }
+    });
+    enter_submit
 }
 
 struct Launcher {
@@ -816,6 +970,8 @@ struct Reader {
     hovered_field: Option<(String, String)>,
     page_jump_buf: String,
     save_modal_open: bool,
+    save_modal_focus: bool,
+    save_error: Option<String>,
     unsaved: bool,
     confirm_close: bool,
     allow_close: bool,
@@ -948,11 +1104,43 @@ impl Reader {
         self.editor.select(&self.rt, name)
     }
 
-    fn save_copy(&mut self) -> Result<()> {
+    fn save_copy(&mut self) -> Result<PathBuf> {
+        let target = validate_desktop_save_target(&self.save_path, &self.pdf.path)?;
         self.commit_pending_edit()?;
         self.rt.ready()?;
         self.pdf
-            .save_new(&self.rt.snapshot()?, std::path::Path::new(&self.save_path))
+            .save_new(&self.rt.snapshot()?, &target)
+            .map_err(|err| friendly_save_error(&target, &self.pdf.path, err))?;
+        Ok(target)
+    }
+
+    fn ensure_fresh_save_path(&mut self) {
+        let trimmed = self.save_path.trim();
+        if trimmed.is_empty() || std::path::Path::new(trimmed).exists() {
+            self.save_path = next_unused_save_path(&self.save_path, &self.pdf.path, now_millis());
+        }
+    }
+
+    fn clear_save_error(&mut self) {
+        if self.save_error.take().is_some() && self.status_is_error {
+            self.status = "Ready".into();
+            self.status_is_error = false;
+        }
+    }
+
+    fn open_save_modal(&mut self) {
+        self.ensure_fresh_save_path();
+        self.clear_save_error();
+        self.save_modal_open = true;
+        self.save_modal_focus = true;
+    }
+
+    fn open_confirm_close(&mut self) {
+        self.ensure_fresh_save_path();
+        self.clear_save_error();
+        self.save_modal_open = false;
+        self.confirm_close = true;
+        self.save_modal_focus = true;
     }
 
     fn draw_console(&mut self, ctx: &egui::Context) {
@@ -1156,24 +1344,35 @@ impl Reader {
     }
 
     fn perform_save(&mut self) -> bool {
-        let r = self.save_copy();
-        let saved = r.is_ok();
-        let saved_path = self.save_path.clone();
-        self.result(r);
-        if saved {
-            self.unsaved = false;
-            let _ = self.rt.eval("dirty = false");
-            self.last_js_dirty = false;
-            self.status = format!("Saved copy to {saved_path}");
-            self.status_is_error = false;
+        match self.save_copy() {
+            Ok(saved_path) => {
+                self.result(Ok(()));
+                self.unsaved = false;
+                let _ = self.rt.eval("dirty = false");
+                self.last_js_dirty = false;
+                self.save_error = None;
+                let saved_display = saved_path.to_string_lossy().into_owned();
+                self.save_path =
+                    next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
+                self.status = format!("Saved copy to {saved_display}");
+                self.status_is_error = false;
+                true
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                self.save_error = Some(message.clone());
+                self.result(Err(err));
+                self.status = message;
+                self.status_is_error = true;
+                false
+            }
         }
-        saved
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, page_count: i32) {
         let typing = ctx.wants_keyboard_input();
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.save_modal_open = true;
+            self.open_save_modal();
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
@@ -1410,7 +1609,7 @@ impl Reader {
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
                                 .clicked()
                             {
-                                self.save_modal_open = true;
+                                self.open_save_modal();
                             }
                             let theme_label = match self.theme_mode {
                                 ThemeMode::Dark => "Light mode",
@@ -1445,40 +1644,45 @@ impl Reader {
                     .color(p.text_secondary),
                 );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.save_path)
-                            .desired_width(340.0)
-                            .hint_text("output/testing/my-character.pdf"),
-                    );
-                    if ui.button("Browse…").clicked() {
-                        if let Some(chosen) = browse_save_path(&self.save_path) {
-                            self.save_path = chosen;
-                        }
-                    }
-                });
+                let had_error = self.save_error.is_some();
+                let mut submit = save_path_input_row(
+                    ui,
+                    &mut self.save_path,
+                    &mut self.save_error,
+                    &mut self.save_modal_focus,
+                    340.0,
+                );
+                if had_error && self.save_error.is_none() && self.status_is_error {
+                    self.status = "Ready".into();
+                    self.status_is_error = false;
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::accent_button(ui, p, "Save Copy").clicked() && self.perform_save() {
-                        self.save_modal_open = false;
+                    if theme::accent_button(ui, p, "Save Copy").clicked() {
+                        submit = true;
                     }
                     if ui.button("Cancel").clicked() {
                         self.save_modal_open = false;
+                        self.clear_save_error();
                     }
                 });
-                if self.status_is_error {
+                if submit && self.perform_save() {
+                    self.save_modal_open = false;
+                }
+                if let Some(error) = &self.save_error {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(p.err_bg)
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&self.status).color(p.err));
+                            ui.label(egui::RichText::new(error).color(p.err));
                         });
                 }
             });
         if modal.should_close() {
             self.save_modal_open = false;
+            self.clear_save_error();
         }
     }
 
@@ -2404,21 +2608,22 @@ impl eframe::App for Reader {
                 ui.heading("Save your changes?");
                 ui.label("The current document has changes. Save a new copy before closing.");
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.save_path).desired_width(320.0));
-                    if ui.button("Browse…").clicked() {
-                        if let Some(chosen) = browse_save_path(&self.save_path) {
-                            self.save_path = chosen;
-                        }
-                    }
-                });
+                let had_error = self.save_error.is_some();
+                let mut submit = save_path_input_row(
+                    ui,
+                    &mut self.save_path,
+                    &mut self.save_error,
+                    &mut self.save_modal_focus,
+                    320.0,
+                );
+                if had_error && self.save_error.is_none() && self.status_is_error {
+                    self.status = "Ready".into();
+                    self.status_is_error = false;
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if theme::accent_button(ui, &palette, "Save and close").clicked()
-                        && self.perform_save()
-                    {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if theme::accent_button(ui, &palette, "Save and close").clicked() {
+                        submit = true;
                     }
                     if ui.button("Discard changes").clicked() {
                         self.allow_close = true;
@@ -2426,15 +2631,27 @@ impl eframe::App for Reader {
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirm_close = false;
+                        self.clear_save_error();
                     }
                 });
-                if self.status_is_error {
+                if submit && self.perform_save() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if let Some(error) = &self.save_error {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&self.status).color(palette.err));
+                    egui::Frame::new()
+                        .fill(palette.err_bg)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(error).color(palette.err));
+                        });
                 }
             });
             if modal.should_close() {
                 self.confirm_close = false;
+                self.clear_save_error();
             }
         }
         if std::env::var_os("MPMB_UI_SMOKE_CONSOLE").is_some() {
@@ -2548,8 +2765,7 @@ impl eframe::App for Reader {
             && (self.unsaved || self.editor.dirty)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.save_modal_open = false;
-            self.confirm_close = true;
+            self.open_confirm_close();
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -4278,5 +4494,152 @@ mod dialog_tests {
         assert!(unsaved);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_copy_suggests_fresh_adjacent_path_and_formats_existing_target_errors() {
+        let dir = std::env::temp_dir().join(format!("mpmb-save-fresh-{}", std::process::id()));
+        let sub = dir.join("exports");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = dir.join("Fighter.pdf");
+        std::fs::write(&src, b"original").unwrap();
+
+        let first = PathBuf::from(next_unused_save_path("", &src, 1000));
+        assert_eq!(first, dir.join("Fighter-copy-1000.pdf"));
+        std::fs::write(&first, b"saved1").unwrap();
+
+        // Same millisecond collision increments cleanly without stacking -copy- suffixes.
+        let second = PathBuf::from(next_unused_save_path(
+            &first.to_string_lossy(),
+            &src,
+            1000,
+        ));
+        assert_eq!(second, dir.join("Fighter-copy-1000-2.pdf"));
+        assert!(!second.exists());
+
+        // Saving into a custom subdirectory keeps the next suggestion adjacent in that directory.
+        let custom = sub.join("hero.pdf");
+        std::fs::write(&custom, b"saved2").unwrap();
+        let third = PathBuf::from(next_unused_save_path(
+            &custom.to_string_lossy(),
+            &src,
+            2000,
+        ));
+        assert_eq!(third, sub.join("hero-copy-2000.pdf"));
+
+        // Friendly errors for original, existing copy, directory, empty, and race fallback.
+        let orig_err = validate_desktop_save_target(&src.to_string_lossy(), &src)
+            .unwrap_err()
+            .to_string();
+        assert!(orig_err.contains("original PDF"), "{orig_err}");
+
+        let exist_err = validate_desktop_save_target(&first.to_string_lossy(), &src)
+            .unwrap_err()
+            .to_string();
+        assert!(exist_err.contains("File already exists"), "{exist_err}");
+        assert!(!exist_err.contains("disposable"), "{exist_err}");
+
+        let race_err = friendly_save_error(
+            &first,
+            &src,
+            anyhow::anyhow!("save requires a new disposable path"),
+        )
+        .to_string();
+        assert!(race_err.contains("File already exists"), "{race_err}");
+        assert!(validate_desktop_save_target(&dir.to_string_lossy(), &src).is_err());
+        assert!(validate_desktop_save_target("   ", &src).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_filename_enter_submits_once_clears_stale_error_and_prevents_key_bleed() {
+        let ctx = egui::Context::default();
+        let mut path = "/tmp/existing.pdf".to_owned();
+        let mut save_error = Some("File already exists: /tmp/existing.pdf".to_owned());
+        let mut focus = true;
+        let mut submit_count = 0usize;
+        let mut leaked_enter = false;
+
+        fn run_frame(
+            ctx: &egui::Context,
+            path: &mut String,
+            save_error: &mut Option<String>,
+            focus: &mut bool,
+            submit_count: &mut usize,
+            leaked_enter: &mut bool,
+            events: Vec<egui::Event>,
+        ) {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let submitted = save_path_input_row(ui, path, save_error, focus, 320.0);
+                        if submitted {
+                            *submit_count += 1;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            *leaked_enter = true;
+                        }
+                    });
+                },
+            );
+        }
+
+        // Frame 0: focus the filename input.
+        run_frame(
+            &ctx,
+            &mut path,
+            &mut save_error,
+            &mut focus,
+            &mut submit_count,
+            &mut leaked_enter,
+            vec![],
+        );
+        assert!(!focus);
+        assert!(save_error.is_some());
+
+        // Frame 1: editing clears the stale path error.
+        run_frame(
+            &ctx,
+            &mut path,
+            &mut save_error,
+            &mut focus,
+            &mut submit_count,
+            &mut leaked_enter,
+            vec![egui::Event::Text("2".into())],
+        );
+        assert_eq!(path, "/tmp/existing.pdf2");
+        assert!(save_error.is_none());
+        assert_eq!(submit_count, 0);
+
+        // Frame 2: pressing Enter submits once and consumes Enter (no bleed).
+        run_frame(
+            &ctx,
+            &mut path,
+            &mut save_error,
+            &mut focus,
+            &mut submit_count,
+            &mut leaked_enter,
+            vec![draft_key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(submit_count, 1);
+        assert!(!leaked_enter, "Enter must be consumed to avoid key bleed");
+
+        // Frame 3: idle frame does not double-submit.
+        run_frame(
+            &ctx,
+            &mut path,
+            &mut save_error,
+            &mut focus,
+            &mut submit_count,
+            &mut leaked_enter,
+            vec![],
+        );
+        assert_eq!(submit_count, 1);
     }
 }
