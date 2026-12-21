@@ -149,19 +149,20 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     let mut reader_theme = ThemeMode::from_env();
-    let pdf_path = if let Some(first) = args.first() {
-        PathBuf::from(first)
+    let pdf = if let Some(first) = args.first() {
+        let pdf_path = PathBuf::from(first);
+        set_active_theme(reader_theme);
+        Arc::new(Pdf::open(&pdf_path)?)
     } else {
         match run_launcher_window()? {
-            Some((chosen, mode)) => {
+            Some((opened, mode)) => {
                 reader_theme = mode;
-                chosen
+                set_active_theme(reader_theme);
+                opened
             }
             None => return Ok(()),
         }
     };
-    set_active_theme(reader_theme);
-    let pdf = Arc::new(Pdf::open(&pdf_path)?);
     if args.get(1).map(String::as_str) == Some("--probe") {
         let scenario: Value = serde_json::from_slice(&std::fs::read(
             args.get(2)
@@ -431,168 +432,191 @@ fn default_save_path(source_pdf: &std::path::Path, stamp_ms: u128) -> String {
         .into_owned()
 }
 
-fn run_launcher_window() -> Result<Option<(PathBuf, ThemeMode)>> {
-    struct Launcher {
-        chosen: Arc<Mutex<Option<(PathBuf, ThemeMode)>>>,
-        path_buf: String,
-        status: String,
-        status_is_error: bool,
-        theme_mode: ThemeMode,
-        theme_applied: Option<ThemeMode>,
-    }
-    impl eframe::App for Launcher {
-        fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-            let p = if self.theme_applied != Some(self.theme_mode) {
-                self.theme_applied = Some(self.theme_mode);
-                set_active_theme(self.theme_mode);
-                theme::apply(ctx, self.theme_mode)
-            } else {
-                Palette::for_mode(self.theme_mode)
-            };
-            // Accept drag-and-drop PDFs anywhere on the launcher window.
-            let dropped: Option<PathBuf> =
-                ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-            if let Some(path) = dropped {
-                if path.is_file() {
-                    *self.chosen.lock().unwrap() = Some((path, self.theme_mode));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
-                }
-                self.status = format!("Dropped path is not a readable file: {}", path.display());
-                self.status_is_error = true;
+struct Launcher {
+    chosen: Arc<Mutex<Option<(Arc<Pdf>, ThemeMode)>>>,
+    path_buf: String,
+    status: String,
+    status_is_error: bool,
+    theme_mode: ThemeMode,
+    theme_applied: Option<ThemeMode>,
+}
+
+impl Launcher {
+    fn open_candidate(&mut self, ctx: &egui::Context, path: PathBuf, missing_msg: &str) -> bool {
+        if !path.is_file() {
+            self.status = format!("{missing_msg}: {}", path.display());
+            self.status_is_error = true;
+            return false;
+        }
+        match Pdf::open(&path) {
+            Ok(pdf) => {
+                *self.chosen.lock().unwrap() = Some((Arc::new(pdf), self.theme_mode));
+                self.status.clear();
+                self.status_is_error = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                true
             }
-            header::show(ctx, &p, "MPMB Reader", false);
-            let frame = egui::Frame::new()
-                .fill(p.canvas_bg)
-                .inner_margin(egui::Margin::same(24));
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.draw_launcher(ui, &p);
-                });
-            });
+            Err(err) => {
+                self.status = format!(
+                    "Could not open {}: {err:#}. Choose a valid PDF character sheet and try again.",
+                    path.display()
+                );
+                self.status_is_error = true;
+                false
+            }
         }
     }
-    impl Launcher {
-        fn draw_launcher(&mut self, ui: &mut egui::Ui, p: &Palette) {
-            let ctx = ui.ctx().clone();
-            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-            let hint = if hovering {
-                "Drop to open"
-            } else {
-                "Drag a trusted MPMB PDF into this window"
-            };
-            let mut browse =
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
-            theme::card_frame(p)
-                .fill(if hovering { p.accent_soft } else { p.card_bg })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if hovering { p.accent } else { p.card_stroke },
-                ))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(10.);
-                        header::mark(ui, 48., p.accent);
-                        ui.label(
-                            egui::RichText::new("Open a character sheet")
-                                .size(23.)
-                                .strong(),
-                        );
-                        ui.label(egui::RichText::new(hint).color(p.text_secondary));
-                        ui.add_space(6.);
-                        browse |= theme::accent_button(ui, p, "Choose PDF…")
-                            .on_hover_text("Open a local sheet (Ctrl+O)")
-                            .clicked();
-                        ui.add_space(10.);
-                    });
+
+    fn draw_launcher(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hint = if hovering {
+            "Drop to open"
+        } else {
+            "Drag a trusted MPMB PDF into this window"
+        };
+        let mut browse = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+        theme::card_frame(p)
+            .fill(if hovering { p.accent_soft } else { p.card_bg })
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if hovering { p.accent } else { p.card_stroke },
+            ))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.);
+                    header::mark(ui, 48., p.accent);
+                    ui.label(
+                        egui::RichText::new("Open a character sheet")
+                            .size(23.)
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(hint).color(p.text_secondary));
+                    ui.add_space(6.);
+                    browse |= theme::accent_button(ui, p, "Choose PDF…")
+                        .on_hover_text("Open a local sheet (Ctrl+O)")
+                        .clicked();
+                    ui.add_space(10.);
                 });
-            if browse {
-                match crate::platform::open_file_dialog(
-                    "Open MPMB Character Sheet",
-                    "PDF documents",
-                    &["*.pdf"],
-                    None,
-                    false,
-                ) {
-                    Ok(Some(path)) => {
-                        *self.chosen.lock().unwrap() = Some((path, self.theme_mode));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
+        if browse {
+            match crate::platform::open_file_dialog(
+                "Open MPMB Character Sheet",
+                "PDF documents",
+                &["*.pdf"],
+                None,
+                false,
+            ) {
+                Ok(Some(path)) => {
+                    self.path_buf = path.to_string_lossy().into_owned();
+                    if self.open_candidate(&ctx, path, "Selected path is not a readable file") {
                         return;
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        self.status = format!(
-                            "File picker unavailable ({e:#}). Drop a PDF or paste its path."
-                        );
-                        self.status_is_error = true;
-                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status = format!(
+                        "File picker unavailable ({e:#}). Drop a PDF or paste its path."
+                    );
+                    self.status_is_error = true;
                 }
             }
-            ui.add_space(8.);
-            ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_buf)
-                        .desired_width(ui.available_width() - 72.)
-                        .hint_text("Or paste a local PDF path"),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Open").clicked() || enter {
-                    let trimmed = self.path_buf.trim();
-                    if trimmed.is_empty() {
-                        self.status = "Enter or browse to a local PDF file path.".into();
-                        self.status_is_error = true;
-                    } else {
-                        let candidate = PathBuf::from(trimmed);
-                        if candidate.is_file() {
-                            *self.chosen.lock().unwrap() = Some((candidate, self.theme_mode));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            return;
-                        }
-                        self.status = format!("File not found: {}", candidate.display());
-                        self.status_is_error = true;
-                    }
-                }
-            });
-            if !self.status.is_empty() {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(if self.status_is_error {
-                        p.err_bg
-                    } else {
-                        p.accent_soft
-                    })
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&self.status).color(
-                            if self.status_is_error {
-                                p.err
-                            } else {
-                                p.text_primary
-                            },
-                        ));
-                    });
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                        .small()
-                        .color(p.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = match self.theme_mode {
-                        ThemeMode::Dark => "Light mode",
-                        ThemeMode::Light => "Dark mode",
-                    };
-                    if ui.button(label).clicked() {
-                        self.theme_mode = self.theme_mode.toggled();
-                        set_active_theme(self.theme_mode);
-                    }
-                });
-            });
         }
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.path_buf)
+                    .desired_width(ui.available_width() - 72.)
+                    .hint_text("Or paste a local PDF path"),
+            );
+            if resp.changed() && self.status_is_error {
+                self.status.clear();
+                self.status_is_error = false;
+            }
+            let enter = resp.lost_focus()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if ui.button("Open").clicked() || enter {
+                let trimmed = self.path_buf.trim().to_owned();
+                if trimmed.is_empty() {
+                    self.status = "Enter or browse to a local PDF file path.".into();
+                    self.status_is_error = true;
+                } else if self.open_candidate(&ctx, PathBuf::from(trimmed), "File not found") {
+                    return;
+                }
+            }
+        });
+        if !self.status.is_empty() {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(if self.status_is_error {
+                    p.err_bg
+                } else {
+                    p.accent_soft
+                })
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(&self.status).color(
+                        if self.status_is_error {
+                            p.err
+                        } else {
+                            p.text_primary
+                        },
+                    ));
+                });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = match self.theme_mode {
+                    ThemeMode::Dark => "Light mode",
+                    ThemeMode::Light => "Dark mode",
+                };
+                if ui.button(label).clicked() {
+                    self.theme_mode = self.theme_mode.toggled();
+                    set_active_theme(self.theme_mode);
+                }
+            });
+        });
     }
+}
+
+impl eframe::App for Launcher {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let p = if self.theme_applied != Some(self.theme_mode) {
+            self.theme_applied = Some(self.theme_mode);
+            set_active_theme(self.theme_mode);
+            theme::apply(ctx, self.theme_mode)
+        } else {
+            Palette::for_mode(self.theme_mode)
+        };
+        // Accept drag-and-drop PDFs anywhere on the launcher window.
+        let dropped: Option<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(path) = dropped {
+            self.path_buf = path.to_string_lossy().into_owned();
+            if self.open_candidate(ctx, path, "Dropped path is not a readable file") {
+                return;
+            }
+        }
+        header::show(ctx, &p, "MPMB Reader", false);
+        let frame = egui::Frame::new()
+            .fill(p.canvas_bg)
+            .inner_margin(egui::Margin::same(24));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.draw_launcher(ui, &p);
+            });
+        });
+    }
+}
+
+fn run_launcher_window() -> Result<Option<(Arc<Pdf>, ThemeMode)>> {
     let chosen = Arc::new(Mutex::new(None));
     let app = Launcher {
         chosen: Arc::clone(&chosen),
@@ -3994,5 +4018,75 @@ mod dialog_tests {
             json!(format!("Welcome to {bold_55e} {italic_sheet}"))
         );
         assert_eq!(dialog.values["srcs"], json!({ raw_choice_key: 1 }));
+    }
+
+    #[test]
+    fn launcher_invalid_existing_pdf_shows_error_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("mpmb-launcher-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("broken.pdf");
+        std::fs::write(&broken, b"not a valid pdf file").unwrap();
+
+        let valid = dir.join("valid.pdf");
+        let mut doc = lopdf::Document::new();
+        let page = doc.add_object(lopdf::dictionary! {
+            "Type" => "Page",
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()]
+        });
+        let pages = doc.add_object(lopdf::dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page.into()],
+            "Count" => 1
+        });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
+        let form = doc.add_object(lopdf::dictionary! {"Fields" => Vec::<lopdf::Object>::new()});
+        let root = doc.add_object(lopdf::dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "AcroForm" => form
+        });
+        doc.trailer.set("Root", root);
+        doc.save(&valid).unwrap();
+
+        let chosen = Arc::new(Mutex::new(None));
+        let mut launcher = Launcher {
+            chosen: Arc::clone(&chosen),
+            path_buf: broken.to_string_lossy().into_owned(),
+            status: String::new(),
+            status_is_error: false,
+            theme_mode: ThemeMode::Dark,
+            theme_applied: Some(ThemeMode::Dark),
+        };
+        let ctx = egui::Context::default();
+        let p = theme::apply(&ctx, ThemeMode::Dark);
+
+        // Attempt opening broken.pdf (same path used by manual Enter, browse, and drop).
+        let out_fail = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!launcher.open_candidate(ctx, broken.clone(), "File not found"));
+            egui::CentralPanel::default().show(ctx, |ui| launcher.draw_launcher(ui, &p));
+        });
+        assert!(launcher.status_is_error);
+        assert!(launcher.status.contains("broken.pdf"), "{}", launcher.status);
+        assert!(chosen.lock().unwrap().is_none());
+        assert!(
+            !out_fail.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close),
+            "launcher must remain open after invalid PDF"
+        );
+
+        // Retrying with a valid PDF succeeds, returns parsed Pdf, and closes launcher.
+        let out_ok = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(launcher.open_candidate(ctx, valid.clone(), "File not found"));
+        });
+        assert!(!launcher.status_is_error);
+        assert!(launcher.status.is_empty());
+        let opened = chosen.lock().unwrap().take().expect("valid PDF chosen");
+        assert_eq!(opened.0.path, valid);
+        assert!(out_ok.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
