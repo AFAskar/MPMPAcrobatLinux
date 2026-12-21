@@ -1,4 +1,5 @@
 mod combat;
+mod desktop_runtime;
 mod header;
 mod state;
 mod theme;
@@ -7,9 +8,10 @@ use crate::{
     combat::{CombatDashboardState, CombatSheetSnapshot},
     pdf::Pdf,
     render::Renderer,
-    runtime::{HostCapabilities, InteractionHandler, Runtime},
+    runtime::Runtime,
 };
 use anyhow::{bail, Result};
+use desktop_runtime::{ActionCompletion, DesktopBridge, DesktopRuntime, DialogEvent};
 use eframe::egui::{self, ColorImage};
 use serde_json::{json, Value};
 use state::{
@@ -19,10 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
 };
 use theme::{Palette, ThemeMode};
 
@@ -371,8 +370,6 @@ pub fn main() -> Result<()> {
         last_js_dirty: initial_js_dirty,
         cache,
         cached_metadata_rev: Some(initial_rev),
-        cached_widgets: Vec::new(),
-        cached_widgets_key: None,
         console_view: Value::Null,
         theme_mode: reader_theme,
         theme_applied: None,
@@ -964,288 +961,6 @@ impl SidebarEditor {
     }
 }
 
-enum DialogEvent {
-    Present {
-        request: Value,
-        is_alert: bool,
-        reply_tx: mpsc::Sender<Result<Value>>,
-    },
-    PopAlert,
-}
-
-struct DesktopBridge {
-    egui_ctx: Mutex<Option<egui::Context>>,
-    event_tx: mpsc::Sender<DialogEvent>,
-    closed: AtomicBool,
-}
-
-impl DesktopBridge {
-    fn new(event_tx: mpsc::Sender<DialogEvent>) -> Self {
-        Self {
-            egui_ctx: Mutex::new(None),
-            event_tx,
-            closed: AtomicBool::new(false),
-        }
-    }
-
-    fn attach_context(&self, ctx: &egui::Context) {
-        let mut guard = self.egui_ctx.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(ctx.clone());
-        }
-    }
-
-    fn request_repaint(&self) {
-        if let Some(ctx) = self.egui_ctx.lock().unwrap().as_ref() {
-            ctx.request_repaint();
-        }
-    }
-
-    fn mark_closed(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-    }
-
-    fn present(&self, request: &Value, is_alert: bool) -> Result<Value> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Ok(json!({"result":"cancel","values":request["values"]}));
-        }
-        let Some(ctx) = self.egui_ctx.lock().unwrap().clone() else {
-            return modal(request);
-        };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self
-            .event_tx
-            .send(DialogEvent::Present {
-                request: request.clone(),
-                is_alert,
-                reply_tx,
-            })
-            .is_err()
-        {
-            return Ok(json!({"result":"cancel","values":request["values"]}));
-        }
-        ctx.request_repaint();
-        match reply_rx.recv() {
-            Ok(reply) => reply,
-            Err(_) => Ok(json!({"result":"cancel","values":request["values"]})),
-        }
-    }
-}
-
-struct AlertPopGuard<'a>(&'a DesktopBridge);
-impl Drop for AlertPopGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.event_tx.send(DialogEvent::PopAlert);
-        self.0.request_repaint();
-    }
-}
-
-impl InteractionHandler for DesktopBridge {
-    fn modal(&self, request: &Value) -> Result<Value> {
-        self.present(request, false)
-    }
-
-    fn alert(&self, value: &Value) -> Result<Value> {
-        if self.closed.load(Ordering::Relaxed) {
-            let kind = value["nType"].as_i64().unwrap_or(0);
-            let button = match kind {
-                1 | 3 => 2,
-                2 => 4,
-                _ => 1,
-            };
-            return Ok(json!({"button": button, "checked": initial_alert_values(value)["ckbx"]}));
-        }
-        if self.egui_ctx.lock().unwrap().is_none() {
-            return alert(value);
-        }
-        let _guard = AlertPopGuard(self);
-        let mut values = initial_alert_values(value);
-        loop {
-            let (kind, request) = build_alert_request(value, &values);
-            let reply = self.present(&request, true)?;
-            if let Some(v) = reply.get("values") {
-                values = v.clone();
-            }
-            let event = reply["event"].as_str().unwrap_or("");
-            if let Some(n) = event
-                .strip_prefix("btn")
-                .and_then(|s| s.parse::<i32>().ok())
-            {
-                return Ok(json!({"button": n, "checked": values["ckbx"]}));
-            }
-            if reply["result"] == "cancel" {
-                let button = match kind {
-                    1 | 3 => 2,
-                    2 => 4,
-                    _ => 1,
-                };
-                return Ok(json!({"button": button, "checked": values["ckbx"]}));
-            }
-        }
-    }
-
-    fn launch_url(&self, url: &str, _new_frame: bool) -> Result<bool> {
-        crate::platform::open_url_detached(url)?;
-        Ok(true)
-    }
-}
-
-type RuntimeTask = Box<dyn FnOnce(&Runtime) + Send>;
-
-enum ActionCompletion {
-    Standard {
-        result: Result<()>,
-        committed_draft: bool,
-        select_field: Option<String>,
-        refresh_combat: bool,
-        reveal_canvas_editor: bool,
-        mark_unsaved: bool,
-        target_page: Option<i32>,
-    },
-    Timer {
-        result: Result<()>,
-    },
-    SaveCopy {
-        target: PathBuf,
-        result: Result<()>,
-        committed_draft: bool,
-        close_after: bool,
-    },
-    Smoke {
-        result: Result<()>,
-        diagnostics: Value,
-        print_smoke: bool,
-    },
-}
-
-struct DesktopRuntime {
-    cmd_tx: Option<mpsc::Sender<RuntimeTask>>,
-    done_tx: mpsc::Sender<ActionCompletion>,
-    done_rx: mpsc::Receiver<ActionCompletion>,
-    bridge: Arc<DesktopBridge>,
-    busy: bool,
-    worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl DesktopRuntime {
-    fn spawn(
-        pdf: Arc<Pdf>,
-        dialogs: Vec<Value>,
-        alerts: Vec<Value>,
-        bridge: Arc<DesktopBridge>,
-    ) -> Result<Self> {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<RuntimeTask>();
-        let (done_tx, done_rx) = mpsc::channel::<ActionCompletion>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
-        let worker_bridge = Arc::clone(&bridge);
-        let worker = std::thread::Builder::new()
-            .name("mpmb-runtime".into())
-            .spawn(move || {
-                let rt = match Runtime::new_with_capabilities(
-                    &pdf,
-                    dialogs,
-                    alerts,
-                    true,
-                    None,
-                    None,
-                    Some(worker_bridge),
-                    HostCapabilities::desktop(),
-                ) {
-                    Ok(rt) => {
-                        let _ = init_tx.send(Ok(()));
-                        rt
-                    }
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
-                };
-                while let Ok(task) = cmd_rx.recv() {
-                    task(&rt);
-                }
-            })?;
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                cmd_tx: Some(cmd_tx),
-                done_tx,
-                done_rx,
-                bridge,
-                busy: false,
-                worker: Some(worker),
-            }),
-            Ok(Err(err)) => {
-                let _ = worker.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = worker.join();
-                bail!("runtime worker failed to initialize")
-            }
-        }
-    }
-
-    fn is_busy(&self) -> bool {
-        self.busy
-    }
-
-    fn call<T: Send + 'static>(&self, f: impl FnOnce(&Runtime) -> T + Send + 'static) -> Result<T> {
-        let Some(tx) = &self.cmd_tx else {
-            bail!("runtime worker stopped");
-        };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(Box::new(move |rt| {
-            let _ = reply_tx.send(f(rt));
-        }))
-        .map_err(|_| anyhow::anyhow!("runtime worker disconnected"))?;
-        reply_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("runtime worker did not reply"))
-    }
-
-    fn start_action(
-        &mut self,
-        f: impl FnOnce(&Runtime) -> ActionCompletion + Send + 'static,
-    ) -> bool {
-        if self.busy {
-            return false;
-        }
-        let Some(tx) = &self.cmd_tx else {
-            return false;
-        };
-        let done_tx = self.done_tx.clone();
-        let bridge = Arc::clone(&self.bridge);
-        self.busy = true;
-        if tx
-            .send(Box::new(move |rt| {
-                let completion = f(rt);
-                let _ = done_tx.send(completion);
-                bridge.request_repaint();
-            }))
-            .is_err()
-        {
-            self.busy = false;
-            return false;
-        }
-        true
-    }
-
-    fn try_finish_action(&mut self) -> Option<ActionCompletion> {
-        let done = self.done_rx.try_recv().ok()?;
-        self.busy = false;
-        Some(done)
-    }
-}
-
-impl Drop for DesktopRuntime {
-    fn drop(&mut self) {
-        self.bridge.mark_closed();
-        self.cmd_tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 fn refresh_editor_via_worker(editor: &mut SidebarEditor, rt: &DesktopRuntime) -> Result<()> {
     let name = editor.name.clone();
     let mut temp = SidebarEditor::new(&name);
@@ -1269,11 +984,55 @@ struct ModalDialogSlot {
     reply_tx: Option<mpsc::Sender<Result<Value>>>,
 }
 
+fn apply_dialog_event(
+    event: DialogEvent,
+    stack: &mut Vec<ModalDialogSlot>,
+    next_id: &mut u64,
+    theme: ThemeMode,
+) {
+    match event {
+        DialogEvent::Present {
+            request,
+            is_alert,
+            reply_tx,
+        } => {
+            let title_key = request["description"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            if let Some(pos) = stack.iter().rposition(|slot| {
+                slot.reply_tx.is_none() && slot.is_alert == is_alert && slot.title_key == title_key
+            }) {
+                stack.truncate(pos + 1);
+                let slot = &mut stack[pos];
+                slot.dialog.apply_update(&request, theme);
+                slot.reply_tx = Some(reply_tx);
+            } else {
+                *next_id += 1;
+                let id = *next_id;
+                let dialog = Dialog::from_request(&request, theme);
+                stack.push(ModalDialogSlot {
+                    id,
+                    title_key,
+                    is_alert,
+                    dialog,
+                    reply_tx: Some(reply_tx),
+                });
+            }
+        }
+        DialogEvent::PopAlert => {
+            if let Some(pos) = stack.iter().rposition(|s| s.is_alert) {
+                stack.remove(pos);
+            }
+        }
+    }
+}
+
 fn default_modal_size(screen: egui::Vec2, is_alert: bool) -> egui::Vec2 {
     let max_w = (screen.x - 40.0).max(360.0);
     let max_h = (screen.y - 40.0).max(240.0);
     if is_alert {
-        egui::vec2(540.0_f32.min(max_w), 320.0_f32.min(max_h))
+        egui::vec2(680.0_f32.min(max_w), 440.0_f32.min(max_h))
     } else {
         egui::vec2(960.0_f32.min(max_w), 720.0_f32.min(max_h))
     }
@@ -1286,8 +1045,6 @@ struct Reader {
     last_js_dirty: bool,
     cache: ProjectionCache,
     cached_metadata_rev: Option<u64>,
-    cached_widgets: Vec<Value>,
-    cached_widgets_key: Option<(i32, u64)>,
     console_view: Value,
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
@@ -1612,22 +1369,25 @@ impl Reader {
         self.save_modal_focus = true;
     }
 
-    fn ensure_page_widgets(&mut self) -> &[Value] {
-        let key = (self.page, self.render_revision);
-        if self.cached_widgets_key != Some(key) && !self.rt.is_busy() {
-            let page = self.page;
-            let rev = self.render_revision;
-            let mut cache = std::mem::take(&mut self.cache);
-            if let Ok((next_cache, widgets)) = self.rt.call(move |rt| {
-                let widgets = cache.widgets_for_page(rt, page, rev).to_vec();
-                (cache, widgets)
-            }) {
-                self.cache = next_cache;
-                self.cached_widgets = widgets;
-                self.cached_widgets_key = Some(key);
-            }
+    fn ensure_page_widgets(&mut self) -> Arc<[Value]> {
+        let page = self.page;
+        let rev = self.render_revision;
+        if let Some(widgets) = self.cache.cached_widgets(page, rev) {
+            return widgets;
         }
-        &self.cached_widgets
+        if self.rt.is_busy() {
+            return Arc::default();
+        }
+        let mut cache = std::mem::take(&mut self.cache);
+        if let Ok((next_cache, widgets)) = self.rt.call(move |rt| {
+            let widgets = cache.widgets_for_page(rt, page, rev);
+            (cache, widgets)
+        }) {
+            self.cache = next_cache;
+            widgets
+        } else {
+            Arc::default()
+        }
     }
 
     fn draw_console(&mut self, ctx: &egui::Context) {
@@ -1829,7 +1589,6 @@ impl Reader {
             self.status_is_error = false;
             self.cache.invalidate_all();
             self.cached_metadata_rev = None;
-            self.cached_widgets_key = None;
             if !self.editor.dirty {
                 let _ = self.refresh_editor();
             }
@@ -1889,44 +1648,12 @@ impl Reader {
 
     fn poll_dialog_events(&mut self) {
         while let Ok(event) = self.dialog_rx.try_recv() {
-            match event {
-                DialogEvent::Present {
-                    request,
-                    is_alert,
-                    reply_tx,
-                } => {
-                    let title_key = request["description"]["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    if let Some(pos) = self.dialog_stack.iter().rposition(|slot| {
-                        slot.reply_tx.is_none()
-                            && slot.is_alert == is_alert
-                            && slot.title_key == title_key
-                    }) {
-                        self.dialog_stack.truncate(pos + 1);
-                        let slot = &mut self.dialog_stack[pos];
-                        slot.dialog.apply_update(&request, self.theme_mode);
-                        slot.reply_tx = Some(reply_tx);
-                    } else {
-                        self.next_dialog_id += 1;
-                        let id = self.next_dialog_id;
-                        let dialog = Dialog::from_request(&request, self.theme_mode);
-                        self.dialog_stack.push(ModalDialogSlot {
-                            id,
-                            title_key,
-                            is_alert,
-                            dialog,
-                            reply_tx: Some(reply_tx),
-                        });
-                    }
-                }
-                DialogEvent::PopAlert => {
-                    if let Some(pos) = self.dialog_stack.iter().rposition(|s| s.is_alert) {
-                        self.dialog_stack.remove(pos);
-                    }
-                }
-            }
+            apply_dialog_event(
+                event,
+                &mut self.dialog_stack,
+                &mut self.next_dialog_id,
+                self.theme_mode,
+            );
         }
     }
 
@@ -1988,6 +1715,11 @@ impl Reader {
                     self.reveal_editor = true;
                 }
             }
+            ActionCompletion::WorkerStopped => {
+                self.status = "Document worker stopped. Reopen the sheet to continue.".into();
+                self.status_is_error = true;
+                self.unsaved = true;
+            }
             ActionCompletion::Timer { result } => match result {
                 Ok(()) => {
                     let (next_rev, next_js_dirty) =
@@ -2001,7 +1733,6 @@ impl Reader {
                     ) {
                         self.cache.invalidate_all();
                         self.cached_metadata_rev = None;
-                        self.cached_widgets_key = None;
                         self.combat_snapshot_rev = None;
                         if !self.editor.dirty {
                             let _ = self.refresh_editor();
@@ -3184,7 +2915,7 @@ impl Reader {
                     let rev = self.render_revision;
                     let mut cache = std::mem::take(&mut self.cache);
                     let proj_res = self.rt.call(move |rt| {
-                        let bytes = cache.projected_bytes(rt, &pdf, rev).map(|b| b.to_vec());
+                        let bytes = cache.projected_bytes(rt, &pdf, rev);
                         (cache, bytes)
                     });
                     match proj_res {
@@ -3217,7 +2948,7 @@ impl Reader {
                 }
 
                 self.hovered_field = None;
-                let widgets = self.ensure_page_widgets().to_vec();
+                let widgets = self.ensure_page_widgets();
                 let page_size = self.renderer.page_size.get();
 
                 egui::ScrollArea::both().show(ui, |ui| {
@@ -3244,7 +2975,7 @@ impl Reader {
                             let painter = ui.painter();
 
                             // Highlight currently selected sidebar field on this page
-                            for w in &widgets {
+                            for w in widgets.iter() {
                                 if w["name"].as_str() == Some(self.editor.name.as_str()) {
                                     if let Some(rect) = w["rect"].as_array().and_then(|r| {
                                         pdf_rect_to_screen(r, page_size, response.rect)
@@ -3668,7 +3399,6 @@ impl eframe::App for Reader {
                 &mut self.unsaved,
             ) {
                 self.cached_metadata_rev = None;
-                self.cached_widgets_key = None;
                 if !self.editor.dirty {
                     let _ = self.refresh_editor();
                 }
@@ -5582,8 +5312,7 @@ mod dialog_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn noop_dialog_and_print_cancellations_do_not_dirty_clean_sheet_while_real_changes_do() {
+    fn class_test_pdf() -> Arc<Pdf> {
         let mut doc = lopdf::Document::new();
         let page = doc.add_object(lopdf::dictionary! {
             "Type" => "Page",
@@ -5615,13 +5344,14 @@ mod dialog_tests {
         });
         doc.trailer.set("Root", root);
 
-        let dir = std::env::temp_dir().join(format!("mpmb-noop-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fighter.pdf");
-        doc.save(&path).unwrap();
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        Arc::new(Pdf::open_bytes("Cargo.toml".into(), &bytes).unwrap())
+    }
 
-        let pdf = Arc::new(Pdf::open(&path).unwrap());
+    #[test]
+    fn noop_dialog_and_print_cancellations_do_not_dirty_clean_sheet_while_real_changes_do() {
+        let pdf = class_test_pdf();
         let rt = Runtime::new(
             &pdf,
             vec![json!({"result": "cancel"}), json!({"result": "cancel"})],
@@ -5712,8 +5442,6 @@ mod dialog_tests {
             &mut unsaved
         ));
         assert!(unsaved);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5943,50 +5671,23 @@ mod dialog_tests {
 
     #[test]
     fn desktop_runtime_keeps_same_modal_slot_across_callbacks_and_nested_alerts() {
-        let mut doc = lopdf::Document::new();
-        let page = doc.add_object(lopdf::dictionary! {
-            "Type" => "Page",
-            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()]
-        });
-        let pages = doc.add_object(lopdf::dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![page.into()],
-            "Count" => 1
-        });
-        doc.get_dictionary_mut(page).unwrap().set("Parent", pages);
-        let field = doc.add_object(lopdf::dictionary! {
-            "FT" => "Tx",
-            "T" => lopdf::Object::string_literal("Class and Levels"),
-            "V" => lopdf::Object::string_literal("Fighter 1"),
-            "Subtype" => "Widget",
-            "Rect" => vec![10.into(), 10.into(), 120.into(), 30.into()],
-            "P" => page,
-            "F" => 4
-        });
-        doc.get_dictionary_mut(page)
-            .unwrap()
-            .set("Annots", vec![field.into()]);
-        let form = doc.add_object(lopdf::dictionary! {"Fields" => vec![field.into()]});
-        let root = doc.add_object(lopdf::dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages,
-            "AcroForm" => form
-        });
-        doc.trailer.set("Root", root);
-
-        let dir = std::env::temp_dir().join(format!("mpmb-modal-worker-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("classes.pdf");
-        doc.save(&path).unwrap();
-
-        let pdf = Arc::new(Pdf::open(&path).unwrap());
+        let pdf = class_test_pdf();
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let bridge = Arc::new(DesktopBridge::new(dialog_tx));
         let ctx = egui::Context::default();
         bridge.attach_context(&ctx);
         let mut rt =
             DesktopRuntime::spawn(Arc::clone(&pdf), vec![], vec![], Arc::clone(&bridge)).unwrap();
+
+        // A document getter reached from a synchronous query must not
+        // deadlock the event loop waiting for the user.
+        assert!(rt
+            .call(|rt| rt.eval("app.alert('unexpected')"))
+            .unwrap()
+            .is_err());
+        assert!(dialog_rx
+            .try_iter()
+            .all(|ev| matches!(ev, DialogEvent::PopAlert)));
 
         // Launch a multi-callback dialog on the worker thread (mimicking Classes + and a nested alert).
         assert!(rt.start_action(|rt| {
@@ -6028,6 +5729,7 @@ mod dialog_tests {
             "main thread must return immediately while dialog runs"
         );
 
+        assert!(rt.call(|_| ()).is_err());
         let mut stack: Vec<ModalDialogSlot> = Vec::new();
         let mut next_id = 0u64;
         let recv_event = |rx: &mpsc::Receiver<DialogEvent>,
@@ -6036,41 +5738,7 @@ mod dialog_tests {
             let ev = rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("expected dialog event");
-            match ev {
-                DialogEvent::Present {
-                    request,
-                    is_alert,
-                    reply_tx,
-                } => {
-                    let title_key = request["description"]["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    if let Some(pos) = stack.iter().rposition(|slot| {
-                        slot.reply_tx.is_none()
-                            && slot.is_alert == is_alert
-                            && slot.title_key == title_key
-                    }) {
-                        stack.truncate(pos + 1);
-                        stack[pos].dialog.apply_update(&request, ThemeMode::Dark);
-                        stack[pos].reply_tx = Some(reply_tx);
-                    } else {
-                        *next_id += 1;
-                        stack.push(ModalDialogSlot {
-                            id: *next_id,
-                            title_key,
-                            is_alert,
-                            dialog: Dialog::from_request(&request, ThemeMode::Dark),
-                            reply_tx: Some(reply_tx),
-                        });
-                    }
-                }
-                DialogEvent::PopAlert => {
-                    if let Some(pos) = stack.iter().rposition(|s| s.is_alert) {
-                        stack.remove(pos);
-                    }
-                }
-            }
+            apply_dialog_event(ev, stack, next_id, ThemeMode::Dark);
         };
 
         // 1. Initial Classes dialog arrives as slot id=1 with lvl="1".
@@ -6149,6 +5817,5 @@ mod dialog_tests {
             .unwrap();
         assert_eq!(val, json!("Fighter 2"));
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
