@@ -14,12 +14,16 @@ use anyhow::{bail, Result};
 use desktop_runtime::{ActionCompletion, DesktopBridge, DesktopRuntime, DialogEvent};
 use eframe::egui::{self, ColorImage};
 use serde_json::{json, Value};
-use state::{pdf_rect_to_screen, ProjectionCache, ZoomState};
+use state::{
+    pdf_rect_to_screen, LayoutPrefs, ProjectionCache, SidebarPosition, ToolbarPosition,
+    ToolsBarPosition, ZoomState,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 use theme::{Palette, ThemeMode};
 
@@ -399,12 +403,16 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         sidebar_open: true,
         reveal_editor: false,
         active_field_editor_open: false,
-        mpmb_tools_open: true,
+        layout: load_layout_prefs(),
+        menu_bar_open: false,
+        alt_was_down: false,
+        alt_other_key: false,
+        open_menu_request: None,
         cached_menu_items: None,
         recent_files: load_recent_files(),
         pending_open_path: None,
-        open_file_menu_requested: false,
         zoom: ZoomState::default(),
+        zoom_changed_at: None,
         hovered_field: None,
         page_jump_buf: "1".into(),
         save_modal_open: false,
@@ -695,6 +703,28 @@ fn record_recent_file(path: &std::path::Path) {
 fn clear_recent_files() {
     if let Some(store) = recent_files_path() {
         let _ = std::fs::write(store, "[]");
+    }
+}
+
+fn layout_prefs_path() -> Option<PathBuf> {
+    recent_files_path().and_then(|p| p.parent().map(|dir| dir.join("layout.json")))
+}
+
+fn load_layout_prefs() -> LayoutPrefs {
+    if std::env::var_os("MPMB_UI_SMOKE_DIR").is_some() {
+        return LayoutPrefs::default();
+    }
+    layout_prefs_path()
+        .map(|p| LayoutPrefs::load_from(&p))
+        .unwrap_or_default()
+}
+
+fn save_layout_prefs(prefs: &LayoutPrefs) {
+    if std::env::var_os("MPMB_UI_SMOKE_DIR").is_some() {
+        return;
+    }
+    if let Some(path) = layout_prefs_path() {
+        prefs.save_to(&path);
     }
 }
 
@@ -1191,12 +1221,16 @@ struct Reader {
     sidebar_open: bool,
     reveal_editor: bool,
     active_field_editor_open: bool,
-    mpmb_tools_open: bool,
+    layout: LayoutPrefs,
+    menu_bar_open: bool,
+    alt_was_down: bool,
+    alt_other_key: bool,
+    open_menu_request: Option<&'static str>,
     cached_menu_items: Option<(u64, Vec<Value>)>,
     recent_files: Vec<PathBuf>,
     pending_open_path: Option<PathBuf>,
-    open_file_menu_requested: bool,
     zoom: ZoomState,
+    zoom_changed_at: Option<Instant>,
     hovered_field: Option<(String, String)>,
     page_jump_buf: String,
     save_modal_open: bool,
@@ -2181,8 +2215,61 @@ impl Reader {
         }
     }
 
+    fn mark_zoom_changed(&mut self, ctx: &egui::Context) {
+        self.zoom_changed_at = Some(Instant::now());
+        ctx.request_repaint_after(Duration::from_millis(160));
+    }
+
+    fn update_layout(&mut self, f: impl FnOnce(&mut LayoutPrefs)) {
+        f(&mut self.layout);
+        save_layout_prefs(&self.layout);
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, page_count: i32) {
         let typing = ctx.wants_keyboard_input();
+
+        // Browser convention: tapping Alt alone toggles the File/View/Sheets menu bar.
+        let (alt_down, other_key_down) = ctx.input(|i| {
+            let other = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                )
+            }) || i.modifiers.ctrl
+                || i.modifiers.command
+                || i.modifiers.shift;
+            (i.modifiers.alt, other)
+        });
+        if alt_down {
+            if !self.alt_was_down {
+                self.alt_other_key = false;
+            }
+            if other_key_down {
+                self.alt_other_key = true;
+            }
+        } else if self.alt_was_down && !self.alt_other_key && !typing {
+            self.menu_bar_open = !self.menu_bar_open;
+        }
+        self.alt_was_down = alt_down;
+
+        if !typing {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F)) {
+                self.menu_bar_open = true;
+                self.open_menu_request = Some("File");
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::V)) {
+                self.menu_bar_open = true;
+                self.open_menu_request = Some("View");
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::S)) {
+                self.menu_bar_open = true;
+                self.open_menu_request = Some("Sheets");
+            } else if self.menu_bar_open
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.menu_bar_open = false;
+            }
+        }
+
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.browse_and_open_pdf(ctx);
         }
@@ -2191,9 +2278,6 @@ impl Reader {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F)) {
-            self.open_file_menu_requested = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
@@ -2205,12 +2289,19 @@ impl Reader {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus))
         {
             self.zoom.zoom_in();
+            self.mark_zoom_changed(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus)) {
             self.zoom.zoom_out();
+            self.mark_zoom_changed(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
             self.zoom.set_fit_width();
+            self.mark_zoom_changed(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
+            self.zoom.set_100();
+            self.mark_zoom_changed(ctx);
         }
         if !typing && !self.combat_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
@@ -2222,7 +2313,66 @@ impl Reader {
         }
     }
 
+    fn draw_layout_menu_contents(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Sidebar position").small().strong());
+        ui.horizontal(|ui| {
+            for (label, pos) in [
+                ("Left", SidebarPosition::Left),
+                ("Right", SidebarPosition::Right),
+                ("Top", SidebarPosition::Top),
+                ("Bottom", SidebarPosition::Bottom),
+            ] {
+                if ui
+                    .selectable_label(self.layout.sidebar_position == pos, label)
+                    .clicked()
+                {
+                    self.update_layout(|l| l.sidebar_position = pos);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("MPMB Tools bar").small().strong());
+        ui.horizontal(|ui| {
+            for (label, pos) in [
+                ("Top", ToolsBarPosition::Top),
+                ("Bottom", ToolsBarPosition::Bottom),
+                ("Popout", ToolsBarPosition::Popout),
+                ("Hidden", ToolsBarPosition::Hidden),
+            ] {
+                if ui
+                    .selectable_label(self.layout.tools_bar_position == pos, label)
+                    .clicked()
+                {
+                    self.update_layout(|l| l.tools_bar_position = pos);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Main toolbar").small().strong());
+        ui.horizontal(|ui| {
+            for (label, pos) in [
+                ("Top", ToolbarPosition::Top),
+                ("Bottom", ToolbarPosition::Bottom),
+            ] {
+                if ui
+                    .selectable_label(self.layout.toolbar_position == pos, label)
+                    .clicked()
+                {
+                    self.update_layout(|l| l.toolbar_position = pos);
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("Reset layout to defaults").clicked() {
+            self.update_layout(|l| *l = LayoutPrefs::default());
+            ui.close();
+        }
+    }
+
     fn draw_menu_bar(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.menu_bar_open {
+            return;
+        }
         let menu_frame = egui::Frame::new()
             .fill(p.panel_bg)
             .inner_margin(egui::Margin::symmetric(10, 3))
@@ -2231,6 +2381,8 @@ impl Reader {
         let mut open_recent_target: Option<PathBuf> = None;
         let mut trigger_browse_open = false;
         let mut trigger_close = false;
+        let mut hide_menu = false;
+        let requested_menu = self.open_menu_request.take();
         egui::TopBottomPanel::top("menu-bar")
             .frame(menu_frame)
             .show(ctx, |ui| {
@@ -2239,6 +2391,7 @@ impl Reader {
                         let file_resp = ui.menu_button("File", |ui| {
                             if ui.button("Open PDF…    Ctrl+O").clicked() {
                                 trigger_browse_open = true;
+                                hide_menu = true;
                                 ui.close();
                             }
                             ui.menu_button("Open Recent", |ui| {
@@ -2258,6 +2411,7 @@ impl Reader {
                                             .clicked()
                                         {
                                             open_recent_target = Some(recent.clone());
+                                            hide_menu = true;
                                             ui.close();
                                         }
                                     }
@@ -2265,6 +2419,7 @@ impl Reader {
                                     if ui.button("Clear Recent").clicked() {
                                         clear_recent_files();
                                         self.recent_files.clear();
+                                        hide_menu = true;
                                         ui.close();
                                     }
                                 }
@@ -2272,32 +2427,45 @@ impl Reader {
                             ui.separator();
                             if ui.button("Save Copy…    Ctrl+S").clicked() {
                                 self.open_save_modal();
+                                hide_menu = true;
                                 ui.close();
                             }
                             ui.separator();
                             if ui.button("Close    Ctrl+Q").clicked() {
                                 trigger_close = true;
+                                hide_menu = true;
                                 ui.close();
                             }
                         });
-                        if std::mem::take(&mut self.open_file_menu_requested) {
+                        if requested_menu == Some("File") {
                             file_resp.response.request_focus();
                             egui::Popup::open_id(ctx, file_resp.response.id.with("menu"));
                         }
 
-                        ui.menu_button("View", |ui| {
+                        let view_resp = ui.menu_button("View", |ui| {
                             if ui
                                 .selectable_label(self.sidebar_open, "Sidebar    Ctrl+B")
                                 .clicked()
                             {
                                 self.sidebar_open = !self.sidebar_open;
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui
-                                .selectable_label(self.mpmb_tools_open, "MPMB Tools Bar")
+                                .selectable_label(
+                                    self.layout.tools_bar_position != ToolsBarPosition::Hidden,
+                                    "MPMB Tools Bar",
+                                )
                                 .clicked()
                             {
-                                self.mpmb_tools_open = !self.mpmb_tools_open;
+                                let next =
+                                    if self.layout.tools_bar_position == ToolsBarPosition::Hidden {
+                                        ToolsBarPosition::Top
+                                    } else {
+                                        ToolsBarPosition::Hidden
+                                    };
+                                self.update_layout(|l| l.tools_bar_position = next);
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui
@@ -2305,19 +2473,35 @@ impl Reader {
                                 .clicked()
                             {
                                 self.combat_open = !self.combat_open;
+                                hide_menu = true;
                                 ui.close();
                             }
+                            ui.menu_button("Customize Layout", |ui| {
+                                self.draw_layout_menu_contents(ui);
+                            });
                             ui.separator();
                             if ui.button("Zoom In    Ctrl+=").clicked() {
                                 self.zoom.zoom_in();
+                                self.mark_zoom_changed(ctx);
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Zoom Out    Ctrl+-").clicked() {
                                 self.zoom.zoom_out();
+                                self.mark_zoom_changed(ctx);
+                                hide_menu = true;
+                                ui.close();
+                            }
+                            if ui.button("Zoom 100%    Ctrl+1").clicked() {
+                                self.zoom.set_100();
+                                self.mark_zoom_changed(ctx);
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Fit Width    Ctrl+0").clicked() {
                                 self.zoom.set_fit_width();
+                                self.mark_zoom_changed(ctx);
+                                hide_menu = true;
                                 ui.close();
                             }
                             ui.separator();
@@ -2328,11 +2512,16 @@ impl Reader {
                             if ui.button(theme_label).clicked() {
                                 self.theme_mode = self.theme_mode.toggled();
                                 set_active_theme(self.theme_mode);
+                                hide_menu = true;
                                 ui.close();
                             }
                         });
+                        if requested_menu == Some("View") {
+                            view_resp.response.request_focus();
+                            egui::Popup::open_id(ctx, view_resp.response.id.with("menu"));
+                        }
 
-                        ui.menu_button("Sheets", |ui| {
+                        let sheets_resp = ui.menu_button("Sheets", |ui| {
                             for (label, code) in [
                                 ("Add Companion Page", "DoTemplate('AScomp','Add',null,true)"),
                                 (
@@ -2343,6 +2532,7 @@ impl Reader {
                             ] {
                                 if ui.button(label).clicked() {
                                     self.start_standard_action(move |rt| rt.command(code), false);
+                                    hide_menu = true;
                                     ui.close();
                                 }
                             }
@@ -2352,6 +2542,7 @@ impl Reader {
                                     |rt| rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).map(|_| ()),
                                     false,
                                 );
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Recalculate Sheet").clicked() {
@@ -2359,6 +2550,7 @@ impl Reader {
                                     |rt| rt.eval("calculateNow()").map(|_| ()),
                                     false,
                                 );
+                                hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("JavaScript Console").clicked() {
@@ -2369,12 +2561,30 @@ impl Reader {
                                         self.status_is_error = true;
                                     }
                                 }
+                                hide_menu = true;
                                 ui.close();
+                            }
+                        });
+                        if requested_menu == Some("Sheets") {
+                            sheets_resp.response.request_focus();
+                            egui::Popup::open_id(ctx, sheets_resp.response.id.with("menu"));
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide menu bar (Alt)")
+                                .clicked()
+                            {
+                                hide_menu = true;
                             }
                         });
                     });
                 });
             });
+        if hide_menu {
+            self.menu_bar_open = false;
+        }
         if trigger_browse_open {
             self.browse_and_open_pdf(ctx);
         } else if let Some(path) = open_recent_target {
@@ -2384,83 +2594,173 @@ impl Reader {
         }
     }
 
+    fn render_mpmb_tools_buttons(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        items: &[Value],
+    ) {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+        for item in items {
+            let name = item["name"].as_str().unwrap_or("");
+            if !self.menu_images.contains_key(name) {
+                if let Some(image) = argb_image(&item["icon"]) {
+                    self.menu_images.insert(
+                        name.into(),
+                        ctx.load_texture(name, image, Default::default()),
+                    );
+                }
+            }
+            let label = readable_display_text(item["label"].as_str().unwrap_or(name));
+            let tooltip = readable_display_text(item["tooltip"].as_str().unwrap_or(""));
+            let text = if item["marked"] == true {
+                format!("✓ {label}")
+            } else {
+                label.into_owned()
+            };
+            let btn = if let Some(image) = self.menu_images.get(name) {
+                egui::Button::image_and_text(
+                    egui::Image::new(image).fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                    text,
+                )
+            } else {
+                egui::Button::new(text)
+            };
+            let resp = ui.add_enabled(item["enabled"] == true, btn);
+            let resp = if !tooltip.is_empty() {
+                resp.on_hover_text(tooltip.as_ref())
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                let code = format!(
+                    "__host.invokeMenu({})",
+                    serde_json::to_string(name).unwrap()
+                );
+                self.start_standard_action(move |rt| rt.eval(&code).map(|_| ()), false);
+            }
+        }
+    }
+
     fn draw_mpmb_tools_bar(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.mpmb_tools_open || self.combat_open {
+        if self.combat_open || self.layout.tools_bar_position == ToolsBarPosition::Hidden {
             return;
         }
         let items = self.ensure_menu_items();
         if items.is_empty() {
             return;
         }
-        let bar_frame = egui::Frame::new()
-            .fill(p.panel_bg)
-            .inner_margin(egui::Margin::symmetric(12, 5))
-            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
-        egui::TopBottomPanel::top("mpmb-tools-bar")
-            .frame(bar_frame)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
-                        for item in &items {
-                            let name = item["name"].as_str().unwrap_or("");
-                            if !self.menu_images.contains_key(name) {
-                                if let Some(image) = argb_image(&item["icon"]) {
-                                    self.menu_images.insert(
-                                        name.into(),
-                                        ctx.load_texture(name, image, Default::default()),
-                                    );
+        match self.layout.tools_bar_position {
+            ToolsBarPosition::Hidden => {}
+            ToolsBarPosition::Popout => {
+                let mut open = true;
+                let mut next_pos: Option<ToolsBarPosition> = None;
+                let win_frame = egui::Frame::window(&ctx.style())
+                    .fill(p.panel_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+                egui::Window::new("MPMB Tools")
+                    .id(egui::Id::new("mpmb-tools-popout"))
+                    .open(&mut open)
+                    .resizable(true)
+                    .collapsible(true)
+                    .default_width(340.0)
+                    .frame(win_frame)
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Dock:").small().color(p.text_muted));
+                                if ui.small_button("Top").clicked() {
+                                    next_pos = Some(ToolsBarPosition::Top);
                                 }
-                            }
-                            let label =
-                                readable_display_text(item["label"].as_str().unwrap_or(name));
-                            let tooltip =
-                                readable_display_text(item["tooltip"].as_str().unwrap_or(""));
-                            let text = if item["marked"] == true {
-                                format!("✓ {label}")
-                            } else {
-                                label.into_owned()
-                            };
-                            let btn = if let Some(image) = self.menu_images.get(name) {
-                                egui::Button::image_and_text(
-                                    egui::Image::new(image)
-                                        .fit_to_exact_size(egui::vec2(16.0, 16.0)),
-                                    text,
-                                )
-                            } else {
-                                egui::Button::new(text)
-                            };
-                            let resp = ui.add_enabled(item["enabled"] == true, btn);
-                            let resp = if !tooltip.is_empty() {
-                                resp.on_hover_text(tooltip.as_ref())
-                            } else {
-                                resp
-                            };
-                            if resp.clicked() {
-                                let code = format!(
-                                    "__host.invokeMenu({})",
-                                    serde_json::to_string(name).unwrap()
-                                );
-                                self.start_standard_action(
-                                    move |rt| rt.eval(&code).map(|_| ()),
-                                    false,
-                                );
-                            }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Hide MPMB Tools bar")
-                                .clicked()
-                            {
-                                self.mpmb_tools_open = false;
-                            }
+                                if ui.small_button("Bottom").clicked() {
+                                    next_pos = Some(ToolsBarPosition::Bottom);
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                self.render_mpmb_tools_buttons(ctx, ui, &items);
+                            });
+                        });
+                    });
+                if let Some(pos) = next_pos {
+                    self.update_layout(|l| l.tools_bar_position = pos);
+                } else if !open {
+                    self.update_layout(|l| l.tools_bar_position = ToolsBarPosition::Hidden);
+                }
+            }
+            ToolsBarPosition::Top | ToolsBarPosition::Bottom => {
+                let bar_frame = egui::Frame::new()
+                    .fill(p.panel_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+                let panel = if self.layout.tools_bar_position == ToolsBarPosition::Top {
+                    egui::TopBottomPanel::top("mpmb-tools-bar")
+                } else {
+                    egui::TopBottomPanel::bottom("mpmb-tools-bar")
+                };
+                let mut next_pos: Option<ToolsBarPosition> = None;
+                panel.frame(bar_frame).show(ctx, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            self.render_mpmb_tools_buttons(ctx, ui, &items);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Hide MPMB Tools bar")
+                                        .clicked()
+                                    {
+                                        next_pos = Some(ToolsBarPosition::Hidden);
+                                    }
+                                    if ui
+                                        .small_button("↗")
+                                        .on_hover_text("Pop out MPMB Tools into a floating window")
+                                        .clicked()
+                                    {
+                                        next_pos = Some(ToolsBarPosition::Popout);
+                                    }
+                                    let flip_label = if self.layout.tools_bar_position
+                                        == ToolsBarPosition::Top
+                                    {
+                                        "↓"
+                                    } else {
+                                        "↑"
+                                    };
+                                    let flip_hint = if self.layout.tools_bar_position
+                                        == ToolsBarPosition::Top
+                                    {
+                                        "Dock MPMB Tools at bottom"
+                                    } else {
+                                        "Dock MPMB Tools at top"
+                                    };
+                                    if ui
+                                        .small_button(flip_label)
+                                        .on_hover_text(flip_hint)
+                                        .clicked()
+                                    {
+                                        next_pos = Some(
+                                            if self.layout.tools_bar_position
+                                                == ToolsBarPosition::Top
+                                            {
+                                                ToolsBarPosition::Bottom
+                                            } else {
+                                                ToolsBarPosition::Top
+                                            },
+                                        );
+                                    }
+                                },
+                            );
                         });
                     });
                 });
-            });
+                if let Some(pos) = next_pos {
+                    self.update_layout(|l| l.tools_bar_position = pos);
+                }
+            }
+        }
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
@@ -2468,129 +2768,113 @@ impl Reader {
         self.draw_menu_bar(ctx, p);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(12, 7))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
-        egui::TopBottomPanel::top("toolbar")
-            .frame(toolbar_frame)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.spacing_mut().button_padding.x = 7.;
+        let panel = if self.layout.toolbar_position == ToolbarPosition::Top {
+            egui::TopBottomPanel::top("toolbar")
+        } else {
+            egui::TopBottomPanel::bottom("toolbar")
+        };
+        panel.frame(toolbar_frame).show(ctx, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().button_padding.x = 7.;
+                    if ui
+                        .selectable_label(self.sidebar_open, "Sidebar")
+                        .on_hover_text("Toggle sidebar (Ctrl+B)")
+                        .clicked()
+                    {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                    let tools_visible = self.layout.tools_bar_position != ToolsBarPosition::Hidden;
+                    if ui
+                        .selectable_label(tools_visible, "MPMB Tools")
+                        .on_hover_text("Toggle MPMB Tools bar (dockable or popout)")
+                        .clicked()
+                    {
+                        let next = if tools_visible {
+                            ToolsBarPosition::Hidden
+                        } else {
+                            ToolsBarPosition::Top
+                        };
+                        self.update_layout(|l| l.tools_bar_position = next);
+                    }
+                    ui.selectable_value(&mut self.combat_open, false, "Sheet")
+                        .on_hover_text("Return to the PDF sheet (Ctrl+D)");
+                    if ui
+                        .selectable_label(self.combat_open, "Combat")
+                        .on_hover_text("Open combat dashboard (Ctrl+D)")
+                        .clicked()
+                    {
+                        self.combat_open = true;
+                    }
+                    ui.separator();
+
+                    if !self.combat_open {
+                        // Page navigation group
                         if ui
-                            .selectable_label(self.sidebar_open, "Sidebar")
-                            .on_hover_text("Toggle sidebar (Ctrl+B)")
+                            .add_enabled(self.page > 0, egui::Button::new("◀"))
+                            .on_hover_text("Previous page (PageUp)")
                             .clicked()
                         {
-                            self.sidebar_open = !self.sidebar_open;
+                            self.go_to_page(self.page - 1, page_count);
                         }
-                        if ui
-                            .selectable_label(self.mpmb_tools_open, "MPMB Tools")
-                            .on_hover_text("Pop out or hide the MPMB Tools bar")
-                            .clicked()
-                        {
-                            self.mpmb_tools_open = !self.mpmb_tools_open;
-                        }
-                        ui.selectable_value(&mut self.combat_open, false, "Sheet")
-                            .on_hover_text("Return to the PDF sheet (Ctrl+D)");
-                        if ui
-                            .selectable_label(self.combat_open, "Combat")
-                            .on_hover_text("Open combat dashboard (Ctrl+D)")
-                            .clicked()
-                        {
-                            self.combat_open = true;
-                        }
-                        ui.separator();
-
-                        if !self.combat_open {
-                            // Page navigation group
-                            if ui
-                                .add_enabled(self.page > 0, egui::Button::new("◀"))
-                                .on_hover_text("Previous page (PageUp)")
-                                .clicked()
-                            {
-                                self.go_to_page(self.page - 1, page_count);
-                            }
-                            let page_edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.page_jump_buf)
-                                    .desired_width(32.0)
-                                    .horizontal_align(egui::Align::Center),
-                            );
-                            if page_edit.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
-                                    self.go_to_page(num - 1, page_count);
-                                }
-                                self.page_jump_buf = (self.page + 1).to_string();
-                            } else if !page_edit.has_focus() {
-                                let current = (self.page + 1).to_string();
-                                if self.page_jump_buf != current {
-                                    self.page_jump_buf = current;
-                                }
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("/ {page_count}"))
-                                    .color(p.text_secondary),
-                            );
-                            if ui
-                                .add_enabled(self.page + 1 < page_count, egui::Button::new("▶"))
-                                .on_hover_text("Next page (PageDown)")
-                                .clicked()
-                            {
-                                self.go_to_page(self.page + 1, page_count);
-                            }
-
-                            ui.separator();
-
-                            // Zoom controls
-                            if ui.button("−").on_hover_text("Zoom out (Ctrl+-)").clicked() {
-                                self.zoom.zoom_out();
-                            }
-                            if ui
-                                .button(self.zoom.percent_label())
-                                .on_hover_text("Fit page width (Ctrl+0)")
-                                .clicked()
-                            {
-                                self.zoom.set_fit_width();
-                            }
-                            if ui.button("+").on_hover_text("Zoom in (Ctrl+=)").clicked() {
-                                self.zoom.zoom_in();
-                            }
-
-                            ui.separator();
-                        }
-
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                            |ui| {
-                                if theme::accent_button(ui, p, "Save copy…")
-                                    .on_hover_text(
-                                        "Save character sheet to a new PDF file (Ctrl+S)",
-                                    )
-                                    .clicked()
-                                {
-                                    self.open_save_modal();
-                                }
-                                let theme_label = match self.theme_mode {
-                                    ThemeMode::Dark => "Light mode",
-                                    ThemeMode::Light => "Dark mode",
-                                };
-                                if ui
-                                    .button(theme_label)
-                                    .on_hover_text("Switch color theme (Dark / Light)")
-                                    .clicked()
-                                {
-                                    self.theme_mode = self.theme_mode.toggled();
-                                    set_active_theme(self.theme_mode);
-                                }
-                            },
+                        let page_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.page_jump_buf)
+                                .desired_width(32.0)
+                                .horizontal_align(egui::Align::Center),
                         );
-                    });
+                        if page_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
+                                self.go_to_page(num - 1, page_count);
+                            }
+                            self.page_jump_buf = (self.page + 1).to_string();
+                        } else if !page_edit.has_focus() {
+                            let current = (self.page + 1).to_string();
+                            if self.page_jump_buf != current {
+                                self.page_jump_buf = current;
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("/ {page_count}")).color(p.text_secondary),
+                        );
+                        if ui
+                            .add_enabled(self.page + 1 < page_count, egui::Button::new("▶"))
+                            .on_hover_text("Next page (PageDown)")
+                            .clicked()
+                        {
+                            self.go_to_page(self.page + 1, page_count);
+                        }
+                    }
+
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            if theme::accent_button(ui, p, "Save copy…")
+                                .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
+                                .clicked()
+                            {
+                                self.open_save_modal();
+                            }
+                            let theme_label = match self.theme_mode {
+                                ThemeMode::Dark => "Light mode",
+                                ThemeMode::Light => "Dark mode",
+                            };
+                            if ui
+                                .button(theme_label)
+                                .on_hover_text("Switch color theme (Dark / Light)")
+                                .clicked()
+                            {
+                                self.theme_mode = self.theme_mode.toggled();
+                                set_active_theme(self.theme_mode);
+                            }
+                        },
+                    );
                 });
             });
-        self.draw_mpmb_tools_bar(ctx, p);
+        });
     }
 
     fn draw_save_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2736,6 +3020,52 @@ impl Reader {
         });
     }
 
+    fn draw_sidebar_body(&mut self, ui: &mut egui::Ui, p: &Palette, horizontal: bool) {
+        let mut action = None;
+        let tree = self.cache.bookmarks.clone();
+        if horizontal {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(300.0);
+                    self.draw_character_card(ui, p);
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Bookmarks")
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("bookmarks-h")
+                        .max_height(150.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
+                        });
+                });
+            });
+        } else {
+            self.draw_character_card(ui, p);
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Bookmarks")
+                    .strong()
+                    .color(p.text_secondary),
+            );
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("bookmarks")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
+                });
+        }
+        if let Some(code) = action {
+            self.start_standard_action(move |rt| rt.eval(&code).map(|_| ()), false);
+        }
+    }
+
     fn draw_sidebar(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.sidebar_open {
             return;
@@ -2745,34 +3075,50 @@ impl Reader {
             .inner_margin(egui::Margin::same(10))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
-        egui::SidePanel::left("fields")
-            .frame(side_frame)
-            .default_width(310.0)
-            .min_width(250.0)
-            .max_width(460.0)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    self.draw_character_card(ui, p);
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new("Bookmarks")
-                            .strong()
-                            .color(p.text_secondary),
-                    );
-                    ui.separator();
-                    let mut action = None;
-                    let tree = self.cache.bookmarks.clone();
-                    egui::ScrollArea::vertical()
-                        .id_salt("bookmarks")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            bookmark_items(ui, &tree, "bookmarkRoot", &mut action);
-                        });
-                    if let Some(code) = action {
-                        self.start_standard_action(move |rt| rt.eval(&code).map(|_| ()), false);
-                    }
-                });
-            });
+        match self.layout.sidebar_position {
+            SidebarPosition::Left => {
+                egui::SidePanel::left("sidebar-left")
+                    .frame(side_frame)
+                    .default_width(310.0)
+                    .min_width(250.0)
+                    .max_width(460.0)
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| self.draw_sidebar_body(ui, p, false));
+                    });
+            }
+            SidebarPosition::Right => {
+                egui::SidePanel::right("sidebar-right")
+                    .frame(side_frame)
+                    .default_width(310.0)
+                    .min_width(250.0)
+                    .max_width(460.0)
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| self.draw_sidebar_body(ui, p, false));
+                    });
+            }
+            SidebarPosition::Top => {
+                egui::TopBottomPanel::top("sidebar-top")
+                    .frame(side_frame)
+                    .resizable(true)
+                    .default_height(190.0)
+                    .min_height(130.0)
+                    .max_height(340.0)
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| self.draw_sidebar_body(ui, p, true));
+                    });
+            }
+            SidebarPosition::Bottom => {
+                egui::TopBottomPanel::bottom("sidebar-bottom")
+                    .frame(side_frame)
+                    .resizable(true)
+                    .default_height(190.0)
+                    .min_height(130.0)
+                    .max_height(340.0)
+                    .show(ctx, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| self.draw_sidebar_body(ui, p, true));
+                    });
+            }
+        }
     }
 
     fn draw_field_editor_bar(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -3021,34 +3367,43 @@ impl Reader {
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ctx, |ui| {
-                // Support Ctrl+Scroll wheel & pinch zooming when pointer is over the sheet canvas.
-                // In egui, Ctrl+MouseWheel is converted into `zoom_delta()` (and clears smooth_scroll_delta).
+                // Support crisp Ctrl+Scroll wheel & pinch zooming when pointer is over the sheet canvas.
+                // Read raw MouseWheel events while Ctrl/Cmd is held so each wheel notch applies
+                // immediately without egui's multi-frame smooth-scroll lag; use Event::Zoom for pinch.
                 let modal_open =
                     !self.dialog_stack.is_empty() || self.save_modal_open || self.confirm_close;
                 if !modal_open && ui.rect_contains_pointer(ui.max_rect()) {
-                    let (zoom_delta, wheel_fallback) = ctx.input(|i| {
-                        let zd = i.zoom_delta();
-                        let wf = if (zd - 1.0).abs() <= 0.001
-                            && (i.modifiers.ctrl || i.modifiers.command)
-                        {
-                            i.events.iter().fold(0.0_f32, |acc, ev| {
-                                if let egui::Event::MouseWheel { delta, .. } = ev {
-                                    acc + delta.y
-                                } else {
-                                    acc
+                    let zoom_factor = ctx.input(|i| {
+                        let mut factor = 1.0_f32;
+                        let ctrl_held = i.modifiers.ctrl || i.modifiers.command;
+                        let mut saw_wheel = false;
+                        if ctrl_held {
+                            for ev in &i.events {
+                                if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                    if delta.y.abs() > 0.0 {
+                                        saw_wheel = true;
+                                        let step = match unit {
+                                            egui::MouseWheelUnit::Point => 1.003_f32.powf(delta.y),
+                                            egui::MouseWheelUnit::Line => 1.10_f32.powf(delta.y),
+                                            egui::MouseWheelUnit::Page => 1.25_f32.powf(delta.y),
+                                        };
+                                        factor *= step;
+                                    }
                                 }
-                            })
-                        } else {
-                            0.0
-                        };
-                        (zd, wf)
+                            }
+                        }
+                        if !saw_wheel {
+                            for ev in &i.events {
+                                if let egui::Event::Zoom(z) = ev {
+                                    factor *= *z;
+                                }
+                            }
+                        }
+                        factor
                     });
-                    if (zoom_delta - 1.0).abs() > 0.001 {
-                        self.zoom.zoom_by(zoom_delta);
-                    } else if wheel_fallback > 0.1 {
-                        self.zoom.zoom_in();
-                    } else if wheel_fallback < -0.1 {
-                        self.zoom.zoom_out();
+                    if (zoom_factor - 1.0).abs() > 0.001 {
+                        self.zoom.zoom_by(zoom_factor);
+                        self.mark_zoom_changed(ctx);
                     }
                 }
 
@@ -3057,6 +3412,14 @@ impl Reader {
                     .zoom
                     .render_pixel_width(avail_w, ctx.pixels_per_point());
                 let display_w = self.zoom.display_width(avail_w);
+                let zoom_settling = self
+                    .zoom_changed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+                if zoom_settling {
+                    ctx.request_repaint_after(Duration::from_millis(32));
+                } else {
+                    self.zoom_changed_at = None;
+                }
                 let page_count = self.cache.page_count.max(1);
                 self.page_frame_tick = self.page_frame_tick.wrapping_add(1);
                 let tick = self.page_frame_tick;
@@ -3110,7 +3473,7 @@ impl Reader {
                                     && match self.page_textures.get(&p_idx) {
                                         Some(entry) => {
                                             entry.rev != self.render_revision
-                                                || entry.width_px != target_px
+                                                || (!zoom_settling && entry.width_px != target_px)
                                         }
                                         None => true,
                                     };
@@ -3188,13 +3551,24 @@ impl Reader {
                                             .fill(egui::Color32::WHITE)
                                             .shadow(p.page_shadow)
                                             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
-                                        let inner = page_frame.show(ui, |ui| {
-                                            ui.add(
-                                                egui::Image::new((tex_id, draw_size))
-                                                    .sense(egui::Sense::click()),
+                                        let response = ui
+                                            .allocate_ui_with_layout(
+                                                draw_size,
+                                                egui::Layout::top_down(egui::Align::Center),
+                                                |ui| {
+                                                    page_frame
+                                                        .show(ui, |ui| {
+                                                            ui.add(
+                                                                egui::Image::new((
+                                                                    tex_id, draw_size,
+                                                                ))
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                        })
+                                                        .inner
+                                                },
                                             )
-                                        });
-                                        let response = inner.inner;
+                                            .inner;
                                         let painter = ui.painter();
 
                                         // Highlight currently selected field on this page
@@ -3403,7 +3777,7 @@ impl Reader {
             });
     }
 
-    fn draw_status_bar(&self, ctx: &egui::Context, p: &Palette, page_count: i32) {
+    fn draw_status_bar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
         let bar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
             .inner_margin(egui::Margin::symmetric(12, 5))
@@ -3449,18 +3823,74 @@ impl Reader {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Page {}/{}  •  {}  •  {} fields  •  Rev {}",
-                                self.page + 1,
-                                page_count,
-                                self.zoom.percent_label(),
-                                self.cache.field_catalog.len(),
-                                self.render_revision
-                            ))
-                            .small()
-                            .color(p.text_muted),
-                        );
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.menu_button(egui::RichText::new("Layout").small(), |ui| {
+                            self.draw_layout_menu_contents(ui);
+                        });
+                        if !self.combat_open {
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    self.zoom.is_fit_width(),
+                                    egui::RichText::new("Fit").small(),
+                                )
+                                .on_hover_text("Fit page width (Ctrl+0)")
+                                .clicked()
+                            {
+                                self.zoom.set_fit_width();
+                                self.mark_zoom_changed(ctx);
+                            }
+                            let pct_int = self.zoom.percent().round() as i32;
+                            if ui
+                                .add(egui::Button::new(
+                                    egui::RichText::new(format!("{pct_int}%"))
+                                        .small()
+                                        .monospace(),
+                                ))
+                                .on_hover_text("Reset zoom to 100% (Ctrl+1)")
+                                .clicked()
+                            {
+                                self.zoom.set_100();
+                                self.mark_zoom_changed(ctx);
+                            }
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Zoom in (Ctrl+=)")
+                                .clicked()
+                            {
+                                self.zoom.zoom_in();
+                                self.mark_zoom_changed(ctx);
+                            }
+                            let mut pct = self.zoom.percent();
+                            ui.spacing_mut().slider_width = 110.0;
+                            let slider = ui.add(
+                                egui::Slider::new(&mut pct, 50.0..=250.0)
+                                    .show_value(false)
+                                    .step_by(1.0),
+                            );
+                            if slider.changed() {
+                                self.zoom.set_manual(pct / 100.0);
+                                self.mark_zoom_changed(ctx);
+                            }
+                            if ui
+                                .small_button("−")
+                                .on_hover_text("Zoom out (Ctrl+-)")
+                                .clicked()
+                            {
+                                self.zoom.zoom_out();
+                                self.mark_zoom_changed(ctx);
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Page {}/{}",
+                                    self.page + 1,
+                                    page_count
+                                ))
+                                .small()
+                                .color(p.text_muted),
+                            );
+                        }
                     });
                 });
             });
@@ -3771,6 +4201,7 @@ impl eframe::App for Reader {
         }
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
+        self.draw_mpmb_tools_bar(ctx, &palette);
         self.draw_field_editor_bar(ctx, &palette);
         self.draw_sidebar(ctx, &palette);
         if self.combat_open {
@@ -6359,6 +6790,27 @@ mod dialog_tests {
         assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
         zoom.zoom_by(f32::NAN);
         assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
+        zoom.set_100();
+        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 1.0).abs() < 1e-4));
+        assert!((zoom.percent() - 100.0).abs() < 1e-3);
+        zoom.set_manual(1.75);
+        assert!((zoom.percent() - 175.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layout_prefs_persist_and_fallback_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("mpmb-layout-test-{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layout.json");
+        assert_eq!(LayoutPrefs::load_from(&path), LayoutPrefs::default());
+        let custom = LayoutPrefs {
+            sidebar_position: SidebarPosition::Right,
+            tools_bar_position: ToolsBarPosition::Popout,
+            toolbar_position: ToolbarPosition::Bottom,
+        };
+        custom.save_to(&path);
+        assert_eq!(LayoutPrefs::load_from(&path), custom);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

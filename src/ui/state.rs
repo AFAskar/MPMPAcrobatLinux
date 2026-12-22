@@ -1,9 +1,62 @@
 use anyhow::Result;
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidebarPosition {
+    #[default]
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolsBarPosition {
+    #[default]
+    Top,
+    Bottom,
+    Popout,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolbarPosition {
+    #[default]
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutPrefs {
+    pub sidebar_position: SidebarPosition,
+    pub tools_bar_position: ToolsBarPosition,
+    pub toolbar_position: ToolbarPosition,
+}
+
+impl LayoutPrefs {
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
 
 use crate::{pdf::Pdf, runtime::Runtime};
 
@@ -173,16 +226,29 @@ impl ZoomState {
         self.last_effective = next;
     }
 
+    pub fn set_manual(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let clamped = scale.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.mode = ZoomMode::Manual(clamped);
+        self.last_effective = clamped;
+    }
+
+    pub fn set_100(&mut self) {
+        self.set_manual(1.0);
+    }
+
     pub fn set_fit_width(&mut self) {
         self.mode = ZoomMode::FitWidth;
     }
 
-    pub fn percent_label(&self) -> String {
-        let pct = (self.last_effective * 100.0).round() as i32;
-        match self.mode {
-            ZoomMode::FitWidth => format!("Fit ({pct}%)"),
-            ZoomMode::Manual(_) => format!("{pct}%"),
-        }
+    pub fn is_fit_width(&self) -> bool {
+        matches!(self.mode, ZoomMode::FitWidth)
+    }
+
+    pub fn percent(&self) -> f32 {
+        (self.last_effective * 100.0).clamp(Self::MIN_ZOOM * 100.0, Self::MAX_ZOOM * 100.0)
     }
 }
 
