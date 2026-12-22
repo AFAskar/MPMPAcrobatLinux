@@ -2497,7 +2497,7 @@ impl Reader {
                                 hide_menu = true;
                                 ui.close();
                             }
-                            if ui.button("Fit Width    Ctrl+0").clicked() {
+                            if ui.button("Fit Page    Ctrl+0").clicked() {
                                 self.zoom.set_fit_width();
                                 self.mark_zoom_changed(ctx);
                                 hide_menu = true;
@@ -3408,11 +3408,25 @@ impl Reader {
                     }
                 }
 
-                let avail_w = ui.available_width();
-                let target_px = self
-                    .zoom
-                    .render_pixel_width(avail_w, ctx.pixels_per_point());
-                let display_w = self.zoom.display_width(avail_w);
+                let avail = ui.available_size();
+                let current_aspect = self
+                    .page_textures
+                    .get(&self.page)
+                    .map(|entry| {
+                        let s = entry.texture.size_vec2();
+                        if s.x > 0.0 {
+                            s.y / s.x
+                        } else {
+                            1.294
+                        }
+                    })
+                    .unwrap_or(1.294);
+                let target_px = self.zoom.render_pixel_width_for_viewport(
+                    avail,
+                    current_aspect,
+                    ctx.pixels_per_point(),
+                );
+                let display_w = self.zoom.display_width_for_viewport(avail, current_aspect);
                 let zoom_settling = self
                     .zoom_changed_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
@@ -3830,28 +3844,27 @@ impl Reader {
                         });
                         if !self.combat_open {
                             ui.separator();
-                            if ui
-                                .selectable_label(
-                                    self.zoom.is_fit_width(),
-                                    egui::RichText::new("Fit").small(),
-                                )
-                                .on_hover_text("Fit page width (Ctrl+0)")
-                                .clicked()
-                            {
-                                self.zoom.set_fit_width();
-                                self.mark_zoom_changed(ctx);
-                            }
                             let pct_int = self.zoom.percent().round() as i32;
+                            let is_fit = self.zoom.is_fit_width();
+                            let zoom_hint = if is_fit {
+                                "Fitted to page — click for 100% (Ctrl+1)"
+                            } else {
+                                "Click to fit page in window (Ctrl+0) · Ctrl+1 for 100%"
+                            };
                             if ui
                                 .add(egui::Button::new(
                                     egui::RichText::new(format!("{pct_int}%"))
                                         .small()
                                         .monospace(),
                                 ))
-                                .on_hover_text("Reset zoom to 100% (Ctrl+1)")
+                                .on_hover_text(zoom_hint)
                                 .clicked()
                             {
-                                self.zoom.set_100();
+                                if is_fit {
+                                    self.zoom.set_100();
+                                } else {
+                                    self.zoom.set_fit_width();
+                                }
                                 self.mark_zoom_changed(ctx);
                             }
                             if ui
@@ -4433,6 +4446,41 @@ struct HoistedAction {
     enabled: bool,
 }
 
+fn dialog_display_text(text: &str) -> String {
+    let readable = readable_display_text(text);
+    if readable.contains("&&") {
+        readable.replace("&&", "&")
+    } else {
+        readable.into_owned()
+    }
+}
+
+fn dialog_control_min_height(e: &Value, kind: &str) -> Option<f32> {
+    let h = e["height"].as_f64()? as f32;
+    if h <= 0.0 || h > 80.0 {
+        return None;
+    }
+    match kind {
+        "static_text" => {
+            if e["wrap_name"].as_bool().unwrap_or(false) && h >= 28.0 {
+                Some(h.max(38.0))
+            } else if h >= 18.0 {
+                Some(h.max(26.0))
+            } else {
+                Some(h)
+            }
+        }
+        "edit_text"
+            if !e["multiline"].as_bool().unwrap_or(false)
+                && e["char_height"].as_i64().unwrap_or(1) <= 1 =>
+        {
+            Some(h.max(26.0))
+        }
+        "popup" | "button" | "check_box" | "radio" => Some(h.max(26.0)),
+        _ => None,
+    }
+}
+
 fn static_text_wrap_width(e: &Value, display: &str, wrap_budget: f32) -> Option<f32> {
     let cap = wrap_budget.max(220.0);
     if let Some(w) = e["width"].as_f64().filter(|w| *w > 0.0) {
@@ -4670,8 +4718,8 @@ impl Dialog {
                 // Keep source order and source labels; sizing can be refined without changing dialog semantics.
                 if kind == "cluster" {
                     let cluster_title =
-                        readable_display_text(e["name"].as_str().unwrap_or("Options"));
-                    egui::CollapsingHeader::new(cluster_title.as_ref())
+                        dialog_display_text(e["name"].as_str().unwrap_or("Options"));
+                    egui::CollapsingHeader::new(cluster_title.as_str())
                         .default_open(true)
                         .id_salt((id, e["name"].as_str().unwrap_or("")))
                         .show(ui, |ui| {
@@ -4733,7 +4781,7 @@ impl Dialog {
             let is_bold = e["bold"].as_bool().unwrap_or(false);
             let is_heading = e["font"].as_str() == Some("heading");
             let styled_text = |s: &str| {
-                let mut text = egui::RichText::new(readable_display_text(s).into_owned());
+                let mut text = egui::RichText::new(dialog_display_text(s));
                 if is_heading {
                     text = text.size(14.5).strong();
                 } else if is_bold {
@@ -4744,10 +4792,12 @@ impl Dialog {
                 }
                 text
             };
+            let min_row_h = dialog_control_min_height(e, kind);
+            let row_top = ui.cursor().top();
             match kind {
                 "static_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
-                    let display = readable_display_text(s);
+                    let display = dialog_display_text(s);
                     if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
                         ui.scope(|ui| {
                             ui.set_max_width(max_w);
@@ -5052,6 +5102,12 @@ impl Dialog {
                         egui::Color32::RED,
                         format!("Unsupported dialog control: {kind} ({id})"),
                     );
+                }
+            }
+            if let Some(min_h) = min_row_h {
+                let used = ui.cursor().top() - row_top - ui.spacing().item_spacing.y;
+                if used < min_h {
+                    ui.add_space(min_h - used);
                 }
             }
         });

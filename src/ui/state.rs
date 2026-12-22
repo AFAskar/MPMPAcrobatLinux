@@ -172,6 +172,44 @@ impl ZoomState {
     const MAX_ZOOM: f32 = 2.5;
     const BASE_PAGE_WIDTH: f32 = 820.0;
 
+    pub fn display_width_for_viewport(&mut self, avail: egui::Vec2, page_aspect: f32) -> f32 {
+        let aspect = if page_aspect.is_finite() && page_aspect > 0.1 {
+            page_aspect
+        } else {
+            1.294
+        };
+        match self.mode {
+            ZoomMode::FitWidth => {
+                let max_w = (avail.x - 48.0).max(240.0);
+                let max_h = (avail.y - 24.0).max(240.0);
+                let fit_w = max_w
+                    .min(max_h / aspect)
+                    .clamp(240.0, Self::BASE_PAGE_WIDTH * Self::MAX_ZOOM);
+                self.last_effective = (fit_w / Self::BASE_PAGE_WIDTH).clamp(0.25, Self::MAX_ZOOM);
+                fit_w
+            }
+            ZoomMode::Manual(z) => {
+                let clamped = z.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+                self.last_effective = clamped;
+                Self::BASE_PAGE_WIDTH * clamped
+            }
+        }
+    }
+
+    pub fn render_pixel_width_for_viewport(
+        &mut self,
+        avail: egui::Vec2,
+        page_aspect: f32,
+        pixels_per_point: f32,
+    ) -> usize {
+        let raw =
+            self.display_width_for_viewport(avail, page_aspect) * pixels_per_point.clamp(1.0, 2.5);
+        // Quantize to 64px steps so smooth window dragging doesn't re-render every pixel.
+        let quantized = ((raw / 64.0).round() * 64.0).clamp(640.0, 2304.0);
+        quantized as usize
+    }
+
+    #[cfg(test)]
     pub fn effective_scale(&mut self, available_width: f32) -> f32 {
         let scale = match self.mode {
             ZoomMode::FitWidth => {
@@ -184,6 +222,7 @@ impl ZoomState {
         scale
     }
 
+    #[cfg(test)]
     pub fn display_width(&mut self, available_width: f32) -> f32 {
         match self.mode {
             ZoomMode::FitWidth => {
@@ -198,6 +237,7 @@ impl ZoomState {
         }
     }
 
+    #[cfg(test)]
     pub fn render_pixel_width(&mut self, available_width: f32, pixels_per_point: f32) -> usize {
         let raw = self.display_width(available_width) * pixels_per_point.clamp(1.0, 2.5);
         // Quantize to 64px steps so smooth window dragging doesn't re-render every pixel.
