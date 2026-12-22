@@ -943,7 +943,6 @@ impl eframe::App for Launcher {
                 return;
             }
         }
-        header::show(ctx, &p, "MPMB Reader", false);
         let frame = egui::Frame::new()
             .fill(p.canvas_bg)
             .inner_margin(egui::Margin::same(24));
@@ -2764,7 +2763,6 @@ impl Reader {
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
-        header::show(ctx, p, &self.doc_title, self.unsaved || self.editor.dirty);
         self.draw_menu_bar(ctx, p);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
@@ -2857,6 +2855,9 @@ impl Reader {
                                 .clicked()
                             {
                                 self.open_save_modal();
+                            }
+                            if self.unsaved || self.editor.dirty {
+                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
                             }
                             let theme_label = match self.theme_mode {
                                 ThemeMode::Dark => "Light mode",
@@ -5085,9 +5086,6 @@ impl eframe::App for Dialog {
             self.theme_applied = true;
         }
         let palette = Palette::for_mode(self.theme_mode);
-        let dialog_title =
-            readable_display_text(self.description["name"].as_str().unwrap_or("MPMB dialog"));
-        header::show(ctx, &palette, dialog_title.as_ref(), false);
         if self.dismiss_alert(ctx) {
             return;
         }
