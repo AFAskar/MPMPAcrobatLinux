@@ -3774,29 +3774,32 @@ impl Reader {
                                             }
                                         }
 
-                                        // Highlight currently selected field on this page
-                                        for w in widgets.iter() {
-                                            if w["name"].as_str() == Some(self.editor.name.as_str())
-                                            {
-                                                if let Some(rect) =
-                                                    w["rect"].as_array().and_then(|r| {
-                                                        pdf_rect_to_screen(
-                                                            r,
-                                                            page_size,
-                                                            response.rect,
-                                                        )
-                                                    })
+                                        // Highlight currently selected field on this page (only while actively editing)
+                                        if self.active_field_editor_open {
+                                            for w in widgets.iter() {
+                                                if w["name"].as_str()
+                                                    == Some(self.editor.name.as_str())
                                                 {
-                                                    painter.rect(
-                                                        rect,
-                                                        egui::CornerRadius::same(2),
-                                                        p.widget_selected_fill,
-                                                        egui::Stroke::new(
-                                                            1.5_f32,
-                                                            p.widget_selected_stroke,
-                                                        ),
-                                                        egui::StrokeKind::Outside,
-                                                    );
+                                                    if let Some(rect) =
+                                                        w["rect"].as_array().and_then(|r| {
+                                                            pdf_rect_to_screen(
+                                                                r,
+                                                                page_size,
+                                                                response.rect,
+                                                            )
+                                                        })
+                                                    {
+                                                        painter.rect(
+                                                            rect,
+                                                            egui::CornerRadius::same(2),
+                                                            p.widget_selected_fill,
+                                                            egui::Stroke::new(
+                                                                1.5_f32,
+                                                                p.widget_selected_stroke,
+                                                            ),
+                                                            egui::StrokeKind::Outside,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
