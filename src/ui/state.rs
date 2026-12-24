@@ -180,8 +180,8 @@ impl ZoomState {
         };
         match self.mode {
             ZoomMode::FitWidth => {
-                let max_w = (avail.x - 48.0).max(240.0);
-                let max_h = (avail.y - 24.0).max(240.0);
+                let max_w = (avail.x - 16.0).max(240.0);
+                let max_h = (avail.y - 2.0).max(240.0);
                 let fit_w = max_w
                     .min(max_h / aspect)
                     .clamp(240.0, Self::BASE_PAGE_WIDTH * Self::MAX_ZOOM);
@@ -246,13 +246,15 @@ impl ZoomState {
     }
 
     pub fn zoom_in(&mut self) {
-        let next = ((self.last_effective * 10.0).round() / 10.0 + 0.15).min(Self::MAX_ZOOM);
+        // Step in clean 5% increments.
+        let next = (((self.last_effective * 20.0 + 1e-4).floor() + 1.0) / 20.0).min(Self::MAX_ZOOM);
         self.mode = ZoomMode::Manual(next);
         self.last_effective = next;
     }
 
     pub fn zoom_out(&mut self) {
-        let next = ((self.last_effective * 10.0).round() / 10.0 - 0.15).max(Self::MIN_ZOOM);
+        // Step in clean 5% increments.
+        let next = (((self.last_effective * 20.0 - 1e-4).ceil() - 1.0) / 20.0).max(Self::MIN_ZOOM);
         self.mode = ZoomMode::Manual(next);
         self.last_effective = next;
     }
@@ -467,11 +469,11 @@ mod tests {
         zoom.set_fit_width();
         zoom.zoom_in();
         assert!(matches!(zoom.mode, ZoomMode::Manual(v) if v > 1.0));
-        for _ in 0..20 {
+        for _ in 0..45 {
             zoom.zoom_in();
         }
         assert!(matches!(zoom.mode, ZoomMode::Manual(v) if (v - 2.5).abs() < 1e-4));
-        for _ in 0..30 {
+        for _ in 0..45 {
             zoom.zoom_out();
         }
         assert!(matches!(zoom.mode, ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));

@@ -2367,7 +2367,7 @@ impl Reader {
 
     fn mark_zoom_changed(&mut self, ctx: &egui::Context) {
         self.zoom_changed_at = Some(Instant::now());
-        ctx.request_repaint_after(Duration::from_millis(160));
+        ctx.request_repaint_after(Duration::from_millis(120));
     }
 
     fn apply_zoom_immediately(&mut self, ctx: &egui::Context) {
@@ -4184,7 +4184,7 @@ impl Reader {
     fn draw_canvas(&mut self, ctx: &egui::Context, p: &Palette) {
         let canvas_frame = egui::Frame::new()
             .fill(p.canvas_bg)
-            .inner_margin(egui::Margin::same(16));
+            .inner_margin(egui::Margin::symmetric(8, 0));
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ctx, |ui| {
@@ -4204,9 +4204,9 @@ impl Reader {
                                     if delta.y.abs() > 0.0 {
                                         saw_wheel = true;
                                         let step = match unit {
-                                            egui::MouseWheelUnit::Point => 1.003_f32.powf(delta.y),
-                                            egui::MouseWheelUnit::Line => 1.10_f32.powf(delta.y),
-                                            egui::MouseWheelUnit::Page => 1.25_f32.powf(delta.y),
+                                            egui::MouseWheelUnit::Point => 1.002_f32.powf(delta.y),
+                                            egui::MouseWheelUnit::Line => 1.04_f32.powf(delta.y),
+                                            egui::MouseWheelUnit::Page => 1.10_f32.powf(delta.y),
                                         };
                                         factor *= step;
                                     }
@@ -4249,9 +4249,9 @@ impl Reader {
                 let display_w = self.zoom.display_width_for_viewport(avail, current_aspect);
                 let zoom_settling = self
                     .zoom_changed_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(150));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(110));
                 if zoom_settling {
-                    ctx.request_repaint_after(Duration::from_millis(32));
+                    ctx.request_repaint_after(Duration::from_millis(16));
                 } else {
                     self.zoom_changed_at = None;
                 }
@@ -4737,11 +4737,11 @@ impl Reader {
                                 self.apply_zoom_immediately(ctx);
                             }
                             let mut pct = self.zoom.percent();
-                            ui.spacing_mut().slider_width = 110.0;
+                            ui.spacing_mut().slider_width = 120.0;
                             let slider = ui.add(
                                 egui::Slider::new(&mut pct, 50.0..=250.0)
                                     .show_value(false)
-                                    .step_by(1.0),
+                                    .drag_value_speed(0.25),
                             );
                             if slider.changed() {
                                 self.zoom.set_manual(pct / 100.0);
@@ -4752,6 +4752,33 @@ impl Reader {
                                 }
                             } else if slider.drag_stopped() {
                                 self.apply_zoom_immediately(ctx);
+                            } else if slider.hovered() {
+                                let wheel_factor = ctx.input(|i| {
+                                    let mut factor = 1.0_f32;
+                                    for ev in &i.events {
+                                        if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                                            if delta.y.abs() > 0.0 {
+                                                let step = match unit {
+                                                    egui::MouseWheelUnit::Point => {
+                                                        1.002_f32.powf(delta.y)
+                                                    }
+                                                    egui::MouseWheelUnit::Line => {
+                                                        1.04_f32.powf(delta.y)
+                                                    }
+                                                    egui::MouseWheelUnit::Page => {
+                                                        1.10_f32.powf(delta.y)
+                                                    }
+                                                };
+                                                factor *= step;
+                                            }
+                                        }
+                                    }
+                                    factor
+                                });
+                                if (wheel_factor - 1.0).abs() > 0.001 {
+                                    self.zoom.zoom_by(wheel_factor);
+                                    self.mark_zoom_changed(ctx);
+                                }
                             }
                             if ui
                                 .small_button("−")
