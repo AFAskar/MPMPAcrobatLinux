@@ -339,7 +339,7 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         },
     };
     visuals.selection.bg_fill = p.accent_soft;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.selection.stroke = Stroke::new(2.0_f32, p.accent);
     visuals.hyperlink_color = p.link;
     visuals.override_text_color = Some(p.text_primary);
 
@@ -556,12 +556,23 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 /// Breeze-styled primary action button (`#1e5774` + `#3daee9` outline in Breeze Dark,
 /// `#2473a8` + `#ffffff` in Breeze Light for AA/AAA contrast).
 pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(egui::RichText::new(label).strong().color(p.accent_text))
             .fill(p.accent_fill)
             .stroke(Stroke::new(1.0_f32, p.accent))
             .corner_radius(CornerRadius::same(units::CORNER_RADIUS)),
-    )
+    );
+    if resp.has_focus() {
+        // High-contrast outer focus ring so keyboard Tab focus on primary
+        // accent buttons is unmistakable against their resting accent stroke.
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            CornerRadius::same(units::CORNER_RADIUS + 2),
+            Stroke::new(2.0_f32, p.text_primary),
+            egui::StrokeKind::Outside,
+        );
+    }
+    resp
 }
 
 // Bookmark colors come from the PDF. Compare linear sRGB luminance against

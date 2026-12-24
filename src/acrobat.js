@@ -378,6 +378,7 @@ var __host = (function () {
   }
   return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
     consoleView(){return copyData(consoleState)},
+    highlightState(){return {enabled:!!__appState.runtimeHighlight,color:copyData(__appState.runtimeHighlightColor||['RGB',0.9,0.9,1])}},
     consoleVisible(visible){consoleState.visible=!!visible},
     consolePrint(message){consoleState.messages.push({document:data.file,text:message});__log(message)},
     consoleClear(){consoleState.messages.length=0},

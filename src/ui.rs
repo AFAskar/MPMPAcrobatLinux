@@ -405,6 +405,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         alt_other_key: false,
         open_menu_request: None,
         cached_menu_items: None,
+        cached_runtime_highlight: None,
         recent_files: load_recent_files(),
         pending_open_path: None,
         zoom: ZoomState::default(),
@@ -1222,6 +1223,7 @@ struct Reader {
     alt_other_key: bool,
     open_menu_request: Option<&'static str>,
     cached_menu_items: Option<(u64, Vec<Value>)>,
+    cached_runtime_highlight: Option<(u64, Option<egui::Color32>)>,
     recent_files: Vec<PathBuf>,
     pending_open_path: Option<PathBuf>,
     zoom: ZoomState,
@@ -1334,6 +1336,54 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
         }
     }
 }
+/// Convert `__host.highlightState()` (`{enabled, color}`) into a translucent overlay tint
+/// whose blended appearance over a white PDF page matches Adobe Acrobat's `runtimeHighlightColor`
+/// while keeping black form text crisp and readable.
+fn parse_runtime_highlight_color(state: &Value) -> Option<egui::Color32> {
+    if !state["enabled"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let arr = state["color"].as_array()?;
+    let space = arr.first()?.as_str()?;
+    let (r, g, b) = match space {
+        "T" => return None,
+        "RGB" if arr.len() >= 4 => (
+            arr[1].as_f64()?.clamp(0.0, 1.0) as f32,
+            arr[2].as_f64()?.clamp(0.0, 1.0) as f32,
+            arr[3].as_f64()?.clamp(0.0, 1.0) as f32,
+        ),
+        "G" if arr.len() >= 2 => {
+            let v = arr[1].as_f64()?.clamp(0.0, 1.0) as f32;
+            (v, v, v)
+        }
+        "CMYK" if arr.len() >= 5 => {
+            let c = arr[1].as_f64()?.clamp(0.0, 1.0) as f32;
+            let m = arr[2].as_f64()?.clamp(0.0, 1.0) as f32;
+            let y = arr[3].as_f64()?.clamp(0.0, 1.0) as f32;
+            let k = arr[4].as_f64()?.clamp(0.0, 1.0) as f32;
+            (
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+            )
+        }
+        _ => return None,
+    };
+    // Solve `fg * alpha + 1.0 * (1.0 - alpha) = target` so pastel Acrobat highlights
+    // (like MPMB's default ["RGB", 0.9, 0.9, 1.0]) render true-to-color over white
+    // without washing out dark text.
+    let alpha = 0.32_f32;
+    let channel = |target: f32| -> u8 {
+        (((target - (1.0 - alpha)) / alpha).clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Some(egui::Color32::from_rgba_unmultiplied(
+        channel(r),
+        channel(g),
+        channel(b),
+        (alpha * 255.0).round() as u8,
+    ))
+}
+
 impl Reader {
     fn refresh_editor(&mut self) -> Result<()> {
         if !self.rt.is_available() {
@@ -1734,6 +1784,7 @@ impl Reader {
             );
             self.cache.invalidate_all();
             self.cached_metadata_rev = None;
+            self.cached_runtime_highlight = None;
             if let Some(name) = selection {
                 r = load_editor(&self.rt, name).map(|editor| self.editor = editor);
             } else if !self.editor.dirty {
@@ -2178,6 +2229,7 @@ impl Reader {
         self.combat_open = false;
         self.combat_snapshot_rev = None;
         self.bookmarks_pane_applied = false;
+        self.cached_runtime_highlight = None;
         self.status = format!("Opened {}", self.doc_title);
         self.status_is_error = false;
         record_recent_file(&self.pdf.path);
@@ -2186,6 +2238,26 @@ impl Reader {
             "{} — MPMB Reader",
             self.doc_title
         )));
+    }
+
+    fn ensure_runtime_highlight(&mut self) -> Option<egui::Color32> {
+        let rev = self.render_revision;
+        if let Some((cached_rev, color)) = self.cached_runtime_highlight {
+            if cached_rev == rev {
+                return color;
+            }
+        }
+        if !self.rt.is_available() {
+            return self.cached_runtime_highlight.and_then(|(_, c)| c);
+        }
+        let color = self
+            .rt
+            .call(|rt| rt.eval("__host.highlightState()"))
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|v| parse_runtime_highlight_color(&v));
+        self.cached_runtime_highlight = Some((rev, color));
+        color
     }
 
     fn ensure_menu_items(&mut self) -> Vec<Value> {
@@ -3506,6 +3578,7 @@ impl Reader {
                     self.zoom_changed_at = None;
                 }
                 let page_count = self.cache.page_count.max(1);
+                let runtime_highlight_fill = self.ensure_runtime_highlight();
                 self.page_frame_tick = self.page_frame_tick.wrapping_add(1);
                 let tick = self.page_frame_tick;
 
@@ -3655,6 +3728,42 @@ impl Reader {
                                             )
                                             .inner;
                                         let painter = ui.painter();
+
+                                        // Acrobat runtimeHighlightColor tint over editable form fields
+                                        if let Some(hl_fill) = runtime_highlight_fill {
+                                            for w in widgets.iter() {
+                                                let readonly =
+                                                    w["readonly"].as_bool().unwrap_or(false);
+                                                let kind = w["type"].as_str().unwrap_or("");
+                                                if readonly
+                                                    || !matches!(
+                                                        kind,
+                                                        "text"
+                                                            | "combobox"
+                                                            | "listbox"
+                                                            | "checkbox"
+                                                            | "radiobutton"
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(rect) =
+                                                    w["rect"].as_array().and_then(|r| {
+                                                        pdf_rect_to_screen(
+                                                            r,
+                                                            page_size,
+                                                            response.rect,
+                                                        )
+                                                    })
+                                                {
+                                                    painter.rect_filled(
+                                                        rect,
+                                                        egui::CornerRadius::same(1),
+                                                        hl_fill,
+                                                    );
+                                                }
+                                            }
+                                        }
 
                                         // Highlight currently selected field on this page
                                         for w in widgets.iter() {
@@ -6964,5 +7073,33 @@ mod dialog_tests {
         let after_delete = load_recent_files_from(&store);
         assert_eq!(after_delete, vec![a.canonicalize().unwrap()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_highlight_color_parses_acrobat_spaces_and_respects_enabled() {
+        assert_eq!(
+            parse_runtime_highlight_color(
+                &json!({"enabled": false, "color": ["RGB", 0.9, 0.9, 1.0]})
+            ),
+            None
+        );
+        assert_eq!(
+            parse_runtime_highlight_color(&json!({"enabled": true, "color": ["T"]})),
+            None
+        );
+        let default_blue = parse_runtime_highlight_color(
+            &json!({"enabled": true, "color": ["RGB", 0.9, 0.9, 1.0]}),
+        )
+        .expect("RGB highlight");
+        assert!(default_blue.b() > default_blue.r() && default_blue.a() > 0);
+        let gray = parse_runtime_highlight_color(&json!({"enabled": true, "color": ["G", 0.85]}))
+            .expect("Grayscale highlight");
+        assert_eq!(gray.r(), gray.g());
+        assert_eq!(gray.g(), gray.b());
+        let cmyk = parse_runtime_highlight_color(
+            &json!({"enabled": true, "color": ["CMYK", 0.0, 0.2, 0.2, 0.0]}),
+        )
+        .expect("CMYK highlight");
+        assert!(cmyk.r() > cmyk.g() && cmyk.r() > cmyk.b());
     }
 }
