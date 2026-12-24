@@ -5989,15 +5989,44 @@ impl Dialog {
                             .as_f64()
                             .map(|h| (h as f32).clamp(180.0, 360.0))
                             .unwrap_or(200.0);
+                        let list_id = ui.make_persistent_id(("dialog-listbox", id));
+                        let list_focused = ui.ctx().memory(|m| m.has_focus(list_id));
+                        let mut nav_target: Option<usize> = None;
+                        if list_focused && !leaves.is_empty() {
+                            let cur_idx = leaves.iter().position(|(_, s)| *s > 0);
+                            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                nav_target = Some(
+                                    cur_idx.map(|i| (i + 1).min(leaves.len() - 1)).unwrap_or(0),
+                                );
+                            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                                nav_target = Some(
+                                    cur_idx
+                                        .map(|i| i.saturating_sub(1))
+                                        .unwrap_or(leaves.len() - 1),
+                                );
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+                                nav_target = Some(0);
+                            } else if ui.input(|i| i.key_pressed(egui::Key::End)) {
+                                nav_target = Some(leaves.len() - 1);
+                            }
+                            if let Some(target_idx) = nav_target {
+                                select_option(value, &leaves[target_idx].0, false);
+                                reply = Some(json!({"event":id}));
+                            }
+                        }
                         let list_frame = egui::Frame::new()
                             .fill(ui.visuals().extreme_bg_color)
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                ui.visuals().widgets.noninteractive.bg_stroke.color,
-                            ))
+                            .stroke(if list_focused {
+                                egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color)
+                            } else {
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                )
+                            })
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::same(6));
-                        list_frame.show(ui, |ui| {
+                        let frame_resp = list_frame.show(ui, |ui| {
                             ui.set_width(list_w);
                             egui::ScrollArea::vertical()
                                 .id_salt(id)
@@ -6005,13 +6034,22 @@ impl Dialog {
                                 .max_height(list_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    for (path, selection) in &leaves {
+                                    for (idx, (path, selection)) in leaves.iter().enumerate() {
+                                        let is_selected =
+                                            nav_target.map(|t| t == idx).unwrap_or(*selection > 0);
                                         let joined = path.join(" › ");
                                         let label = readable_display_text(&joined);
-                                        if ui
-                                            .selectable_label(*selection > 0, label.as_ref())
-                                            .clicked()
-                                        {
+                                        // Rows use Sense::CLICK (not FOCUSABLE) so the list box
+                                        // acts as a single Tab stop and Up/Down arrows navigate rows.
+                                        let row_resp = ui.add(
+                                            egui::Button::selectable(is_selected, label.as_ref())
+                                                .sense(egui::Sense::CLICK),
+                                        );
+                                        if nav_target == Some(idx) {
+                                            row_resp.scroll_to_me(None);
+                                        }
+                                        if row_resp.clicked() {
+                                            ui.ctx().memory_mut(|m| m.request_focus(list_id));
                                             select_option(
                                                 value,
                                                 path,
@@ -6022,6 +6060,15 @@ impl Dialog {
                                     }
                                 });
                         });
+                        let list_focus_resp = ui.interact(
+                            frame_resp.response.rect,
+                            list_id,
+                            egui::Sense::focusable_noninteractive(),
+                        );
+                        if wants_focus {
+                            list_focus_resp.request_focus();
+                            *focus_requested = true;
+                        }
                     } else {
                         let selected = leaves
                             .iter()
@@ -8189,5 +8236,60 @@ mod dialog_tests {
             content_max_x <= 960.0,
             "multi-column dialog with centered headers must fit within 960px (got {content_max_x})"
         );
+    }
+
+    #[test]
+    fn listbox_arrow_navigation_moves_selection_within_single_tab_stop() {
+        let mut dialog = Dialog::from_request(
+            &json!({
+                "description": {
+                    "name": "LIST TEST",
+                    "elements": [{
+                        "type": "hier_list_box",
+                        "item_id": "ExcL",
+                        "width": 250,
+                        "height": 200
+                    }]
+                },
+                "values": {
+                    "ExcL": {
+                        "Book A": 1,
+                        "Book B": -2,
+                        "Book C": -3
+                    }
+                },
+                "focus": "ExcL",
+                "enabled": {},
+                "visible": {},
+                "red": {}
+            }),
+            ThemeMode::Dark,
+        );
+        let ctx = egui::Context::default();
+        let desc = dialog.description.clone();
+        // Frame 1: initial focus lands on the list box.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = dialog.element(ui, &desc);
+            });
+        });
+        // Frame 2: ArrowDown advances selection from Book A to Book B.
+        let mut reply = None;
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reply = dialog.element(ui, &desc);
+            });
+        });
+        assert_eq!(reply, Some(json!({"event": "ExcL"})));
+        assert_eq!(dialog.values["ExcL"]["Book A"], json!(-1));
+        assert_eq!(dialog.values["ExcL"]["Book B"], json!(2));
     }
 }
