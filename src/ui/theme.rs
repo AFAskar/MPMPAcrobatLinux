@@ -556,15 +556,18 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
-/// Compact Breeze-style stacked ▲/▼ numeric stepper shared across dialogs and
-/// the Combat Dashboard so every increment/decrement control looks consistent
-/// without consuming horizontal layout budget.
+/// Compact Breeze-style stacked ▲/▼ chevron stepper (modeled after Qt/Breeze
+/// `QSpinBox` + `org.kde.breeze/impl/SpinBoxIndicator.qml`) shared across
+/// dialogs and the Combat Dashboard so every increment/decrement control looks
+/// consistent without consuming horizontal layout budget.
 pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
     let mut delta = 0_i64;
+    let focus_color = ui.visuals().selection.stroke.color;
+    let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         ui.vertical(|ui| {
-            let btn_size = egui::vec2(14.0, 11.0);
+            let btn_size = egui::vec2(15.0, 11.0);
             for (step, up, enabled, tip, radius) in [
                 (
                     1_i64,
@@ -595,34 +598,59 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
                     let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
                     if ui.is_rect_visible(rect) {
                         let visuals = ui.style().interact(&resp);
-                        ui.painter().rect(
-                            rect,
-                            radius,
-                            visuals.bg_fill,
-                            visuals.bg_stroke,
-                            egui::StrokeKind::Inside,
+                        let active_or_hovered =
+                            enabled && (resp.hovered() || resp.is_pointer_button_down_on());
+                        let fill = if active_or_hovered {
+                            visuals.bg_fill
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if active_or_hovered {
+                            egui::Stroke::new(1.0, focus_color)
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        ui.painter()
+                            .rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+                        // Breeze SpinBoxIndicator 1px left separator that highlights on hover/press.
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.left() + 0.5, rect.top() + 1.5),
+                                egui::pos2(rect.left() + 0.5, rect.bottom() - 1.5),
+                            ],
+                            egui::Stroke::new(
+                                1.0,
+                                if active_or_hovered {
+                                    focus_color
+                                } else {
+                                    sep_color
+                                },
+                            ),
                         );
+                        // Breeze open-stroke chevron (arrow-up / arrow-down).
                         let c = rect.center();
                         let dx = 3.0;
-                        let dy = 2.0;
+                        let dy = 1.6;
+                        let chevron_color = if active_or_hovered {
+                            focus_color
+                        } else {
+                            visuals.fg_stroke.color
+                        };
+                        let chevron_stroke = egui::Stroke::new(1.35, chevron_color);
                         let pts = if up {
                             vec![
                                 egui::pos2(c.x - dx, c.y + dy),
-                                egui::pos2(c.x + dx, c.y + dy),
                                 egui::pos2(c.x, c.y - dy),
+                                egui::pos2(c.x + dx, c.y + dy),
                             ]
                         } else {
                             vec![
                                 egui::pos2(c.x - dx, c.y - dy),
-                                egui::pos2(c.x + dx, c.y - dy),
                                 egui::pos2(c.x, c.y + dy),
+                                egui::pos2(c.x + dx, c.y - dy),
                             ]
                         };
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            pts,
-                            visuals.fg_stroke.color,
-                            egui::Stroke::NONE,
-                        ));
+                        ui.painter().add(egui::Shape::line(pts, chevron_stroke));
                     }
                     if resp.on_hover_text(tip).clicked() {
                         delta += step;

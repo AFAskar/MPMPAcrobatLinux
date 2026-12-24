@@ -5514,7 +5514,7 @@ fn dialog_control_min_height(e: &Value, kind: &str) -> Option<f32> {
     match kind {
         "static_text" => {
             if e["wrap_name"].as_bool().unwrap_or(false) && h >= 28.0 {
-                Some(h.max(38.0))
+                Some(h.max(50.0))
             } else if h >= 18.0 {
                 Some(h.max(26.0))
             } else {
@@ -5535,12 +5535,16 @@ fn dialog_control_min_height(e: &Value, kind: &str) -> Option<f32> {
 fn static_text_wrap_width(e: &Value, display: &str, wrap_budget: f32) -> Option<f32> {
     let cap = wrap_budget.max(220.0);
     let wraps = e["wrap_name"].as_bool().unwrap_or(false);
-    let min_w = if wraps { 48.0 } else { 120.0 };
     if let Some(w) = e["width"].as_f64().filter(|w| *w > 0.0) {
+        let min_w = if wraps { 48.0 } else { 120.0 };
         Some((w as f32).clamp(min_w, cap))
-    } else if let Some(cw) = e["char_width"].as_f64().filter(|cw| *cw > 0.0) {
-        Some((cw as f32 * 6.8).clamp(min_w, cap))
-    } else if wraps || display.chars().count() > 64 {
+    } else if wraps {
+        if let Some(cw) = e["char_width"].as_f64().filter(|cw| *cw > 0.0) {
+            Some((cw as f32 * 6.8).clamp(58.0, cap))
+        } else {
+            Some(cap)
+        }
+    } else if display.chars().count() > 64 {
         Some(cap)
     } else {
         None
@@ -5798,7 +5802,7 @@ impl Dialog {
                     Some("align_row" | "align_distribute")
                 ) {
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 10.0;
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.vertical(|ui| {
@@ -5859,6 +5863,7 @@ impl Dialog {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
                     let display = dialog_display_text(s);
                     let alignment = e["alignment"].as_str();
+                    let col_w = ui.min_rect().width();
                     let draw_label = |ui: &mut egui::Ui| {
                         if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
                             ui.scope(|ui| {
@@ -5869,19 +5874,22 @@ impl Dialog {
                             ui.label(styled_text(s));
                         }
                     };
-                    match alignment {
-                        Some("align_right") => {
-                            ui.with_layout(
+                    // Only align within the column width already established by sibling controls
+                    // above this label; never claim unbounded available_width() inside a row.
+                    match (alignment, col_w > 1.0) {
+                        (Some("align_right"), true) => {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    draw_label(ui);
-                                },
+                                |ui| draw_label(ui),
                             );
                         }
-                        Some("align_center") => {
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                                draw_label(ui);
-                            });
+                        (Some("align_center"), true) => {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(col_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| draw_label(ui),
+                            );
                         }
                         _ => draw_label(ui),
                     }
@@ -6079,6 +6087,14 @@ impl Dialog {
                                     step += 1;
                                 }
                                 if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                    step -= 1;
+                                }
+                            }
+                            if response.hovered() {
+                                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                                if scroll_y > 0.0 {
+                                    step += 1;
+                                } else if scroll_y < 0.0 {
                                     step -= 1;
                                 }
                             }
@@ -8088,5 +8104,82 @@ mod dialog_tests {
         assert_eq!(popup["*7th ability*"], json!(false));
         assert_eq!(popup["Honor"], json!(true));
         assert_eq!(popup["Sanity"], json!(false));
+    }
+
+    #[test]
+    fn centered_column_headers_do_not_push_sibling_columns_offscreen() {
+        let mut dialog = Dialog::from_request(
+            &json!({
+                "description": {
+                    "name": "SOURCE SELECTION DIALOG",
+                    "elements": [{
+                        "type": "cluster",
+                        "name": "The Sourcebooks",
+                        "elements": [{
+                            "type": "view",
+                            "align_children": "align_row",
+                            "elements": [
+                                {
+                                    "type": "view",
+                                    "elements": [
+                                        { "type": "static_text", "name": "Excluded from the automation", "alignment": "align_center" },
+                                        { "type": "hier_list_box", "item_id": "ExcL", "width": 250, "height": 200 }
+                                    ]
+                                },
+                                {
+                                    "type": "view",
+                                    "elements": [
+                                        { "type": "button", "item_id": "bInc", "name": "Include >>" },
+                                        { "type": "button", "item_id": "bExc", "name": "<< Exclude" }
+                                    ]
+                                },
+                                {
+                                    "type": "view",
+                                    "elements": [
+                                        { "type": "static_text", "name": "Included in the automation", "alignment": "align_center" },
+                                        { "type": "hier_list_box", "item_id": "IncL", "width": 250, "height": 200 }
+                                    ]
+                                }
+                            ]
+                        }]
+                    }, {
+                        "type": "ok_cancel",
+                        "ok_name": "Apply"
+                    }]
+                },
+                "values": {
+                    "ExcL": { "Legacy": { "Book A": -1 } },
+                    "IncL": { "Core": { "PHB": 1 } }
+                },
+                "enabled": {},
+                "visible": {},
+                "red": {}
+            }),
+            ThemeMode::Dark,
+        );
+        let ctx = egui::Context::default();
+        let desc = dialog.description.clone();
+        let mut content_max_x = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.scope(|ui| {
+                        let _ = dialog.element(ui, &desc);
+                    });
+                    content_max_x = resp.response.rect.right();
+                });
+            },
+        );
+        assert!(
+            content_max_x <= 960.0,
+            "multi-column dialog with centered headers must fit within 960px (got {content_max_x})"
+        );
     }
 }
