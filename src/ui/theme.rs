@@ -534,6 +534,25 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Ok,
+    Warn,
+    Error,
+}
+
+/// KDE HIG colorblind-safe status indicator: pairs distinct iconography (✓ / ● / ⚠)
+/// with semantic color so state is never conveyed by color alone.
+pub fn status_indicator(ui: &mut egui::Ui, p: &Palette, kind: StatusKind) {
+    let (glyph, color, tip) = match kind {
+        StatusKind::Ok => ("✓", p.ok, "Ready"),
+        StatusKind::Warn => ("●", p.warn, "Unsaved changes"),
+        StatusKind::Error => ("⚠", p.err, "Error"),
+    };
+    ui.label(egui::RichText::new(glyph).small().strong().color(color))
+        .on_hover_text(tip);
+}
+
 pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.5, color);
@@ -553,6 +572,32 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         });
 }
 
+/// Draw a high-contrast 2px outer focus ring when a control has keyboard focus
+/// (KDE HIG: active keyboard focus must be unmistakably distinct from selected/resting state).
+pub fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, p: &Palette) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            CornerRadius::same(units::CORNER_RADIUS + 2),
+            Stroke::new(2.0_f32, p.text_primary),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Breeze-styled selectable toggle button whose keyboard focus ring stays distinct
+/// even when `selected` is true.
+pub fn selectable_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let resp = ui.selectable_label(selected, label);
+    paint_focus_ring(ui, &resp, p);
+    resp
+}
+
 /// Breeze-styled primary action button (`#1e5774` + `#3daee9` outline in Breeze Dark,
 /// `#2473a8` + `#ffffff` in Breeze Light for AA/AAA contrast).
 pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
@@ -562,16 +607,20 @@ pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Respo
             .stroke(Stroke::new(1.0_f32, p.accent))
             .corner_radius(CornerRadius::same(units::CORNER_RADIUS)),
     );
-    if resp.has_focus() {
-        // High-contrast outer focus ring so keyboard Tab focus on primary
-        // accent buttons is unmistakable against their resting accent stroke.
-        ui.painter().rect_stroke(
-            resp.rect.expand(2.0),
-            CornerRadius::same(units::CORNER_RADIUS + 2),
-            Stroke::new(2.0_f32, p.text_primary),
-            egui::StrokeKind::Outside,
-        );
-    }
+    paint_focus_ring(ui, &resp, p);
+    resp
+}
+
+/// Breeze-styled destructive action button (KDE HIG: red is reserved for destructive actions
+/// such as Discard / Close without saving).
+pub fn destructive_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    let resp = ui.add(
+        egui::Button::new(egui::RichText::new(label).strong().color(p.text_primary))
+            .fill(p.err_bg)
+            .stroke(Stroke::new(1.0_f32, p.err))
+            .corner_radius(CornerRadius::same(units::CORNER_RADIUS)),
+    );
+    paint_focus_ring(ui, &resp, p);
     resp
 }
 

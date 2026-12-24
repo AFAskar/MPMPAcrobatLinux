@@ -1284,7 +1284,7 @@ fn field_search(ui: &mut egui::Ui, filter: &mut String, search: bool) {
             response.request_focus();
             response.scroll_to_me(None);
         }
-        if !filter.is_empty() && ui.small_button("×").clicked() {
+        if !filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
             filter.clear();
         }
     });
@@ -1297,7 +1297,15 @@ fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Opti
             let open = child["open"] == true;
             ui.horizontal(|ui| {
                 if child["children"].as_array().is_some_and(|c| !c.is_empty()) {
-                    if ui.small_button(if open { "−" } else { "+" }).clicked() {
+                    if ui
+                        .small_button(if open { "−" } else { "+" })
+                        .on_hover_text(if open {
+                            "Collapse bookmark section"
+                        } else {
+                            "Expand bookmark section"
+                        })
+                        .clicked()
+                    {
                         *action = Some(format!("{path}.open=!{path}.open"));
                     }
                 } else {
@@ -2859,16 +2867,14 @@ impl Reader {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::units::MEDIUM_SPACING;
                     ui.spacing_mut().button_padding.x = theme::units::LARGE_SPACING;
-                    if ui
-                        .selectable_label(self.sidebar_open, "Sidebar")
+                    if theme::selectable_button(ui, p, self.sidebar_open, "Sidebar")
                         .on_hover_text("Toggle sidebar (Ctrl+B)")
                         .clicked()
                     {
                         self.sidebar_open = !self.sidebar_open;
                     }
                     let tools_visible = self.layout.tools_bar_position != ToolsBarPosition::Hidden;
-                    if ui
-                        .selectable_label(tools_visible, "MPMB Tools")
+                    if theme::selectable_button(ui, p, tools_visible, "MPMB Tools")
                         .on_hover_text("Toggle MPMB Tools bar (dockable or popout)")
                         .clicked()
                     {
@@ -2879,10 +2885,13 @@ impl Reader {
                         };
                         self.update_layout(|l| l.tools_bar_position = next);
                     }
-                    ui.selectable_value(&mut self.combat_open, false, "Sheet")
-                        .on_hover_text("Return to the PDF sheet (Ctrl+D)");
-                    if ui
-                        .selectable_label(self.combat_open, "Combat")
+                    if theme::selectable_button(ui, p, !self.combat_open, "Sheet")
+                        .on_hover_text("Return to the PDF sheet (Ctrl+D)")
+                        .clicked()
+                    {
+                        self.combat_open = false;
+                    }
+                    if theme::selectable_button(ui, p, self.combat_open, "Combat")
                         .on_hover_text("Open combat dashboard (Ctrl+D)")
                         .clicked()
                     {
@@ -3981,14 +3990,14 @@ impl Reader {
             .show(ctx, |ui| {
                 ui.visuals_mut().button_frame = false;
                 ui.horizontal(|ui| {
-                    let dot_color = if self.status_is_error {
-                        p.err
+                    let status_kind = if self.status_is_error {
+                        theme::StatusKind::Error
                     } else if self.unsaved || self.editor.dirty {
-                        p.warn
+                        theme::StatusKind::Warn
                     } else {
-                        p.ok
+                        theme::StatusKind::Ok
                     };
-                    theme::status_dot(ui, dot_color);
+                    theme::status_indicator(ui, p, status_kind);
                     let status_text = if self.status_is_error {
                         self.status.as_str()
                     } else if !self.dialog_stack.is_empty() {
@@ -4256,7 +4265,7 @@ impl eframe::App for Reader {
                 if !busy && !self.rt.is_available() {
                     ui.heading("Close without saving?");
                     ui.label("The document worker stopped. Unsaved changes will be lost.");
-                    if ui.button("Close without saving").clicked() {
+                    if theme::destructive_button(ui, &palette, "Close without saving").clicked() {
                         if let Some(next_pdf) = self.pending_open_path.take() {
                             discard_and_open = Some(next_pdf);
                         } else {
@@ -4303,7 +4312,7 @@ impl eframe::App for Reader {
                         if theme::accent_button(ui, &palette, primary_label).clicked() {
                             submit = true;
                         }
-                        if ui.button("Discard changes").clicked() {
+                        if theme::destructive_button(ui, &palette, "Discard changes").clicked() {
                             if let Some(next_pdf) = self.pending_open_path.take() {
                                 discard_and_open = Some(next_pdf);
                             } else {
@@ -5181,11 +5190,19 @@ impl Dialog {
                                 .as_str()
                                 .and_then(|s| s.trim().parse::<i64>().ok())
                                 .unwrap_or(0);
-                            if ui.small_button("−").clicked() {
+                            if ui
+                                .small_button("−")
+                                .on_hover_text("Decrease value")
+                                .clicked()
+                            {
                                 *value = json!(current.saturating_sub(1).to_string());
                                 reply = Some(json!({"event":id}));
                             }
-                            if ui.small_button("+").clicked() {
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Increase value")
+                                .clicked()
+                            {
                                 *value = json!(current.saturating_add(1).to_string());
                                 reply = Some(json!({"event":id}));
                             }
