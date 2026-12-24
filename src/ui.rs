@@ -422,7 +422,6 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         pending_open_path: None,
         zoom: ZoomState::default(),
         zoom_changed_at: None,
-        hovered_field: None,
         page_jump_buf: "1".into(),
         save_modal_open: false,
         save_modal_focus: false,
@@ -1345,7 +1344,6 @@ struct Reader {
     pending_open_path: Option<PathBuf>,
     zoom: ZoomState,
     zoom_changed_at: Option<Instant>,
-    hovered_field: Option<(String, String)>,
     page_jump_buf: String,
     save_modal_open: bool,
     save_modal_focus: bool,
@@ -1941,7 +1939,9 @@ impl Reader {
     }
 
     fn result_with_selection(&mut self, mut r: Result<()>, selection: Option<&str>) {
+        let mut rev_changed = false;
         if r.is_ok() {
+            let prev_rev = self.render_revision;
             let (next_rev, next_js_dirty) =
                 self.rt.call(query_runtime_state).unwrap_or((None, None));
             sync_runtime_dirty(
@@ -1951,9 +1951,12 @@ impl Reader {
                 next_js_dirty,
                 &mut self.unsaved,
             );
-            self.cache.invalidate_all();
-            self.cached_metadata_rev = None;
+            rev_changed = self.render_revision != prev_rev;
             self.cached_runtime_highlight = None;
+            if rev_changed {
+                self.cache.invalidate_all();
+                self.cached_metadata_rev = None;
+            }
             if let Some(name) = selection {
                 r = load_editor(&self.rt, name).map(|editor| self.editor = editor);
             } else if !self.editor.dirty {
@@ -1965,7 +1968,9 @@ impl Reader {
             Ok(_) => "Completed".into(),
             Err(e) => format!("{e:#}"),
         };
-        self.page_textures.clear();
+        if rev_changed {
+            self.page_textures.clear();
+        }
     }
 
     fn go_to_page(&mut self, target: i32, page_count: i32) {
@@ -4094,14 +4099,6 @@ impl Reader {
                         ui.label(egui::RichText::new(&self.editor.name).strong());
                         if self.editor.readonly {
                             theme::badge(ui, "Read-only", p.warn, p.warn_bg);
-                        } else {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Tab / Shift+Tab: next/prev field · Esc: close",
-                                )
-                                .small()
-                                .color(p.text_muted),
-                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -4399,7 +4396,6 @@ impl Reader {
                 self.page_frame_tick = self.page_frame_tick.wrapping_add(1);
                 let tick = self.page_frame_tick;
 
-                self.hovered_field = None;
                 let mut projected_bytes: Option<Arc<Vec<u8>>> = None;
                 let mut most_visible_page = self.page.clamp(0, page_count - 1);
                 let mut best_overlap: f32 = 0.0;
@@ -4628,10 +4624,6 @@ impl Reader {
                                                         / response.rect.height()
                                                         * ph;
                                                 if let Some(hit) = page_widget_hit(&widgets, x, y) {
-                                                    let hname = hit["name"]
-                                                        .as_str()
-                                                        .unwrap_or("")
-                                                        .to_owned();
                                                     let htype = hit["type"]
                                                         .as_str()
                                                         .unwrap_or("field")
@@ -4665,14 +4657,6 @@ impl Reader {
                                                             egui::CursorIcon::PointingHand
                                                         });
                                                     }
-                                                    self.hovered_field = Some((
-                                                        hname,
-                                                        if hro {
-                                                            format!("{htype}, read-only")
-                                                        } else {
-                                                            htype
-                                                        },
-                                                    ));
                                                 }
                                             }
                                         }
@@ -4810,41 +4794,38 @@ impl Reader {
             .show(ctx, |ui| {
                 ui.visuals_mut().button_frame = false;
                 ui.horizontal(|ui| {
-                    let status_kind = if self.status_is_error {
-                        theme::StatusKind::Error
-                    } else if self.unsaved || self.editor.dirty {
-                        theme::StatusKind::Warn
-                    } else {
-                        theme::StatusKind::Ok
-                    };
-                    theme::status_indicator(ui, p, status_kind);
                     let status_text = if self.status_is_error {
-                        self.status.as_str()
+                        Some((Some(theme::StatusKind::Error), self.status.as_str()))
                     } else if !self.dialog_stack.is_empty() {
-                        "Dialog open — complete or close the dialog to continue"
-                    } else if self.rt.is_busy() {
-                        "Working…"
-                    } else {
-                        self.status.as_str()
-                    };
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(status_text).small().color(
-                            if self.status_is_error {
-                                p.err
-                            } else {
-                                p.text_secondary
-                            },
+                        Some((
+                            None,
+                            "Dialog open — complete or close the dialog to continue",
                         ))
-                        .truncate(),
-                    )
-                    .on_hover_text(status_text);
-                    if let Some((name, kind)) = &self.hovered_field {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!("Field: {name} ({kind})"))
-                                .small()
-                                .color(p.accent),
-                        );
+                    } else if self.rt.is_busy() {
+                        Some((None, "Working…"))
+                    } else if !self.status.is_empty()
+                        && self.status != "Ready"
+                        && self.status != "Completed"
+                    {
+                        Some((Some(theme::StatusKind::Ok), self.status.as_str()))
+                    } else {
+                        None
+                    };
+                    if let Some((kind, text)) = status_text {
+                        if let Some(kind) = kind {
+                            theme::status_indicator(ui, p, kind);
+                        }
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).small().color(
+                                if self.status_is_error {
+                                    p.err
+                                } else {
+                                    p.text_secondary
+                                },
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(text);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;

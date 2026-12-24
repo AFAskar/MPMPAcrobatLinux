@@ -537,16 +537,14 @@ pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusKind {
     Ok,
-    Warn,
     Error,
 }
 
-/// KDE HIG colorblind-safe status indicator: pairs distinct iconography (✓ / ● / ⚠)
+/// KDE HIG colorblind-safe status indicator: pairs distinct iconography (✓ / ⚠)
 /// with semantic color so state is never conveyed by color alone.
 pub fn status_indicator(ui: &mut egui::Ui, p: &Palette, kind: StatusKind) {
     let (glyph, color, tip) = match kind {
         StatusKind::Ok => ("✓", p.ok, "Ready"),
-        StatusKind::Warn => ("●", p.warn, "Unsaved changes"),
         StatusKind::Error => ("⚠", p.err, "Error"),
     };
     ui.label(egui::RichText::new(glyph).small().strong().color(color))
