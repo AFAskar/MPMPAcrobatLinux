@@ -178,13 +178,25 @@ pub fn main() -> Result<()> {
         }
         opened
     } else {
-        match run_launcher_window()? {
-            Some((opened, mode)) => {
-                reader_theme = mode;
+        // Open the most recent sheet automatically when available; only show the
+        // first-run launcher when there are no valid previous sheets.
+        let auto_opened = load_recent_files().into_iter().find_map(|recent| {
+            Pdf::open(&recent).ok().map(|opened| {
                 set_active_theme(reader_theme);
-                opened
+                Arc::new(opened)
+            })
+        });
+        if let Some(opened) = auto_opened {
+            opened
+        } else {
+            match run_launcher_window()? {
+                Some((opened, mode)) => {
+                    reader_theme = mode;
+                    set_active_theme(reader_theme);
+                    opened
+                }
+                None => return Ok(()),
             }
-            None => return Ok(()),
         }
     };
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -403,7 +415,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         menu_bar_open: false,
         alt_was_down: false,
         alt_other_key: false,
-        open_menu_request: None,
+        menu_nav: MenuNav::default(),
         cached_menu_items: None,
         cached_runtime_highlight: None,
         recent_files: load_recent_files(),
@@ -729,7 +741,6 @@ type LauncherSelection = Arc<Mutex<Option<(Arc<Pdf>, ThemeMode)>>>;
 
 struct Launcher {
     chosen: LauncherSelection,
-    path_buf: String,
     status: String,
     status_is_error: bool,
     theme_mode: ThemeMode,
@@ -766,6 +777,46 @@ impl Launcher {
 
     fn draw_launcher(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        if !self.recent_files.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Recent sheets")
+                        .small()
+                        .strong()
+                        .color(p.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Clear").small()).frame(false))
+                        .clicked()
+                    {
+                        clear_recent_files();
+                        self.recent_files.clear();
+                    }
+                });
+            });
+            let mut chosen_recent = None;
+            for recent in &self.recent_files {
+                let label = recent
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| recent.to_string_lossy().into_owned());
+                if ui
+                    .add(egui::Button::selectable(false, label).truncate())
+                    .on_hover_text(recent.to_string_lossy().as_ref())
+                    .clicked()
+                {
+                    chosen_recent = Some(recent.clone());
+                }
+            }
+            if let Some(recent) = chosen_recent {
+                if self.open_candidate(&ctx, recent, "Recent file not found") {
+                    return;
+                }
+            }
+            ui.add_space(theme::units::LARGE_SPACING);
+        }
+
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let hint = if hovering {
             "Drop to open"
@@ -805,51 +856,26 @@ impl Launcher {
                 false,
             ) {
                 Ok(Some(path)) => {
-                    self.path_buf = path.to_string_lossy().into_owned();
                     if self.open_candidate(&ctx, path, "Selected path is not a readable file") {
                         return;
                     }
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.status =
-                        format!("File picker unavailable ({e:#}). Drop a PDF or paste its path.");
+                    self.status = format!("File picker unavailable ({e:#}). Drop a PDF here.");
                     self.status_is_error = true;
                 }
             }
         }
-        ui.add_space(8.);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.path_buf)
-                    .desired_width(ui.available_width() - 72.)
-                    .hint_text("Or paste a local PDF path"),
-            );
-            if resp.changed() && self.status_is_error {
-                self.status.clear();
-                self.status_is_error = false;
-            }
-            let enter = resp.lost_focus()
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            if ui.button("Open").clicked() || enter {
-                let trimmed = self.path_buf.trim().to_owned();
-                if trimmed.is_empty() {
-                    self.status = "Enter or browse to a local PDF file path.".into();
-                    self.status_is_error = true;
-                } else {
-                    self.open_candidate(&ctx, PathBuf::from(trimmed), "File not found");
-                }
-            }
-        });
         if !self.status.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(theme::units::LARGE_SPACING);
             egui::Frame::new()
                 .fill(if self.status_is_error {
                     p.err_bg
                 } else {
                     p.accent_soft
                 })
-                .corner_radius(egui::CornerRadius::same(4))
+                .corner_radius(egui::CornerRadius::same(theme::units::CORNER_RADIUS))
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.label(
@@ -861,47 +887,7 @@ impl Launcher {
                     );
                 });
         }
-        if !self.recent_files.is_empty() {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Recent sheets")
-                        .small()
-                        .strong()
-                        .color(p.text_secondary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("Clear").small()).frame(false))
-                        .clicked()
-                    {
-                        clear_recent_files();
-                        self.recent_files.clear();
-                    }
-                });
-            });
-            let mut chosen_recent = None;
-            for recent in &self.recent_files {
-                let label = recent
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| recent.to_string_lossy().into_owned());
-                if ui
-                    .add(egui::Button::selectable(false, label).truncate())
-                    .on_hover_text(recent.to_string_lossy().as_ref())
-                    .clicked()
-                {
-                    chosen_recent = Some(recent.clone());
-                }
-            }
-            if let Some(recent) = chosen_recent {
-                self.path_buf = recent.to_string_lossy().into_owned();
-                if self.open_candidate(&ctx, recent, "Recent file not found") {
-                    return;
-                }
-            }
-        }
-        ui.add_space(6.0);
+        ui.add_space(theme::units::MEDIUM_SPACING);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
@@ -935,7 +921,6 @@ impl eframe::App for Launcher {
         let dropped: Option<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(path) = dropped {
-            self.path_buf = path.to_string_lossy().into_owned();
             if self.open_candidate(ctx, path, "Dropped path is not a readable file") {
                 return;
             }
@@ -955,7 +940,6 @@ fn run_launcher_window() -> Result<Option<(Arc<Pdf>, ThemeMode)>> {
     let chosen = Arc::new(Mutex::new(None));
     let app = Launcher {
         chosen: Arc::clone(&chosen),
-        path_buf: String::new(),
         status: String::new(),
         status_is_error: false,
         theme_mode: ThemeMode::from_env(),
@@ -1204,6 +1188,97 @@ struct CachedPageTexture {
     last_used: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopMenu {
+    File,
+    View,
+    Sheets,
+}
+
+impl TopMenu {
+    fn next(self) -> Self {
+        match self {
+            Self::File => Self::View,
+            Self::View => Self::Sheets,
+            Self::Sheets => Self::File,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::File => Self::Sheets,
+            Self::View => Self::File,
+            Self::Sheets => Self::View,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MenuNav {
+    active: Option<TopMenu>,
+    index: usize,
+    sub_focused: bool,
+    sub_index: usize,
+}
+
+impl MenuNav {
+    fn open(&mut self, menu: TopMenu) {
+        self.active = Some(menu);
+        self.index = 0;
+        self.sub_focused = false;
+        self.sub_index = 0;
+    }
+
+    fn close(&mut self) {
+        self.active = None;
+        self.index = 0;
+        self.sub_focused = false;
+        self.sub_index = 0;
+    }
+
+    fn step_down(&mut self, item_count: usize, sub_count: usize) {
+        if self.sub_focused {
+            if sub_count > 0 {
+                self.sub_index = (self.sub_index + 1) % sub_count;
+            }
+        } else if item_count > 0 {
+            self.index = (self.index + 1) % item_count;
+            self.sub_index = 0;
+        }
+    }
+
+    fn step_up(&mut self, item_count: usize, sub_count: usize) {
+        if self.sub_focused {
+            if sub_count > 0 {
+                self.sub_index = (self.sub_index + sub_count - 1) % sub_count;
+            }
+        } else if item_count > 0 {
+            self.index = (self.index + item_count - 1) % item_count;
+            self.sub_index = 0;
+        }
+    }
+
+    fn step_right(&mut self, sub_count: usize) {
+        if self.sub_focused {
+            return;
+        }
+        if sub_count > 0 {
+            self.sub_focused = true;
+            self.sub_index = 0;
+        } else if let Some(top) = self.active {
+            self.open(top.next());
+        }
+    }
+
+    fn step_left(&mut self) {
+        if self.sub_focused {
+            self.sub_focused = false;
+        } else if let Some(top) = self.active {
+            self.open(top.prev());
+        }
+    }
+}
+
 struct Reader {
     doc_title: String,
     menu_images: BTreeMap<String, egui::TextureHandle>,
@@ -1221,7 +1296,7 @@ struct Reader {
     menu_bar_open: bool,
     alt_was_down: bool,
     alt_other_key: bool,
-    open_menu_request: Option<&'static str>,
+    menu_nav: MenuNav,
     cached_menu_items: Option<(u64, Vec<Value>)>,
     cached_runtime_highlight: Option<(u64, Option<egui::Color32>)>,
     recent_files: Vec<PathBuf>,
@@ -2329,24 +2404,30 @@ impl Reader {
             }
         } else if self.alt_was_down && !self.alt_other_key && !typing {
             self.menu_bar_open = !self.menu_bar_open;
+            if self.menu_bar_open {
+                self.menu_nav.open(TopMenu::File);
+            } else {
+                self.menu_nav.close();
+            }
         }
         self.alt_was_down = alt_down;
 
         if !typing {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F)) {
                 self.menu_bar_open = true;
-                self.open_menu_request = Some("File");
+                self.menu_nav.open(TopMenu::File);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::V)) {
                 self.menu_bar_open = true;
-                self.open_menu_request = Some("View");
+                self.menu_nav.open(TopMenu::View);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::S)) {
                 self.menu_bar_open = true;
-                self.open_menu_request = Some("Sheets");
+                self.menu_nav.open(TopMenu::Sheets);
             } else if self.menu_bar_open
-                && !egui::Popup::is_any_open(ctx)
+                && self.menu_nav.active.is_none()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 self.menu_bar_open = false;
+                self.menu_nav.close();
             }
         }
 
@@ -2455,199 +2536,425 @@ impl Reader {
         }
         let menu_frame = egui::Frame::new()
             .fill(p.panel_bg)
-            .inner_margin(egui::Margin::symmetric(10, 3))
+            .inner_margin(egui::Margin::symmetric(
+                theme::units::LARGE_SPACING as i8,
+                theme::units::SMALL_SPACING as i8,
+            ))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
-        let mut open_recent_target: Option<PathBuf> = None;
-        let mut trigger_browse_open = false;
-        let mut trigger_close = false;
+
+        #[derive(Clone)]
+        enum MenuAction {
+            BrowseOpen,
+            OpenRecentSubmenu,
+            OpenRecentFile(PathBuf),
+            ClearRecent,
+            SaveCopy,
+            CloseWindow,
+            ToggleSidebar,
+            ToggleToolsBar,
+            ToggleCombat,
+            LayoutSubmenu,
+            SetSidebar(SidebarPosition),
+            SetToolsBar(ToolsBarPosition),
+            SetToolbar(ToolbarPosition),
+            ResetLayout,
+            ZoomIn,
+            ZoomOut,
+            Zoom100,
+            ZoomFit,
+            ToggleTheme,
+            SheetCommand(&'static str),
+            ImportScript,
+            Recalculate,
+            ShowConsole,
+            Disabled,
+        }
+
+        struct MenuEntry {
+            label: String,
+            shortcut: &'static str,
+            checked: Option<bool>,
+            has_submenu: bool,
+            separator_before: bool,
+            hover_path: Option<String>,
+            action: MenuAction,
+        }
+
+        let theme_label = match self.theme_mode {
+            ThemeMode::Dark => "Switch to Light Mode",
+            ThemeMode::Light => "Switch to Dark Mode",
+        };
+        let tools_visible = self.layout.tools_bar_position != ToolsBarPosition::Hidden;
+
+        let entries_for = |menu: TopMenu| -> Vec<MenuEntry> {
+            match menu {
+                TopMenu::File => vec![
+                    MenuEntry {
+                        label: "Open PDF…".into(),
+                        shortcut: "Ctrl+O",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::BrowseOpen,
+                    },
+                    MenuEntry {
+                        label: "Open Recent".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: true,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::OpenRecentSubmenu,
+                    },
+                    MenuEntry {
+                        label: "Save Copy…".into(),
+                        shortcut: "Ctrl+S",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::SaveCopy,
+                    },
+                    MenuEntry {
+                        label: "Close".into(),
+                        shortcut: "Ctrl+Q",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::CloseWindow,
+                    },
+                ],
+                TopMenu::View => vec![
+                    MenuEntry {
+                        label: "Sidebar".into(),
+                        shortcut: "Ctrl+B",
+                        checked: Some(self.sidebar_open),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ToggleSidebar,
+                    },
+                    MenuEntry {
+                        label: "MPMB Tools Bar".into(),
+                        shortcut: "",
+                        checked: Some(tools_visible),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ToggleToolsBar,
+                    },
+                    MenuEntry {
+                        label: "Combat Dashboard".into(),
+                        shortcut: "Ctrl+D",
+                        checked: Some(self.combat_open),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ToggleCombat,
+                    },
+                    MenuEntry {
+                        label: "Customize Layout".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: true,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::LayoutSubmenu,
+                    },
+                    MenuEntry {
+                        label: "Zoom In".into(),
+                        shortcut: "Ctrl+=",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::ZoomIn,
+                    },
+                    MenuEntry {
+                        label: "Zoom Out".into(),
+                        shortcut: "Ctrl+-",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ZoomOut,
+                    },
+                    MenuEntry {
+                        label: "Zoom 100%".into(),
+                        shortcut: "Ctrl+1",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::Zoom100,
+                    },
+                    MenuEntry {
+                        label: "Fit Page".into(),
+                        shortcut: "Ctrl+0",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ZoomFit,
+                    },
+                    MenuEntry {
+                        label: theme_label.into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::ToggleTheme,
+                    },
+                ],
+                TopMenu::Sheets => vec![
+                    MenuEntry {
+                        label: "Add Companion Page".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SheetCommand("DoTemplate('AScomp','Add',null,true)"),
+                    },
+                    MenuEntry {
+                        label: "Add Wild-Shape Page".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SheetCommand("DoTemplate('WSfront','Add',null,true)"),
+                    },
+                    MenuEntry {
+                        label: "Generate Spell Sheet…".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SheetCommand("GenerateSpellSheet()"),
+                    },
+                    MenuEntry {
+                        label: "Import User Script…".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::ImportScript,
+                    },
+                    MenuEntry {
+                        label: "Recalculate Sheet".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::Recalculate,
+                    },
+                    MenuEntry {
+                        label: "JavaScript Console".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::ShowConsole,
+                    },
+                ],
+            }
+        };
+
+        let submenu_for = |action: &MenuAction| -> Vec<MenuEntry> {
+            match action {
+                MenuAction::OpenRecentSubmenu => {
+                    if self.recent_files.is_empty() {
+                        vec![MenuEntry {
+                            label: "No recent sheets".into(),
+                            shortcut: "",
+                            checked: None,
+                            has_submenu: false,
+                            separator_before: false,
+                            hover_path: None,
+                            action: MenuAction::Disabled,
+                        }]
+                    } else {
+                        let mut out: Vec<MenuEntry> = self
+                            .recent_files
+                            .iter()
+                            .map(|recent| {
+                                let label = recent
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| recent.to_string_lossy().into_owned());
+                                MenuEntry {
+                                    label,
+                                    shortcut: "",
+                                    checked: None,
+                                    has_submenu: false,
+                                    separator_before: false,
+                                    hover_path: Some(recent.to_string_lossy().into_owned()),
+                                    action: MenuAction::OpenRecentFile(recent.clone()),
+                                }
+                            })
+                            .collect();
+                        out.push(MenuEntry {
+                            label: "Clear Recent".into(),
+                            shortcut: "",
+                            checked: None,
+                            has_submenu: false,
+                            separator_before: true,
+                            hover_path: None,
+                            action: MenuAction::ClearRecent,
+                        });
+                        out
+                    }
+                }
+                MenuAction::LayoutSubmenu => vec![
+                    MenuEntry {
+                        label: "Sidebar: Left".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.sidebar_position == SidebarPosition::Left),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetSidebar(SidebarPosition::Left),
+                    },
+                    MenuEntry {
+                        label: "Sidebar: Right".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.sidebar_position == SidebarPosition::Right),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetSidebar(SidebarPosition::Right),
+                    },
+                    MenuEntry {
+                        label: "Sidebar: Top".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.sidebar_position == SidebarPosition::Top),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetSidebar(SidebarPosition::Top),
+                    },
+                    MenuEntry {
+                        label: "Sidebar: Bottom".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.sidebar_position == SidebarPosition::Bottom),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetSidebar(SidebarPosition::Bottom),
+                    },
+                    MenuEntry {
+                        label: "MPMB Tools: Top".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.tools_bar_position == ToolsBarPosition::Top),
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::SetToolsBar(ToolsBarPosition::Top),
+                    },
+                    MenuEntry {
+                        label: "MPMB Tools: Bottom".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.tools_bar_position == ToolsBarPosition::Bottom),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetToolsBar(ToolsBarPosition::Bottom),
+                    },
+                    MenuEntry {
+                        label: "MPMB Tools: Popout".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.tools_bar_position == ToolsBarPosition::Popout),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetToolsBar(ToolsBarPosition::Popout),
+                    },
+                    MenuEntry {
+                        label: "MPMB Tools: Hidden".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.tools_bar_position == ToolsBarPosition::Hidden),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetToolsBar(ToolsBarPosition::Hidden),
+                    },
+                    MenuEntry {
+                        label: "Toolbar: Top".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.toolbar_position == ToolbarPosition::Top),
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::SetToolbar(ToolbarPosition::Top),
+                    },
+                    MenuEntry {
+                        label: "Toolbar: Bottom".into(),
+                        shortcut: "",
+                        checked: Some(self.layout.toolbar_position == ToolbarPosition::Bottom),
+                        has_submenu: false,
+                        separator_before: false,
+                        hover_path: None,
+                        action: MenuAction::SetToolbar(ToolbarPosition::Bottom),
+                    },
+                    MenuEntry {
+                        label: "Reset Layout to Defaults".into(),
+                        shortcut: "",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::ResetLayout,
+                    },
+                ],
+                _ => Vec::new(),
+            }
+        };
+
         let mut hide_menu = false;
-        let requested_menu = self.open_menu_request.take();
-        egui::TopBottomPanel::top("menu-bar")
+        let mut chosen_action: Option<MenuAction> = None;
+        let mut top_rects: [(TopMenu, egui::Rect); 3] = [
+            (TopMenu::File, egui::Rect::NOTHING),
+            (TopMenu::View, egui::Rect::NOTHING),
+            (TopMenu::Sheets, egui::Rect::NOTHING),
+        ];
+
+        // Top menu bar strip (File | View | Sheets)
+        let bar_resp = egui::TopBottomPanel::top("menu-bar")
             .frame(menu_frame)
             .show(ctx, |ui| {
+                ui.visuals_mut().button_frame = false;
                 ui.add_enabled_ui(!busy, |ui| {
-                    egui::MenuBar::new().ui(ui, |ui| {
-                        let file_resp = ui.menu_button("File", |ui| {
-                            if ui.button("Open PDF…    Ctrl+O").clicked() {
-                                trigger_browse_open = true;
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            ui.menu_button("Open Recent", |ui| {
-                                if self.recent_files.is_empty() {
-                                    ui.add_enabled(false, egui::Button::new("No recent sheets"));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::units::MEDIUM_SPACING;
+                        for (slot, (menu, title)) in [
+                            (TopMenu::File, "File"),
+                            (TopMenu::View, "View"),
+                            (TopMenu::Sheets, "Sheets"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let is_open = self.menu_nav.active == Some(menu);
+                            let resp = ui.selectable_label(is_open, title);
+                            top_rects[slot] = (menu, resp.rect);
+                            if resp.clicked() {
+                                if is_open {
+                                    self.menu_nav.close();
                                 } else {
-                                    for recent in &self.recent_files {
-                                        let label = recent
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| {
-                                                recent.to_string_lossy().into_owned()
-                                            });
-                                        if ui
-                                            .button(label)
-                                            .on_hover_text(recent.to_string_lossy().as_ref())
-                                            .clicked()
-                                        {
-                                            open_recent_target = Some(recent.clone());
-                                            hide_menu = true;
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("Clear Recent").clicked() {
-                                        clear_recent_files();
-                                        self.recent_files.clear();
-                                        hide_menu = true;
-                                        ui.close();
-                                    }
+                                    self.menu_nav.open(menu);
                                 }
-                            });
-                            ui.separator();
-                            if ui.button("Save Copy…    Ctrl+S").clicked() {
-                                self.open_save_modal();
-                                hide_menu = true;
-                                ui.close();
+                            } else if resp.hovered() && self.menu_nav.active.is_some() && !is_open {
+                                self.menu_nav.open(menu);
                             }
-                            ui.separator();
-                            if ui.button("Close    Ctrl+Q").clicked() {
-                                trigger_close = true;
-                                hide_menu = true;
-                                ui.close();
-                            }
-                        });
-                        if requested_menu == Some("File") {
-                            file_resp.response.request_focus();
-                            egui::Popup::open_id(ctx, file_resp.response.id.with("menu"));
-                        }
-
-                        let view_resp = ui.menu_button("View", |ui| {
-                            if ui
-                                .selectable_label(self.sidebar_open, "Sidebar    Ctrl+B")
-                                .clicked()
-                            {
-                                self.sidebar_open = !self.sidebar_open;
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.layout.tools_bar_position != ToolsBarPosition::Hidden,
-                                    "MPMB Tools Bar",
-                                )
-                                .clicked()
-                            {
-                                let next =
-                                    if self.layout.tools_bar_position == ToolsBarPosition::Hidden {
-                                        ToolsBarPosition::Top
-                                    } else {
-                                        ToolsBarPosition::Hidden
-                                    };
-                                self.update_layout(|l| l.tools_bar_position = next);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(self.combat_open, "Combat Dashboard    Ctrl+D")
-                                .clicked()
-                            {
-                                self.combat_open = !self.combat_open;
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            ui.menu_button("Customize Layout", |ui| {
-                                self.draw_layout_menu_contents(ui);
-                            });
-                            ui.separator();
-                            if ui.button("Zoom In    Ctrl+=").clicked() {
-                                self.zoom.zoom_in();
-                                self.apply_zoom_immediately(ctx);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui.button("Zoom Out    Ctrl+-").clicked() {
-                                self.zoom.zoom_out();
-                                self.apply_zoom_immediately(ctx);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui.button("Zoom 100%    Ctrl+1").clicked() {
-                                self.zoom.set_100();
-                                self.apply_zoom_immediately(ctx);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui.button("Fit Page    Ctrl+0").clicked() {
-                                self.zoom.set_fit_width();
-                                self.apply_zoom_immediately(ctx);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            let theme_label = match self.theme_mode {
-                                ThemeMode::Dark => "Switch to Light Mode",
-                                ThemeMode::Light => "Switch to Dark Mode",
-                            };
-                            if ui.button(theme_label).clicked() {
-                                self.theme_mode = self.theme_mode.toggled();
-                                set_active_theme(self.theme_mode);
-                                hide_menu = true;
-                                ui.close();
-                            }
-                        });
-                        if requested_menu == Some("View") {
-                            view_resp.response.request_focus();
-                            egui::Popup::open_id(ctx, view_resp.response.id.with("menu"));
-                        }
-
-                        let sheets_resp = ui.menu_button("Sheets", |ui| {
-                            for (label, code) in [
-                                ("Add Companion Page", "DoTemplate('AScomp','Add',null,true)"),
-                                (
-                                    "Add Wild-Shape Page",
-                                    "DoTemplate('WSfront','Add',null,true)",
-                                ),
-                                ("Generate Spell Sheet…", "GenerateSpellSheet()"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.start_standard_action(move |rt| rt.command(code), false);
-                                    hide_menu = true;
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Import User Script…").clicked() {
-                                self.start_standard_action(
-                                    |rt| rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).map(|_| ()),
-                                    false,
-                                );
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui.button("Recalculate Sheet").clicked() {
-                                self.start_standard_action(
-                                    |rt| rt.eval("calculateNow()").map(|_| ()),
-                                    false,
-                                );
-                                hide_menu = true;
-                                ui.close();
-                            }
-                            if ui.button("JavaScript Console").clicked() {
-                                match self.rt.call(|rt| rt.eval("console.show()")) {
-                                    Ok(Ok(_)) => {}
-                                    Ok(Err(error)) | Err(error) => {
-                                        self.status = format!("Console failed: {error:#}");
-                                        self.status_is_error = true;
-                                    }
-                                }
-                                hide_menu = true;
-                                ui.close();
-                            }
-                        });
-                        if requested_menu == Some("Sheets") {
-                            sheets_resp.response.request_focus();
-                            egui::Popup::open_id(ctx, sheets_resp.response.id.with("menu"));
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2662,15 +2969,377 @@ impl Reader {
                     });
                 });
             });
+
+        // Keyboard navigation + floating Breeze dropdown & auto-expanded submenu
+        if let Some(active_top) = self.menu_nav.active {
+            let items = entries_for(active_top);
+            if self.menu_nav.index >= items.len() {
+                self.menu_nav.index = 0;
+            }
+            let sub_items = items
+                .get(self.menu_nav.index)
+                .map(|e| submenu_for(&e.action))
+                .unwrap_or_default();
+            let sub_navigable = sub_items
+                .iter()
+                .any(|e| !matches!(e.action, MenuAction::Disabled));
+            let sub_count = if sub_navigable { sub_items.len() } else { 0 };
+            if self.menu_nav.sub_focused && sub_count == 0 {
+                self.menu_nav.sub_focused = false;
+            }
+            if sub_count > 0 && self.menu_nav.sub_index >= sub_count {
+                self.menu_nav.sub_index = 0;
+            }
+
+            if !busy {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    self.menu_nav.step_down(items.len(), sub_count);
+                } else if ctx
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                {
+                    self.menu_nav.step_up(items.len(), sub_count);
+                } else if ctx
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                {
+                    self.menu_nav.step_right(sub_count);
+                } else if ctx
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+                {
+                    self.menu_nav.step_left();
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    if self.menu_nav.sub_focused {
+                        if let Some(sub) = sub_items.get(self.menu_nav.sub_index) {
+                            if !matches!(sub.action, MenuAction::Disabled) {
+                                chosen_action = Some(sub.action.clone());
+                            }
+                        }
+                    } else if let Some(entry) = items.get(self.menu_nav.index) {
+                        if entry.has_submenu {
+                            if sub_count > 0 {
+                                self.menu_nav.sub_focused = true;
+                                self.menu_nav.sub_index = 0;
+                            }
+                        } else {
+                            chosen_action = Some(entry.action.clone());
+                        }
+                    }
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    if self.menu_nav.sub_focused {
+                        self.menu_nav.sub_focused = false;
+                    } else {
+                        hide_menu = true;
+                    }
+                }
+            }
+
+            // Recompute after any menu switch via Left/Right
+            if let Some(active_top) = self.menu_nav.active {
+                let items = entries_for(active_top);
+                let sub_items = items
+                    .get(self.menu_nav.index)
+                    .map(|e| submenu_for(&e.action))
+                    .unwrap_or_default();
+                let anchor_rect = top_rects
+                    .iter()
+                    .find(|(m, _)| *m == active_top)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(bar_resp.response.rect);
+                let popup_frame = egui::Frame::new()
+                    .fill(p.panel_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.dialog_stroke))
+                    .corner_radius(egui::CornerRadius::same(theme::units::CORNER_RADIUS))
+                    .inner_margin(egui::Margin::same(theme::units::SMALL_SPACING as i8))
+                    .shadow(ctx.style().visuals.popup_shadow);
+
+                let mut sub_anchor: Option<egui::Pos2> = None;
+                let mut sub_rect = egui::Rect::NOTHING;
+
+                let draw_row = |ui: &mut egui::Ui,
+                                entry: &MenuEntry,
+                                selected: bool,
+                                focused: bool,
+                                min_w: f32|
+                 -> egui::Response {
+                    let enabled = !matches!(entry.action, MenuAction::Disabled);
+                    let row_h = 24.0;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(min_w, row_h),
+                        if enabled {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
+                    if selected && enabled {
+                        ui.painter().rect(
+                            rect,
+                            egui::CornerRadius::same(theme::units::CORNER_RADIUS),
+                            p.accent_soft,
+                            egui::Stroke::new(if focused { 2.0 } else { 1.0 }, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let text_color = if !enabled {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    };
+                    let prefix = match entry.checked {
+                        Some(true) => "✓ ",
+                        Some(false) => "   ",
+                        None => "",
+                    };
+                    let display = format!("{prefix}{}", entry.label);
+                    let galley = ui.painter().layout_no_wrap(
+                        display,
+                        egui::FontId::proportional(13.0),
+                        text_color,
+                    );
+                    let text_pos = egui::pos2(
+                        rect.left() + theme::units::LARGE_SPACING,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(text_pos, galley, text_color);
+
+                    let right_text = if entry.has_submenu {
+                        "▸"
+                    } else {
+                        entry.shortcut
+                    };
+                    if !right_text.is_empty() {
+                        let rg = ui.painter().layout_no_wrap(
+                            right_text.to_owned(),
+                            egui::FontId::proportional(11.5),
+                            p.text_secondary,
+                        );
+                        let rpos = egui::pos2(
+                            rect.right() - theme::units::LARGE_SPACING - rg.size().x,
+                            rect.center().y - rg.size().y * 0.5,
+                        );
+                        ui.painter().galley(rpos, rg, p.text_secondary);
+                    }
+                    if let Some(tip) = &entry.hover_path {
+                        resp.on_hover_text(tip)
+                    } else {
+                        resp
+                    }
+                };
+
+                let area = egui::Area::new(egui::Id::new("alt-menu-dropdown"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(
+                        anchor_rect.left(),
+                        bar_resp.response.rect.bottom(),
+                    ))
+                    .show(ctx, |ui| {
+                        popup_frame.show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (idx, entry) in items.iter().enumerate() {
+                                if entry.separator_before {
+                                    ui.separator();
+                                }
+                                let is_sel = self.menu_nav.index == idx;
+                                let resp = draw_row(
+                                    ui,
+                                    entry,
+                                    is_sel,
+                                    is_sel && !self.menu_nav.sub_focused,
+                                    220.0,
+                                );
+                                if is_sel && entry.has_submenu {
+                                    sub_anchor =
+                                        Some(egui::pos2(resp.rect.right() + 6.0, resp.rect.top()));
+                                }
+                                if resp.hovered() && !busy {
+                                    if self.menu_nav.index != idx {
+                                        self.menu_nav.index = idx;
+                                        self.menu_nav.sub_index = 0;
+                                    }
+                                    self.menu_nav.sub_focused = false;
+                                }
+                                if resp.clicked() && !busy {
+                                    if entry.has_submenu {
+                                        self.menu_nav.index = idx;
+                                        self.menu_nav.sub_focused = true;
+                                        self.menu_nav.sub_index = 0;
+                                    } else {
+                                        chosen_action = Some(entry.action.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
+                let main_rect = area.response.rect;
+
+                // Automatically show submenu beside the selected submenu item (e.g. Open Recent)
+                if let Some(pos) = sub_anchor {
+                    if !sub_items.is_empty() {
+                        let sub_area = egui::Area::new(egui::Id::new("alt-menu-submenu"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(pos)
+                            .show(ctx, |ui| {
+                                popup_frame.show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for (s_idx, entry) in sub_items.iter().enumerate() {
+                                        if entry.separator_before {
+                                            ui.separator();
+                                        }
+                                        let is_sel = self.menu_nav.sub_focused
+                                            && self.menu_nav.sub_index == s_idx;
+                                        let resp = draw_row(ui, entry, is_sel, is_sel, 280.0);
+                                        if resp.hovered()
+                                            && !busy
+                                            && !matches!(entry.action, MenuAction::Disabled)
+                                        {
+                                            self.menu_nav.sub_focused = true;
+                                            self.menu_nav.sub_index = s_idx;
+                                        }
+                                        if resp.clicked()
+                                            && !busy
+                                            && !matches!(entry.action, MenuAction::Disabled)
+                                        {
+                                            chosen_action = Some(entry.action.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        sub_rect = sub_area.response.rect;
+                    }
+                }
+
+                // Close menu bar if user clicks outside the bar, dropdown, and submenu
+                let clicked_outside = ctx.input(|i| {
+                    if i.pointer.any_pressed() {
+                        if let Some(pos) = i.pointer.interact_pos() {
+                            return !bar_resp.response.rect.contains(pos)
+                                && !main_rect.contains(pos)
+                                && !sub_rect.contains(pos);
+                        }
+                    }
+                    false
+                });
+                if clicked_outside {
+                    hide_menu = true;
+                }
+            }
+        }
+
+        if let Some(action) = chosen_action {
+            match action {
+                MenuAction::BrowseOpen => {
+                    hide_menu = true;
+                    self.browse_and_open_pdf(ctx);
+                }
+                MenuAction::OpenRecentFile(path) => {
+                    hide_menu = true;
+                    self.request_open_pdf(ctx, path);
+                }
+                MenuAction::ClearRecent => {
+                    clear_recent_files();
+                    self.recent_files.clear();
+                    hide_menu = true;
+                }
+                MenuAction::SaveCopy => {
+                    self.open_save_modal();
+                    hide_menu = true;
+                }
+                MenuAction::CloseWindow => {
+                    hide_menu = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                MenuAction::ToggleSidebar => {
+                    self.sidebar_open = !self.sidebar_open;
+                    hide_menu = true;
+                }
+                MenuAction::ToggleToolsBar => {
+                    let next = if tools_visible {
+                        ToolsBarPosition::Hidden
+                    } else {
+                        ToolsBarPosition::Top
+                    };
+                    self.update_layout(|l| l.tools_bar_position = next);
+                    hide_menu = true;
+                }
+                MenuAction::ToggleCombat => {
+                    self.combat_open = !self.combat_open;
+                    hide_menu = true;
+                }
+                MenuAction::SetSidebar(pos) => {
+                    self.update_layout(|l| l.sidebar_position = pos);
+                    hide_menu = true;
+                }
+                MenuAction::SetToolsBar(pos) => {
+                    self.update_layout(|l| l.tools_bar_position = pos);
+                    hide_menu = true;
+                }
+                MenuAction::SetToolbar(pos) => {
+                    self.update_layout(|l| l.toolbar_position = pos);
+                    hide_menu = true;
+                }
+                MenuAction::ResetLayout => {
+                    self.update_layout(|l| *l = LayoutPrefs::default());
+                    hide_menu = true;
+                }
+                MenuAction::ZoomIn => {
+                    self.zoom.zoom_in();
+                    self.apply_zoom_immediately(ctx);
+                    hide_menu = true;
+                }
+                MenuAction::ZoomOut => {
+                    self.zoom.zoom_out();
+                    self.apply_zoom_immediately(ctx);
+                    hide_menu = true;
+                }
+                MenuAction::Zoom100 => {
+                    self.zoom.set_100();
+                    self.apply_zoom_immediately(ctx);
+                    hide_menu = true;
+                }
+                MenuAction::ZoomFit => {
+                    self.zoom.set_fit_width();
+                    self.apply_zoom_immediately(ctx);
+                    hide_menu = true;
+                }
+                MenuAction::ToggleTheme => {
+                    self.theme_mode = self.theme_mode.toggled();
+                    set_active_theme(self.theme_mode);
+                    hide_menu = true;
+                }
+                MenuAction::SheetCommand(code) => {
+                    self.start_standard_action(move |rt| rt.command(code), false);
+                    hide_menu = true;
+                }
+                MenuAction::ImportScript => {
+                    self.start_standard_action(
+                        |rt| rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).map(|_| ()),
+                        false,
+                    );
+                    hide_menu = true;
+                }
+                MenuAction::Recalculate => {
+                    self.start_standard_action(|rt| rt.eval("calculateNow()").map(|_| ()), false);
+                    hide_menu = true;
+                }
+                MenuAction::ShowConsole => {
+                    match self.rt.call(|rt| rt.eval("console.show()")) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) | Err(error) => {
+                            self.status = format!("Console failed: {error:#}");
+                            self.status_is_error = true;
+                        }
+                    }
+                    hide_menu = true;
+                }
+                MenuAction::OpenRecentSubmenu
+                | MenuAction::LayoutSubmenu
+                | MenuAction::Disabled => {}
+            }
+        }
         if hide_menu {
             self.menu_bar_open = false;
-        }
-        if trigger_browse_open {
-            self.browse_and_open_pdf(ctx);
-        } else if let Some(path) = open_recent_target {
-            self.request_open_pdf(ctx, path);
-        } else if trigger_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.menu_nav.close();
         }
     }
 
@@ -6433,7 +7102,6 @@ mod dialog_tests {
         let chosen = Arc::new(Mutex::new(None));
         let mut launcher = Launcher {
             chosen: Arc::clone(&chosen),
-            path_buf: broken.to_string_lossy().into_owned(),
             status: String::new(),
             status_is_error: false,
             theme_mode: ThemeMode::Dark,
@@ -7121,5 +7789,30 @@ mod dialog_tests {
         )
         .expect("CMYK highlight");
         assert!(cmyk.r() > cmyk.g() && cmyk.r() > cmyk.b());
+    }
+
+    #[test]
+    fn alt_menu_keyboard_navigation_enters_and_navigates_submenus() {
+        let mut nav = MenuNav::default();
+        nav.open(TopMenu::File);
+        assert_eq!(nav.active, Some(TopMenu::File));
+        assert_eq!(nav.index, 0); // Open PDF…
+        nav.step_down(4, 0);
+        assert_eq!(nav.index, 1); // Open Recent
+                                  // Right enters submenu when available
+        nav.step_right(3);
+        assert!(nav.sub_focused);
+        assert_eq!(nav.sub_index, 0);
+        nav.step_down(4, 3);
+        assert_eq!(nav.sub_index, 1);
+        nav.step_up(4, 3);
+        assert_eq!(nav.sub_index, 0);
+        // Left exits submenu back to parent; second Left switches to previous top menu
+        nav.step_left();
+        assert!(!nav.sub_focused);
+        assert_eq!(nav.active, Some(TopMenu::File));
+        nav.step_left();
+        assert_eq!(nav.active, Some(TopMenu::Sheets));
+        assert_eq!(nav.index, 0);
     }
 }
