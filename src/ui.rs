@@ -3661,8 +3661,16 @@ impl Reader {
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
                     ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                     ui.add_enabled_ui(!busy, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            self.render_mpmb_tools_buttons(ctx, ui, p, &items);
+                        ui.horizontal(|ui| {
+                            let controls_w = 78.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2((ui.available_width() - controls_w).max(120.0), 0.0),
+                                egui::Layout::left_to_right(egui::Align::Center)
+                                    .with_main_wrap(true),
+                                |ui| {
+                                    self.render_mpmb_tools_buttons(ctx, ui, p, &items);
+                                },
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -4538,7 +4546,7 @@ impl Reader {
                                                                 egui::Image::new((
                                                                     tex_id, draw_size,
                                                                 ))
-                                                                .sense(egui::Sense::click()),
+                                                                .sense(egui::Sense::CLICK),
                                                             )
                                                         })
                                                         .inner
@@ -4854,12 +4862,12 @@ impl Reader {
                                 }
                                 self.apply_zoom_immediately(ctx);
                             }
-                            // Clickable + / − step controls (not redundant Tab stops: the slider
-                            // itself handles keyboard arrow zoom and Ctrl+= / Ctrl+- step by 5%).
+                            // Clickable + / − step controls (Sense::CLICK without FOCUSABLE so
+                            // they aren't redundant Tab stops; the slider itself handles ←/→ zoom).
                             let plus_resp = ui
                                 .add(
                                     egui::Label::new(egui::RichText::new(" + ").small().strong())
-                                        .sense(egui::Sense::click()),
+                                        .sense(egui::Sense::CLICK),
                                 )
                                 .on_hover_text("Zoom in 5% (Ctrl+=)");
                             if plus_resp.hovered() {
@@ -4923,7 +4931,7 @@ impl Reader {
                             let minus_resp = ui
                                 .add(
                                     egui::Label::new(egui::RichText::new(" − ").small().strong())
-                                        .sense(egui::Sense::click()),
+                                        .sense(egui::Sense::CLICK),
                                 )
                                 .on_hover_text("Zoom out 5% (Ctrl+-)");
                             if minus_resp.hovered() {

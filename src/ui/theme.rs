@@ -595,7 +595,7 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
                 ),
             ] {
                 ui.add_enabled_ui(enabled, |ui| {
-                    let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::CLICK);
                     if ui.is_rect_visible(rect) {
                         let visuals = ui.style().interact(&resp);
                         let active_or_hovered =
