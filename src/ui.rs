@@ -4412,6 +4412,11 @@ impl Reader {
 
                 egui::ScrollArea::both()
                     .id_salt("pdf-canvas-scroll")
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: false,
+                        mouse_wheel: true,
+                    })
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
                         if self.pending_scroll_delta != egui::Vec2::ZERO {
@@ -5725,6 +5730,11 @@ impl Dialog {
                 let wrap_budget = (ui.available_width() - 24.0).clamp(220.0, 680.0);
                 egui::ScrollArea::both()
                     .id_salt(("dialog-body", scroll_salt))
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: true,
+                        drag: false,
+                        mouse_wheel: true,
+                    })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(r) =
@@ -5789,22 +5799,32 @@ impl Dialog {
             if let Some(children) = e["elements"].as_array() {
                 // Keep source order and source labels; sizing can be refined without changing dialog semantics.
                 if kind == "cluster" {
+                    // Acrobat `cluster` is a static titled group box (like KDE Breeze QGroupBox),
+                    // not a collapsible button — keeping it non-focusable prevents phantom Tab stops.
                     let cluster_title =
                         dialog_display_text(e["name"].as_str().unwrap_or("Options"));
-                    egui::CollapsingHeader::new(cluster_title.as_str())
-                        .default_open(true)
-                        .id_salt((id, e["name"].as_str().unwrap_or("")))
-                        .show(ui, |ui| {
-                            for (i, c) in children.iter().enumerate() {
-                                ui.push_id(i, |ui| {
-                                    if let Some(r) =
-                                        self.element_inner(ui, c, skip_primary_actions, wrap_budget)
-                                    {
-                                        reply = Some(r)
-                                    }
-                                });
-                            }
-                        });
+                    let group_frame = egui::Frame::new()
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ))
+                        .corner_radius(egui::CornerRadius::same(theme::units::CORNER_RADIUS))
+                        .inner_margin(egui::Margin::same(8));
+                    group_frame.show(ui, |ui| {
+                        if !cluster_title.trim().is_empty() {
+                            ui.label(egui::RichText::new(cluster_title.as_str()).strong());
+                            ui.add_space(4.0);
+                        }
+                        for (i, c) in children.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                if let Some(r) =
+                                    self.element_inner(ui, c, skip_primary_actions, wrap_budget)
+                                {
+                                    reply = Some(r)
+                                }
+                            });
+                        }
+                    });
                 } else if matches!(
                     e["align_children"].as_str(),
                     Some("align_row" | "align_distribute")
@@ -5905,6 +5925,14 @@ impl Dialog {
                 "link_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
                     let response = ui.link(styled_text(s));
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect.expand(2.0),
+                            egui::CornerRadius::same(theme::units::CORNER_RADIUS),
+                            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     if wants_focus {
                         response.request_focus();
                         *focus_requested = true;
@@ -6030,6 +6058,11 @@ impl Dialog {
                             ui.set_width(list_w);
                             egui::ScrollArea::vertical()
                                 .id_salt(id)
+                                .scroll_source(egui::scroll_area::ScrollSource {
+                                    scroll_bar: true,
+                                    drag: false,
+                                    mouse_wheel: true,
+                                })
                                 .min_scrolled_height(list_h)
                                 .max_height(list_h)
                                 .auto_shrink([false, false])
