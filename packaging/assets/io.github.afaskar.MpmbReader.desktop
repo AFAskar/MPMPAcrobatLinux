@@ -4,6 +4,7 @@ Name=MPMB Reader
 GenericName=D&D Character Sheet Reader
 Comment=Native reader for MorePurpleMoreBetter interactive PDF character sheets
 Exec=mpmb-reader %f
+StartupWMClass=io.github.afaskar.MpmbReader
 Icon=io.github.afaskar.MpmbReader
 Terminal=false
 Categories=Game;RolePlaying;Utility;

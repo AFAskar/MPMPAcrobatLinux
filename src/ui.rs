@@ -459,9 +459,12 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
     })
 }
 
+const APP_ID: &str = "io.github.afaskar.MpmbReader";
+
 fn options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_inner_size([1360., 900.])
             .with_min_inner_size([920., 620.]),
         ..Default::default()
@@ -470,6 +473,7 @@ fn options() -> eframe::NativeOptions {
 fn dialog_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_inner_size([960., 720.])
             .with_min_inner_size([420., 220.]),
         ..Default::default()
@@ -949,6 +953,7 @@ fn run_launcher_window() -> Result<Option<(Arc<Pdf>, ThemeMode)>> {
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_inner_size([560., 360.])
             .with_min_inner_size([420., 320.])
             .with_drag_and_drop(true),
@@ -3542,6 +3547,7 @@ impl Reader {
         &mut self,
         ctx: &egui::Context,
         ui: &mut egui::Ui,
+        p: &Palette,
         items: &[Value],
     ) {
         ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
@@ -3572,6 +3578,7 @@ impl Reader {
                 egui::Button::new(text)
             };
             let resp = ui.add_enabled(item["enabled"] == true, btn);
+            theme::paint_focus_ring(ui, &resp, p);
             let resp = if !tooltip.is_empty() {
                 resp.on_hover_text(tooltip.as_ref())
             } else {
@@ -3624,7 +3631,7 @@ impl Reader {
                             });
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
-                                self.render_mpmb_tools_buttons(ctx, ui, &items);
+                                self.render_mpmb_tools_buttons(ctx, ui, p, &items);
                             });
                         });
                     });
@@ -3649,7 +3656,7 @@ impl Reader {
                     ui.visuals_mut().button_frame = false;
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            self.render_mpmb_tools_buttons(ctx, ui, &items);
+                            self.render_mpmb_tools_buttons(ctx, ui, p, &items);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -8034,5 +8041,11 @@ mod dialog_tests {
             next_editable_field_name(&fields, Some("PC Name"), false),
             None
         );
+    }
+
+    #[test]
+    fn native_window_options_set_desktop_app_id() {
+        assert_eq!(options().viewport.app_id.as_deref(), Some(APP_ID));
+        assert_eq!(dialog_options().viewport.app_id.as_deref(), Some(APP_ID));
     }
 }
