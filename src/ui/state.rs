@@ -202,11 +202,11 @@ impl ZoomState {
         page_aspect: f32,
         pixels_per_point: f32,
     ) -> usize {
+        // Render at exact physical pixel width (1:1 texel-to-pixel) so vector PDF
+        // text stays sharp at every zoom level (including Fit Page and HiDPI 250%).
         let raw =
-            self.display_width_for_viewport(avail, page_aspect) * pixels_per_point.clamp(1.0, 2.5);
-        // Quantize to 64px steps so smooth window dragging doesn't re-render every pixel.
-        let quantized = ((raw / 64.0).round() * 64.0).clamp(640.0, 2304.0);
-        quantized as usize
+            self.display_width_for_viewport(avail, page_aspect) * pixels_per_point.clamp(1.0, 3.0);
+        raw.round().clamp(320.0, 4096.0) as usize
     }
 
     #[cfg(test)]
@@ -452,6 +452,19 @@ mod tests {
         let w = zoom.render_pixel_width(900.0, 1.0);
         assert_eq!(w % 64, 0);
         assert!((640..=2304).contains(&w));
+        // Exact physical-pixel rendering distinguishes Fit Page from 50% and scales cleanly on HiDPI.
+        let vp = egui::vec2(1000.0, 760.0);
+        let fit_px = zoom.render_pixel_width_for_viewport(vp, 1.294, 1.0);
+        zoom.mode = ZoomMode::Manual(0.5);
+        let half_px = zoom.render_pixel_width_for_viewport(vp, 1.294, 1.0);
+        assert_ne!(
+            fit_px, half_px,
+            "Fit Page and 50% must not alias to the same pixel width"
+        );
+        zoom.mode = ZoomMode::Manual(2.5);
+        let hidpi_max = zoom.render_pixel_width_for_viewport(vp, 1.294, 1.5);
+        assert!(hidpi_max > 2304 && hidpi_max <= 4096);
+        zoom.set_fit_width();
         zoom.zoom_in();
         assert!(matches!(zoom.mode, ZoomMode::Manual(v) if v > 1.0));
         for _ in 0..20 {

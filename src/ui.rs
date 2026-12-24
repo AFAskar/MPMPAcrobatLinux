@@ -2215,6 +2215,11 @@ impl Reader {
         ctx.request_repaint_after(Duration::from_millis(160));
     }
 
+    fn apply_zoom_immediately(&mut self, ctx: &egui::Context) {
+        self.zoom_changed_at = None;
+        ctx.request_repaint();
+    }
+
     fn update_layout(&mut self, f: impl FnOnce(&mut LayoutPrefs)) {
         f(&mut self.layout);
         save_layout_prefs(&self.layout);
@@ -2284,19 +2289,19 @@ impl Reader {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus))
         {
             self.zoom.zoom_in();
-            self.mark_zoom_changed(ctx);
+            self.apply_zoom_immediately(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus)) {
             self.zoom.zoom_out();
-            self.mark_zoom_changed(ctx);
+            self.apply_zoom_immediately(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
             self.zoom.set_fit_width();
-            self.mark_zoom_changed(ctx);
+            self.apply_zoom_immediately(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
             self.zoom.set_100();
-            self.mark_zoom_changed(ctx);
+            self.apply_zoom_immediately(ctx);
         }
         if !typing && !self.combat_open {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
@@ -2477,25 +2482,25 @@ impl Reader {
                             ui.separator();
                             if ui.button("Zoom In    Ctrl+=").clicked() {
                                 self.zoom.zoom_in();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                                 hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Zoom Out    Ctrl+-").clicked() {
                                 self.zoom.zoom_out();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                                 hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Zoom 100%    Ctrl+1").clicked() {
                                 self.zoom.set_100();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                                 hide_menu = true;
                                 ui.close();
                             }
                             if ui.button("Fit Page    Ctrl+0").clicked() {
                                 self.zoom.set_fit_width();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                                 hide_menu = true;
                                 ui.close();
                             }
@@ -3931,7 +3936,7 @@ impl Reader {
                                 } else {
                                     self.zoom.set_fit_width();
                                 }
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                             }
                             if ui
                                 .small_button("+")
@@ -3939,7 +3944,7 @@ impl Reader {
                                 .clicked()
                             {
                                 self.zoom.zoom_in();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                             }
                             let mut pct = self.zoom.percent();
                             ui.spacing_mut().slider_width = 110.0;
@@ -3950,7 +3955,13 @@ impl Reader {
                             );
                             if slider.changed() {
                                 self.zoom.set_manual(pct / 100.0);
-                                self.mark_zoom_changed(ctx);
+                                if slider.dragged() {
+                                    self.mark_zoom_changed(ctx);
+                                } else {
+                                    self.apply_zoom_immediately(ctx);
+                                }
+                            } else if slider.drag_stopped() {
+                                self.apply_zoom_immediately(ctx);
                             }
                             if ui
                                 .small_button("−")
@@ -3958,7 +3969,7 @@ impl Reader {
                                 .clicked()
                             {
                                 self.zoom.zoom_out();
-                                self.mark_zoom_changed(ctx);
+                                self.apply_zoom_immediately(ctx);
                             }
                             ui.separator();
                             ui.label(
