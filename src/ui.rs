@@ -443,6 +443,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         page: 0,
         last_js_page: 0,
         scroll_to_page: None,
+        pending_scroll_delta: egui::Vec2::ZERO,
         page_frame_tick: 0,
         page_textures: BTreeMap::new(),
         page_widgets_cache: BTreeMap::new(),
@@ -1324,6 +1325,7 @@ struct Reader {
     page: i32,
     last_js_page: i32,
     scroll_to_page: Option<i32>,
+    pending_scroll_delta: egui::Vec2,
     page_frame_tick: u64,
     page_textures: BTreeMap<i32, CachedPageTexture>,
     page_widgets_cache: BTreeMap<i32, (u64, Arc<[Value]>)>,
@@ -1465,6 +1467,49 @@ fn parse_runtime_highlight_color(state: &Value) -> Option<egui::Color32> {
         channel(b),
         (alpha * 255.0).round() as u8,
     ))
+}
+
+/// Deduplicated editable form fields on a page, preserving the PDF's tab order.
+fn editable_field_names_from_widgets(widgets: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in widgets {
+        if w["readonly"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let kind = w["type"].as_str().unwrap_or("");
+        if !matches!(kind, "text" | "combobox" | "listbox") {
+            continue;
+        }
+        if let Some(name) = w["name"].as_str().filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing: &String| existing == name) {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Find the next or previous editable field on the current page.
+/// Returns `None` when stepping past the end/start so the caller can cross pages.
+fn next_editable_field_name(
+    fields: &[String],
+    current: Option<&str>,
+    forward: bool,
+) -> Option<String> {
+    if fields.is_empty() {
+        return None;
+    }
+    match current.and_then(|c| fields.iter().position(|f| f == c)) {
+        Some(idx) if forward => fields.get(idx + 1).cloned(),
+        Some(idx) => idx.checked_sub(1).and_then(|i| fields.get(i).cloned()),
+        None => {
+            if forward {
+                fields.first().cloned()
+            } else {
+                fields.last().cloned()
+            }
+        }
+    }
 }
 
 impl Reader {
@@ -2297,6 +2342,7 @@ impl Reader {
         self.page = 0;
         self.last_js_page = 0;
         self.scroll_to_page = Some(0);
+        self.pending_scroll_delta = egui::Vec2::ZERO;
         self.page_jump_buf = "1".into();
         self.page_textures.clear();
         self.page_widgets_cache.clear();
@@ -2378,6 +2424,92 @@ impl Reader {
     fn update_layout(&mut self, f: impl FnOnce(&mut LayoutPrefs)) {
         f(&mut self.layout);
         save_layout_prefs(&self.layout);
+    }
+
+    fn editable_fields_on_page(&mut self, page: i32) -> Vec<String> {
+        let widgets = self.ensure_page_widgets_for(page);
+        editable_field_names_from_widgets(&widgets)
+    }
+
+    /// Cycle keyboard focus across editable PDF form fields in PDF tab order
+    /// (Adobe Acrobat & KDE Okular Tab / Shift+Tab convention), committing any
+    /// uncommitted draft before switching fields.
+    fn step_editable_field(&mut self, forward: bool, page_count: i32) {
+        if !self.rt.is_available() {
+            return;
+        }
+        let mut target_page = self.page.clamp(0, (page_count - 1).max(0));
+        let fields = self.editable_fields_on_page(target_page);
+        let mut target_name = if self.active_field_editor_open {
+            next_editable_field_name(&fields, Some(self.editor.name.as_str()), forward)
+        } else {
+            next_editable_field_name(&fields, None, forward)
+        };
+
+        // Cross page boundaries when stepping past the last/first field on this page.
+        if target_name.is_none() && page_count > 1 {
+            let mut p = target_page;
+            for _ in 0..page_count {
+                p = if forward {
+                    (p + 1) % page_count
+                } else {
+                    (p + page_count - 1) % page_count
+                };
+                let next_fields = self.editable_fields_on_page(p);
+                if let Some(name) = if forward {
+                    next_fields.first()
+                } else {
+                    next_fields.last()
+                } {
+                    target_page = p;
+                    target_name = Some(name.clone());
+                    break;
+                }
+            }
+        }
+        if target_name.is_none() {
+            target_name = if forward {
+                fields.first().cloned()
+            } else {
+                fields.last().cloned()
+            };
+        }
+        let Some(field_name) = target_name else {
+            return;
+        };
+
+        let changed_page = target_page != self.page;
+        let draft = self.pending_draft();
+        self.rt.start_action(move |rt| {
+            let mut committed_draft = false;
+            if let Some((field, val)) = draft {
+                if let Err(err) = rt.user_edit(&field, &json!(val)) {
+                    return ActionCompletion::Standard {
+                        result: Err(err),
+                        committed_draft: false,
+                        select_field: None,
+                        refresh_combat: false,
+                        reveal_canvas_editor: false,
+                        mark_unsaved: false,
+                        target_page: None,
+                    };
+                }
+                committed_draft = true;
+            }
+            ActionCompletion::Standard {
+                result: Ok(()),
+                committed_draft,
+                select_field: Some(field_name),
+                refresh_combat: false,
+                reveal_canvas_editor: true,
+                mark_unsaved: committed_draft,
+                target_page: if changed_page {
+                    Some(target_page)
+                } else {
+                    None
+                },
+            }
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, page_count: i32) {
@@ -2464,12 +2596,49 @@ impl Reader {
             self.zoom.set_100();
             self.apply_zoom_immediately(ctx);
         }
-        if !typing && !self.combat_open {
+        // Form-field Tab / Shift+Tab switching (Adobe Acrobat & KDE Okular convention)
+        if !self.combat_open && self.menu_nav.active.is_none() {
+            if self.active_field_editor_open {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+                    self.step_editable_field(false, page_count);
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                    self.step_editable_field(true, page_count);
+                } else if !self.editor.dirty
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    self.active_field_editor_open = false;
+                }
+            } else if !typing
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+            {
+                self.step_editable_field(true, page_count);
+            }
+        }
+
+        if !typing && !self.combat_open && self.menu_nav.active.is_none() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
                 self.go_to_page(self.page + 1, page_count);
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
                 self.go_to_page(self.page - 1, page_count);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+                self.go_to_page(0, page_count);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+                self.go_to_page(page_count - 1, page_count);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                self.pending_scroll_delta.y += 48.0;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                self.pending_scroll_delta.y -= 48.0;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                self.pending_scroll_delta.x += 48.0;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                self.pending_scroll_delta.x -= 48.0;
             }
         }
     }
@@ -3963,6 +4132,14 @@ impl Reader {
                         ui.label(egui::RichText::new(&self.editor.name).strong());
                         if self.editor.readonly {
                             theme::badge(ui, "Read-only", p.warn, p.warn_bg);
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Tab / Shift+Tab: next/prev field · Esc: close",
+                                )
+                                .small()
+                                .color(p.text_muted),
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -4270,6 +4447,10 @@ impl Reader {
                     .id_salt("pdf-canvas-scroll")
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
+                        if self.pending_scroll_delta != egui::Vec2::ZERO {
+                            ui.scroll_with_delta(-self.pending_scroll_delta);
+                            self.pending_scroll_delta = egui::Vec2::ZERO;
+                        }
                         let page_gap = 16.0_f32;
                         let content_min_w = (display_w + 4.0).max(viewport.width());
                         ui.set_min_width(content_min_w);
@@ -4611,6 +4792,11 @@ impl Reader {
                 if let Some((target_name, widget_index, clicked_page, modifiers)) =
                     clicked_activation
                 {
+                    // Clicking the PDF's "Show extra features" button pops out the floating
+                    // MPMB Tools window, matching Adobe Acrobat's "JavaScript Window" toolbar.
+                    if target_name == "Show Buttons" {
+                        self.update_layout(|l| l.tools_bar_position = ToolsBarPosition::Popout);
+                    }
                     self.page = clicked_page;
                     self.last_js_page = clicked_page;
                     self.page_jump_buf = (clicked_page + 1).to_string();
@@ -7841,5 +8027,35 @@ mod dialog_tests {
         nav.step_left();
         assert_eq!(nav.active, Some(TopMenu::Sheets));
         assert_eq!(nav.index, 0);
+    }
+
+    #[test]
+    fn editable_field_tab_order_skips_readonly_and_buttons_and_steps_both_ways() {
+        let widgets = vec![
+            json!({"name": "Show Buttons", "type": "button", "readonly": false}),
+            json!({"name": "PC Name", "type": "text", "readonly": false}),
+            json!({"name": "Str Mod", "type": "text", "readonly": true}),
+            json!({"name": "Class", "type": "combobox", "readonly": false}),
+            json!({"name": "PC Name", "type": "text", "readonly": false}), // duplicate widget
+        ];
+        let fields = editable_field_names_from_widgets(&widgets);
+        assert_eq!(fields, vec!["PC Name".to_string(), "Class".to_string()]);
+        assert_eq!(
+            next_editable_field_name(&fields, None, true).as_deref(),
+            Some("PC Name")
+        );
+        assert_eq!(
+            next_editable_field_name(&fields, Some("PC Name"), true).as_deref(),
+            Some("Class")
+        );
+        assert_eq!(next_editable_field_name(&fields, Some("Class"), true), None);
+        assert_eq!(
+            next_editable_field_name(&fields, Some("Class"), false).as_deref(),
+            Some("PC Name")
+        );
+        assert_eq!(
+            next_editable_field_name(&fields, Some("PC Name"), false),
+            None
+        );
     }
 }
