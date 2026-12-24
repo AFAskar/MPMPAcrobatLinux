@@ -1,5 +1,21 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, Shadow, Stroke, TextStyle};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// KDE Kirigami 6 / Breeze standard layout & sizing units
+/// (<https://develop.kde.org/hig/layout/>).
+pub mod units {
+    /// Tightly related controls, or gap between a title/subtitle group and its content.
+    pub const SMALL_SPACING: f32 = 4.0;
+    /// Adjacent items in a toolbar (buttons, inputs).
+    pub const MEDIUM_SPACING: f32 = 6.0;
+    /// Distinct groups of controls/text, and padding from window/page edges.
+    pub const LARGE_SPACING: f32 = 8.0;
+    /// Standard Plasma 6 Breeze / Kirigami 6.2+ corner radius (`Units.cornerRadius`).
+    pub const CORNER_RADIUS: u8 = 5;
+    /// Base grid unit (`Units.gridUnit`).
+    #[allow(dead_code)]
+    pub const GRID_UNIT: f32 = 18.0;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -35,8 +51,77 @@ impl ThemeMode {
     }
 }
 
+/// Parse an `R,G,B` color triplet from KDE's `kdeglobals` / `.colors` INI files.
+fn parse_kde_rgb(raw: &str) -> Option<Color32> {
+    let mut parts = raw.trim().split(',');
+    let r: u8 = parts.next()?.trim().parse().ok()?;
+    let g: u8 = parts.next()?.trim().parse().ok()?;
+    let b: u8 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// Extract a custom `[General] AccentColor` from `kdeglobals` text if present.
+fn parse_kde_accent_from_ini(contents: &str) -> Option<Color32> {
+    let mut in_general = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_general = trimmed == "[General]";
+            continue;
+        }
+        if in_general {
+            if let Some(rest) = trimmed.strip_prefix("AccentColor=") {
+                return parse_kde_rgb(rest);
+            }
+        }
+    }
+    None
+}
+
+/// Read the user's live Plasma accent color from `~/.config/kdeglobals` once per process
+/// (per KDE HIG dynamic system color integration), falling back to Breeze Blue.
+fn system_kde_accent() -> Option<Color32> {
+    static CACHED: OnceLock<Option<Color32>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })?;
+        let text = std::fs::read_to_string(base.join("kdeglobals")).ok()?;
+        parse_kde_accent_from_ini(&text)
+    })
+}
+
+/// Blend an accent color toward dark/light surface so primary button labels stay >= 4.5:1 WCAG AA.
+fn derive_accent_fill(accent: Color32, text: Color32, dark_mode: bool) -> Color32 {
+    if contrast(accent, text) >= 4.5 {
+        return accent;
+    }
+    let anchor = if dark_mode {
+        Color32::from_rgb(20, 22, 24)
+    } else {
+        Color32::from_rgb(16, 40, 64)
+    };
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..10 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(accent.lerp_to_gamma(anchor, mid), text) >= 4.7 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    accent.lerp_to_gamma(anchor, hi)
+}
+
 /// KDE Plasma Breeze Dark / Breeze Light color palette, matching
-/// `/usr/share/color-schemes/BreezeDark.colors` and `BreezeLight.colors`.
+/// `/usr/share/color-schemes/BreezeDark.colors` and `BreezeLight.colors`
+/// with live Plasma accent color integration from `~/.config/kdeglobals`.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub canvas_bg: Color32,
@@ -44,6 +129,7 @@ pub struct Palette {
     pub toolbar_bg: Color32,
     pub card_bg: Color32,
     pub card_stroke: Color32,
+    pub dialog_stroke: Color32,
     pub button_stroke: Color32,
     pub view_bg: Color32,
     pub view_alt_bg: Color32,
@@ -71,79 +157,150 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(mode: ThemeMode) -> Self {
+        let breeze_blue = Color32::from_rgb(61, 174, 233); // #3daee9
+        let custom_accent = system_kde_accent();
+        let accent = custom_accent.unwrap_or(breeze_blue);
         match mode {
             // KDE Breeze Dark (BreezeDark.colors)
-            ThemeMode::Dark => Self {
-                canvas_bg: Color32::from_rgb(27, 30, 32), // #1b1e20 recessed Okular-style canvas
-                panel_bg: Color32::from_rgb(32, 35, 38), // #202326 [Colors:Window] BackgroundNormal
-                toolbar_bg: Color32::from_rgb(41, 44, 48), // #292c30 [Colors:Header] BackgroundNormal
-                card_bg: Color32::from_rgb(41, 44, 48), // #292c30 [Colors:Button] BackgroundNormal
-                card_stroke: Color32::from_rgb(58, 63, 69), // #3a3f45 Breeze hairline separator
-                button_stroke: Color32::from_rgb(75, 81, 88), // #4b5158 Breeze button outline
-                view_bg: Color32::from_rgb(20, 22, 24), // #141618 [Colors:View] BackgroundNormal
-                view_alt_bg: Color32::from_rgb(29, 31, 34), // #1d1f22 [Colors:View] BackgroundAlternate
-                accent: Color32::from_rgb(61, 174, 233), // #3daee9 Breeze Blue (DecorationFocus/Hover)
-                accent_fill: Color32::from_rgb(30, 87, 116), // #1e5774 [Colors:Button] BackgroundAlternate
-                accent_text: Color32::from_rgb(252, 252, 252), // #fcfcfc [Colors:Selection] ForegroundNormal
-                accent_soft: Color32::from_rgb(30, 87, 116), // #1e5774 [Colors:Selection] BackgroundAlternate
-                link: Color32::from_rgb(29, 153, 243),       // #1d99f3 ForegroundLink
-                text_primary: Color32::from_rgb(252, 252, 252), // #fcfcfc ForegroundNormal
-                text_secondary: Color32::from_rgb(161, 169, 177), // #a1a9b1 ForegroundInactive
-                text_muted: Color32::from_rgb(127, 140, 141), // #7f8c8d muted Breeze neutral
-                ok: Color32::from_rgb(39, 174, 96),          // #27ae60 ForegroundPositive
-                ok_bg: Color32::from_rgba_unmultiplied(39, 174, 96, 32),
-                warn: Color32::from_rgb(246, 116, 0), // #f67400 ForegroundNeutral
-                warn_bg: Color32::from_rgba_unmultiplied(246, 116, 0, 34),
-                err: Color32::from_rgb(218, 68, 83), // #da4453 ForegroundNegative
-                err_bg: Color32::from_rgba_unmultiplied(218, 68, 83, 34),
-                ro_badge_bg: Color32::from_rgb(47, 51, 56),
-                widget_hover_fill: Color32::from_rgba_unmultiplied(61, 174, 233, 34),
-                widget_hover_stroke: Color32::from_rgba_unmultiplied(61, 174, 233, 220),
-                widget_selected_fill: Color32::from_rgba_unmultiplied(61, 174, 233, 52),
-                widget_selected_stroke: Color32::from_rgba_unmultiplied(61, 174, 233, 240),
-                page_shadow: Shadow {
-                    offset: [0, 3],
-                    blur: 12,
-                    spread: 0,
-                    color: Color32::from_black_alpha(105),
-                },
-            },
+            ThemeMode::Dark => {
+                let accent_text = Color32::from_rgb(252, 252, 252);
+                let accent_fill = if custom_accent.is_some() {
+                    derive_accent_fill(accent, accent_text, true)
+                } else {
+                    Color32::from_rgb(30, 87, 116) // #1e5774 [Colors:Button] BackgroundAlternate
+                };
+                let accent_soft = if custom_accent.is_some() {
+                    accent.lerp_to_gamma(Color32::from_rgb(32, 35, 38), 0.58)
+                } else {
+                    Color32::from_rgb(30, 87, 116) // #1e5774 [Colors:Selection] BackgroundAlternate
+                };
+                Self {
+                    canvas_bg: Color32::from_rgb(27, 30, 32), // #1b1e20 recessed Okular-style canvas
+                    panel_bg: Color32::from_rgb(32, 35, 38), // #202326 [Colors:Window] BackgroundNormal
+                    toolbar_bg: Color32::from_rgb(41, 44, 48), // #292c30 [Colors:Header] BackgroundNormal
+                    card_bg: Color32::from_rgb(41, 44, 48), // #292c30 [Colors:Button] BackgroundNormal
+                    card_stroke: Color32::from_rgb(58, 63, 69), // #3a3f45 Breeze hairline separator
+                    dialog_stroke: Color32::from_rgb(82, 89, 97), // #525961 HIG dark-mode overlay outline
+                    button_stroke: Color32::from_rgb(75, 81, 88), // #4b5158 Breeze button outline
+                    view_bg: Color32::from_rgb(20, 22, 24), // #141618 [Colors:View] BackgroundNormal
+                    view_alt_bg: Color32::from_rgb(29, 31, 34), // #1d1f22 [Colors:View] BackgroundAlternate
+                    accent,
+                    accent_fill,
+                    accent_text,
+                    accent_soft,
+                    link: custom_accent.unwrap_or(Color32::from_rgb(29, 153, 243)),
+                    text_primary: Color32::from_rgb(252, 252, 252), // #fcfcfc ForegroundNormal
+                    text_secondary: Color32::from_rgb(161, 169, 177), // #a1a9b1 ForegroundInactive
+                    text_muted: Color32::from_rgb(127, 140, 141),
+                    ok: Color32::from_rgb(39, 174, 96), // #27ae60 ForegroundPositive
+                    ok_bg: Color32::from_rgba_unmultiplied(39, 174, 96, 32),
+                    warn: Color32::from_rgb(246, 116, 0), // #f67400 ForegroundNeutral
+                    warn_bg: Color32::from_rgba_unmultiplied(246, 116, 0, 34),
+                    err: Color32::from_rgb(218, 68, 83), // #da4453 ForegroundNegative
+                    err_bg: Color32::from_rgba_unmultiplied(218, 68, 83, 34),
+                    ro_badge_bg: Color32::from_rgb(47, 51, 56),
+                    widget_hover_fill: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        34,
+                    ),
+                    widget_hover_stroke: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        220,
+                    ),
+                    widget_selected_fill: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        52,
+                    ),
+                    widget_selected_stroke: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        240,
+                    ),
+                    page_shadow: Shadow {
+                        offset: [0, 3],
+                        blur: 12,
+                        spread: 0,
+                        color: Color32::from_black_alpha(105),
+                    },
+                }
+            }
             // KDE Breeze Light (BreezeLight.colors)
-            ThemeMode::Light => Self {
-                canvas_bg: Color32::from_rgb(223, 225, 227), // #dfe1e3 recessed canvas
-                panel_bg: Color32::from_rgb(239, 240, 241), // #eff0f1 [Colors:Window] BackgroundNormal
-                toolbar_bg: Color32::from_rgb(222, 224, 226), // #dee0e2 [Colors:Header] BackgroundNormal
-                card_bg: Color32::from_rgb(252, 252, 252), // #fcfcfc [Colors:Button] BackgroundNormal
-                card_stroke: Color32::from_rgb(189, 195, 199), // #bdc3c7 Breeze Light hairline
-                button_stroke: Color32::from_rgb(176, 182, 187),
-                view_bg: Color32::from_rgb(255, 255, 255), // #ffffff [Colors:View] BackgroundNormal
-                view_alt_bg: Color32::from_rgb(247, 247, 247), // #f7f7f7 [Colors:View] BackgroundAlternate
-                accent: Color32::from_rgb(61, 174, 233),       // #3daee9 Breeze Blue
-                accent_fill: Color32::from_rgb(36, 115, 168), // #2473a8 AA-contrast Breeze Blue primary action
-                accent_text: Color32::from_rgb(255, 255, 255),
-                accent_soft: Color32::from_rgb(163, 212, 250), // #a3d4fa [Colors:Selection] BackgroundAlternate
-                link: Color32::from_rgb(41, 128, 185),         // #2980b9 ForegroundLink
-                text_primary: Color32::from_rgb(35, 38, 41),   // #232629 ForegroundNormal
-                text_secondary: Color32::from_rgb(112, 125, 138), // #707d8a ForegroundInactive
-                text_muted: Color32::from_rgb(127, 140, 141),
-                ok: Color32::from_rgb(39, 174, 96),
-                ok_bg: Color32::from_rgba_unmultiplied(39, 174, 96, 26),
-                warn: Color32::from_rgb(246, 116, 0),
-                warn_bg: Color32::from_rgba_unmultiplied(246, 116, 0, 26),
-                err: Color32::from_rgb(218, 68, 83),
-                err_bg: Color32::from_rgba_unmultiplied(218, 68, 83, 26),
-                ro_badge_bg: Color32::from_rgb(227, 229, 231),
-                widget_hover_fill: Color32::from_rgba_unmultiplied(61, 174, 233, 30),
-                widget_hover_stroke: Color32::from_rgba_unmultiplied(61, 174, 233, 220),
-                widget_selected_fill: Color32::from_rgba_unmultiplied(41, 128, 185, 32),
-                widget_selected_stroke: Color32::from_rgba_unmultiplied(41, 128, 185, 235),
-                page_shadow: Shadow {
-                    offset: [0, 2],
-                    blur: 10,
-                    spread: 0,
-                    color: Color32::from_black_alpha(40),
-                },
-            },
+            ThemeMode::Light => {
+                let accent_text = Color32::from_rgb(255, 255, 255);
+                let accent_fill = if custom_accent.is_some() {
+                    derive_accent_fill(accent, accent_text, false)
+                } else {
+                    Color32::from_rgb(36, 115, 168) // #2473a8 AA-contrast Breeze Blue primary action
+                };
+                let accent_soft = if custom_accent.is_some() {
+                    accent.lerp_to_gamma(Color32::from_rgb(255, 255, 255), 0.65)
+                } else {
+                    Color32::from_rgb(163, 212, 250) // #a3d4fa [Colors:Selection] BackgroundAlternate
+                };
+                Self {
+                    canvas_bg: Color32::from_rgb(223, 225, 227), // #dfe1e3 recessed canvas
+                    panel_bg: Color32::from_rgb(239, 240, 241), // #eff0f1 [Colors:Window] BackgroundNormal
+                    toolbar_bg: Color32::from_rgb(222, 224, 226), // #dee0e2 [Colors:Header] BackgroundNormal
+                    card_bg: Color32::from_rgb(252, 252, 252), // #fcfcfc [Colors:Button] BackgroundNormal
+                    card_stroke: Color32::from_rgb(189, 195, 199), // #bdc3c7 Breeze Light hairline
+                    dialog_stroke: Color32::from_rgb(156, 164, 170), // HIG overlay outline
+                    button_stroke: Color32::from_rgb(176, 182, 187),
+                    view_bg: Color32::from_rgb(255, 255, 255), // #ffffff [Colors:View] BackgroundNormal
+                    view_alt_bg: Color32::from_rgb(247, 247, 247), // #f7f7f7 [Colors:View] BackgroundAlternate
+                    accent,
+                    accent_fill,
+                    accent_text,
+                    accent_soft,
+                    link: Color32::from_rgb(41, 128, 185),
+                    text_primary: Color32::from_rgb(35, 38, 41), // #232629 ForegroundNormal
+                    text_secondary: Color32::from_rgb(112, 125, 138), // #707d8a ForegroundInactive
+                    text_muted: Color32::from_rgb(127, 140, 141),
+                    ok: Color32::from_rgb(39, 174, 96),
+                    ok_bg: Color32::from_rgba_unmultiplied(39, 174, 96, 26),
+                    warn: Color32::from_rgb(246, 116, 0),
+                    warn_bg: Color32::from_rgba_unmultiplied(246, 116, 0, 26),
+                    err: Color32::from_rgb(218, 68, 83),
+                    err_bg: Color32::from_rgba_unmultiplied(218, 68, 83, 26),
+                    ro_badge_bg: Color32::from_rgb(227, 229, 231),
+                    widget_hover_fill: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        30,
+                    ),
+                    widget_hover_stroke: Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        220,
+                    ),
+                    widget_selected_fill: Color32::from_rgba_unmultiplied(
+                        accent_fill.r(),
+                        accent_fill.g(),
+                        accent_fill.b(),
+                        32,
+                    ),
+                    widget_selected_stroke: Color32::from_rgba_unmultiplied(
+                        accent_fill.r(),
+                        accent_fill.g(),
+                        accent_fill.b(),
+                        235,
+                    ),
+                    page_shadow: Shadow {
+                        offset: [0, 2],
+                        blur: 10,
+                        spread: 0,
+                        color: Color32::from_black_alpha(40),
+                    },
+                }
+            }
         }
     }
 }
@@ -154,19 +311,21 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         ThemeMode::Dark => egui::Visuals::dark(),
         ThemeMode::Light => egui::Visuals::light(),
     };
+    let radius = CornerRadius::same(units::CORNER_RADIUS);
     visuals.panel_fill = p.panel_bg;
     visuals.window_fill = p.panel_bg;
     visuals.extreme_bg_color = p.view_bg;
     visuals.faint_bg_color = p.view_alt_bg;
-    visuals.window_corner_radius = CornerRadius::same(5);
-    visuals.menu_corner_radius = CornerRadius::same(5);
-    visuals.window_stroke = Stroke::new(1.0_f32, p.card_stroke);
+    visuals.window_corner_radius = radius;
+    visuals.menu_corner_radius = radius;
+    // KDE HIG: overlaid dialogs/popups need a contrasting outline under dark schemes.
+    visuals.window_stroke = Stroke::new(1.0_f32, p.dialog_stroke);
     visuals.window_shadow = Shadow {
         offset: [0, 4],
         blur: 14,
         spread: 0,
         color: match mode {
-            ThemeMode::Dark => Color32::from_black_alpha(120),
+            ThemeMode::Dark => Color32::from_black_alpha(125),
             ThemeMode::Light => Color32::from_black_alpha(45),
         },
     };
@@ -175,7 +334,7 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         blur: 10,
         spread: 0,
         color: match mode {
-            ThemeMode::Dark => Color32::from_black_alpha(110),
+            ThemeMode::Dark => Color32::from_black_alpha(115),
             ThemeMode::Light => Color32::from_black_alpha(38),
         },
     };
@@ -184,9 +343,7 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.hyperlink_color = p.link;
     visuals.override_text_color = Some(p.text_primary);
 
-    // Breeze widgets: crisp 4px radius, 1px hairline borders, Breeze Blue hover/focus
-    let radius = CornerRadius::same(4);
-
+    // Breeze widgets: uniform Kirigami cornerRadius (5px), 1px borders, accent hover/focus
     visuals.widgets.noninteractive.bg_fill = p.panel_bg;
     visuals.widgets.noninteractive.weak_bg_fill = p.view_alt_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.card_stroke);
@@ -200,8 +357,8 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.hovered.bg_fill = match mode {
-        ThemeMode::Dark => Color32::from_rgb(46, 55, 63),
-        ThemeMode::Light => Color32::from_rgb(230, 243, 252),
+        ThemeMode::Dark => p.accent.lerp_to_gamma(p.card_bg, 0.84),
+        ThemeMode::Light => p.accent.lerp_to_gamma(p.card_bg, 0.86),
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent);
@@ -222,20 +379,20 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.widgets.open.corner_radius = radius;
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
 
-    // KDE HIG spacing & typography (Noto Sans 10pt body, 4/6/8px grid)
+    // KDE HIG spacing & typography (Kirigami Units + Noto Sans 10pt body)
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
-    style.spacing.window_margin = Margin::same(10);
-    style.spacing.indent = 14.0;
+    style.spacing.item_spacing = egui::vec2(units::MEDIUM_SPACING, units::SMALL_SPACING);
+    style.spacing.button_padding = egui::vec2(units::LARGE_SPACING, units::SMALL_SPACING);
+    style.spacing.window_margin = Margin::same(units::LARGE_SPACING as i8);
+    style.spacing.indent = units::GRID_UNIT - units::SMALL_SPACING;
     style.text_styles.insert(
         TextStyle::Heading,
         egui::FontId::new(15.5, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Body,
-        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        egui::FontId::new(13.3, egui::FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
@@ -363,15 +520,15 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(units::CORNER_RADIUS))
+        .inner_margin(Margin::same(units::LARGE_SPACING as i8))
 }
 
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(6, 2))
+        .inner_margin(Margin::symmetric(units::MEDIUM_SPACING as i8, 2))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().strong().color(fg));
         });
@@ -386,10 +543,10 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(6, 2))
+        .inner_margin(Margin::symmetric(units::MEDIUM_SPACING as i8, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = units::SMALL_SPACING;
                 status_dot(ui, fg);
                 ui.label(egui::RichText::new(text).small().strong().color(fg));
             });
@@ -397,13 +554,13 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
 }
 
 /// Breeze-styled primary action button (`#1e5774` + `#3daee9` outline in Breeze Dark,
-/// `#2980b9` + `#ffffff` in Breeze Light for AA/AAA contrast).
+/// `#2473a8` + `#ffffff` in Breeze Light for AA/AAA contrast).
 pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong().color(p.accent_text))
             .fill(p.accent_fill)
             .stroke(Stroke::new(1.0_f32, p.accent))
-            .corner_radius(CornerRadius::same(4)),
+            .corner_radius(CornerRadius::same(units::CORNER_RADIUS)),
     )
 }
 
@@ -473,4 +630,16 @@ fn breeze_accent_button_meets_wcag_aa_contrast() {
             "primary text contrast too low in {mode:?}"
         );
     }
+}
+
+#[test]
+fn kdeglobals_accent_color_parses_and_derives_aa_fill() {
+    let sample = "[Colors:Window]\nBackgroundNormal=32,35,38\n[General]\nAccentColor=233,61,88\n";
+    let parsed = parse_kde_accent_from_ini(sample).expect("parse AccentColor");
+    assert_eq!(parsed, Color32::from_rgb(233, 61, 88));
+    assert!(parse_kde_accent_from_ini("[General]\nName=BreezeDark\n").is_none());
+    let dark_fill = derive_accent_fill(parsed, Color32::from_rgb(252, 252, 252), true);
+    assert!(contrast(dark_fill, Color32::from_rgb(252, 252, 252)) >= 4.5);
+    let light_fill = derive_accent_fill(parsed, Color32::WHITE, false);
+    assert!(contrast(light_fill, Color32::WHITE) >= 4.5);
 }

@@ -322,12 +322,8 @@ pub fn main() -> Result<()> {
         std::env::set_var("MPMB_UI_SMOKE_DIR", dir);
     }
     let app = build_reader(pdf, reader_theme, smoke)?;
-    eframe::run_native(
-        "MPMB Linux Reader",
-        options(),
-        Box::new(|_| Ok(Box::new(app))),
-    )
-    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    eframe::run_native("MPMB Reader", options(), Box::new(|_| Ok(Box::new(app))))
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
 fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) -> Result<Reader> {
@@ -1996,7 +1992,7 @@ impl Reader {
 
         let frame = egui::Frame::window(&ctx.style())
             .fill(p.panel_bg)
-            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke))
+            .stroke(egui::Stroke::new(1.0_f32, p.dialog_stroke))
             .inner_margin(egui::Margin::ZERO);
         let allow_close_button = slot.dialog.alert_type != Some(2);
         egui::Modal::new(egui::Id::new(("mpmb-dialog-modal", slot.id)))
@@ -2187,7 +2183,7 @@ impl Reader {
         record_recent_file(&self.pdf.path);
         self.recent_files = load_recent_files();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "MPMB Reader — {}",
+            "{} — MPMB Reader",
             self.doc_title
         )));
     }
@@ -2767,9 +2763,14 @@ impl Reader {
         self.draw_menu_bar(ctx, p);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(10, 5))
+            .inner_margin(egui::Margin::symmetric(
+                theme::units::LARGE_SPACING as i8,
+                theme::units::SMALL_SPACING as i8,
+            ))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
+        let mut open_recent_target: Option<PathBuf> = None;
+        let mut trigger_browse_open = false;
         let panel = if self.layout.toolbar_position == ToolbarPosition::Top {
             egui::TopBottomPanel::top("toolbar")
         } else {
@@ -2779,8 +2780,8 @@ impl Reader {
             ui.visuals_mut().button_frame = false;
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.spacing_mut().button_padding.x = 7.;
+                    ui.spacing_mut().item_spacing.x = theme::units::MEDIUM_SPACING;
+                    ui.spacing_mut().button_padding.x = theme::units::LARGE_SPACING;
                     if ui
                         .selectable_label(self.sidebar_open, "Sidebar")
                         .on_hover_text("Toggle sidebar (Ctrl+B)")
@@ -2852,6 +2853,57 @@ impl Reader {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                         |ui| {
+                            // KDE HIG KHamburgerMenu: shown on toolbar when the menu bar is hidden
+                            // (omits Quit per HIG; Alt reveals the full menu bar).
+                            if !self.menu_bar_open {
+                                ui.menu_button("☰", |ui| {
+                                    if ui.button("Open PDF…    Ctrl+O").clicked() {
+                                        trigger_browse_open = true;
+                                        ui.close();
+                                    }
+                                    ui.menu_button("Open Recent", |ui| {
+                                        if self.recent_files.is_empty() {
+                                            ui.add_enabled(
+                                                false,
+                                                egui::Button::new("No recent sheets"),
+                                            );
+                                        } else {
+                                            for recent in &self.recent_files {
+                                                let label = recent
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_else(|| {
+                                                        recent.to_string_lossy().into_owned()
+                                                    });
+                                                if ui
+                                                    .button(label)
+                                                    .on_hover_text(
+                                                        recent.to_string_lossy().as_ref(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_recent_target = Some(recent.clone());
+                                                    ui.close();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if ui.button("Save Copy…    Ctrl+S").clicked() {
+                                        self.open_save_modal();
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    ui.menu_button("Customize Layout", |ui| {
+                                        self.draw_layout_menu_contents(ui);
+                                    });
+                                    if ui.button("Show Menu Bar    Alt").clicked() {
+                                        self.menu_bar_open = true;
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Open application menu (Alt)");
+                            }
                             if theme::accent_button(ui, p, "Save copy…")
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
                                 .clicked()
@@ -2878,6 +2930,11 @@ impl Reader {
                 });
             });
         });
+        if trigger_browse_open {
+            self.browse_and_open_pdf(ctx);
+        } else if let Some(path) = open_recent_target {
+            self.request_open_pdf(ctx, path);
+        }
     }
 
     fn draw_save_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2951,25 +3008,31 @@ impl Reader {
             } else {
                 &s.name
             };
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(name).strong().size(16.0)).truncate())
+            ui.vertical(|ui| {
+                // KDE HIG: 0 spacing between title and subtitle text.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(name).strong().size(15.5)).truncate(),
+                    )
                     .on_hover_text(name);
-                if !s.level.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::badge(ui, &format!("Lv {}", s.level), p.accent, p.accent_soft);
-                    });
+                    if !s.level.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(ui, &format!("Lv {}", s.level), p.accent, p.accent_soft);
+                        });
+                    }
+                });
+                if !s.class_and_levels.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&s.class_and_levels)
+                            .small()
+                            .color(p.text_secondary),
+                    );
                 }
             });
-            if !s.class_and_levels.is_empty() {
-                ui.label(
-                    egui::RichText::new(&s.class_and_levels)
-                        .small()
-                        .color(p.text_secondary),
-                );
-            }
             let has_vitals = !s.ac.is_empty() || !s.hp_max.is_empty() || !s.proficiency.is_empty();
             if has_vitals {
-                ui.add_space(4.0);
+                ui.add_space(theme::units::SMALL_SPACING);
                 ui.horizontal_wrapped(|ui| {
                     if !s.ac.is_empty() {
                         theme::badge(ui, &format!("AC {}", s.ac), p.text_primary, p.ro_badge_bg);
@@ -3050,7 +3113,7 @@ impl Reader {
             });
         } else {
             self.draw_character_card(ui, p);
-            ui.add_space(10.0);
+            ui.add_space(theme::units::LARGE_SPACING);
             ui.label(
                 egui::RichText::new("Bookmarks")
                     .strong()
@@ -3075,7 +3138,7 @@ impl Reader {
         }
         let side_frame = egui::Frame::new()
             .fill(p.panel_bg)
-            .inner_margin(egui::Margin::same(10))
+            .inner_margin(egui::Margin::same(theme::units::LARGE_SPACING as i8))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
         match self.layout.sidebar_position {

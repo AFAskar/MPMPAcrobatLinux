@@ -37,16 +37,16 @@ fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
 }
 
 fn sub_card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
 }
 
 fn crit_color(p: &Palette) -> (Color32, Color32) {
@@ -599,8 +599,8 @@ fn vital_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, highligh
             1.0_f32,
             if highlight { p.accent } else { p.card_stroke },
         ))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::symmetric(theme::units::LARGE_SPACING as i8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -768,8 +768,8 @@ fn draw_strike_card(
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if show_label {
