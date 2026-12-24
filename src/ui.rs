@@ -3627,18 +3627,17 @@ impl Reader {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Hide MPMB Tools bar")
-                                        .clicked()
-                                    {
+                                    let hide_btn =
+                                        ui.small_button("×").on_hover_text("Hide MPMB Tools bar");
+                                    theme::paint_focus_ring(ui, &hide_btn, p);
+                                    if hide_btn.clicked() {
                                         next_pos = Some(ToolsBarPosition::Hidden);
                                     }
-                                    if ui
+                                    let pop_btn = ui
                                         .small_button("↗")
-                                        .on_hover_text("Pop out MPMB Tools into a floating window")
-                                        .clicked()
-                                    {
+                                        .on_hover_text("Pop out MPMB Tools into a floating window");
+                                    theme::paint_focus_ring(ui, &pop_btn, p);
+                                    if pop_btn.clicked() {
                                         next_pos = Some(ToolsBarPosition::Popout);
                                     }
                                     let flip_label = if self.layout.tools_bar_position
@@ -3655,11 +3654,10 @@ impl Reader {
                                     } else {
                                         "Dock MPMB Tools at top"
                                     };
-                                    if ui
-                                        .small_button(flip_label)
-                                        .on_hover_text(flip_hint)
-                                        .clicked()
-                                    {
+                                    let flip_btn =
+                                        ui.small_button(flip_label).on_hover_text(flip_hint);
+                                    theme::paint_focus_ring(ui, &flip_btn, p);
+                                    if flip_btn.clicked() {
                                         next_pos = Some(
                                             if self.layout.tools_bar_position
                                                 == ToolsBarPosition::Top
@@ -3738,19 +3736,15 @@ impl Reader {
                     ui.separator();
 
                     if !self.combat_open {
-                        // Page navigation group
-                        if ui
-                            .add_enabled(self.page > 0, egui::Button::new("◀"))
-                            .on_hover_text("Previous page (PageUp)")
-                            .clicked()
-                        {
-                            self.go_to_page(self.page - 1, page_count);
-                        }
-                        let page_edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.page_jump_buf)
-                                .desired_width(32.0)
-                                .horizontal_align(egui::Align::Center),
-                        );
+                        // Direct page jump input (PageUp/PageDown/Home/End/scroll handle stepping)
+                        ui.label(egui::RichText::new("Page").small().color(p.text_secondary));
+                        let page_edit = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.page_jump_buf)
+                                    .desired_width(32.0)
+                                    .horizontal_align(egui::Align::Center),
+                            )
+                            .on_hover_text("Type a page number and press Enter");
                         if page_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
                                 self.go_to_page(num - 1, page_count);
@@ -3765,13 +3759,6 @@ impl Reader {
                         ui.label(
                             egui::RichText::new(format!("/ {page_count}")).color(p.text_secondary),
                         );
-                        if ui
-                            .add_enabled(self.page + 1 < page_count, egui::Button::new("▶"))
-                            .on_hover_text("Next page (PageDown)")
-                            .clicked()
-                        {
-                            self.go_to_page(self.page + 1, page_count);
-                        }
                     }
 
                     ui.with_layout(
@@ -3780,53 +3767,65 @@ impl Reader {
                             // KDE HIG KHamburgerMenu: shown on toolbar when the menu bar is hidden
                             // (omits Quit per HIG; Alt reveals the full menu bar).
                             if !self.menu_bar_open {
-                                ui.menu_button("☰", |ui| {
-                                    if ui.button("Open PDF…    Ctrl+O").clicked() {
-                                        trigger_browse_open = true;
-                                        ui.close();
-                                    }
-                                    ui.menu_button("Open Recent", |ui| {
-                                        if self.recent_files.is_empty() {
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Button::new("No recent sheets"),
-                                            );
-                                        } else {
-                                            for recent in &self.recent_files {
-                                                let label = recent
-                                                    .file_name()
-                                                    .map(|n| n.to_string_lossy().into_owned())
-                                                    .unwrap_or_else(|| {
-                                                        recent.to_string_lossy().into_owned()
-                                                    });
-                                                if ui
-                                                    .button(label)
-                                                    .on_hover_text(
-                                                        recent.to_string_lossy().as_ref(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    open_recent_target = Some(recent.clone());
-                                                    ui.close();
+                                let menu_resp = ui
+                                    .menu_button("☰", |ui| {
+                                        if ui.button("Open PDF…    Ctrl+O").clicked() {
+                                            trigger_browse_open = true;
+                                            ui.close();
+                                        }
+                                        ui.menu_button("Open Recent", |ui| {
+                                            if self.recent_files.is_empty() {
+                                                ui.add_enabled(
+                                                    false,
+                                                    egui::Button::new("No recent sheets"),
+                                                );
+                                            } else {
+                                                for recent in &self.recent_files {
+                                                    let label = recent
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_else(|| {
+                                                            recent.to_string_lossy().into_owned()
+                                                        });
+                                                    if ui
+                                                        .button(label)
+                                                        .on_hover_text(
+                                                            recent.to_string_lossy().as_ref(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        open_recent_target = Some(recent.clone());
+                                                        ui.close();
+                                                    }
                                                 }
                                             }
+                                        });
+                                        if ui.button("Save Copy…    Ctrl+S").clicked() {
+                                            self.open_save_modal();
+                                            ui.close();
                                         }
-                                    });
-                                    if ui.button("Save Copy…    Ctrl+S").clicked() {
-                                        self.open_save_modal();
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                    ui.menu_button("Customize Layout", |ui| {
-                                        self.draw_layout_menu_contents(ui);
-                                    });
-                                    if ui.button("Show Menu Bar    Alt").clicked() {
-                                        self.menu_bar_open = true;
-                                        ui.close();
-                                    }
-                                })
-                                .response
-                                .on_hover_text("Open application menu (Alt)");
+                                        ui.separator();
+                                        ui.menu_button("Customize Layout", |ui| {
+                                            self.draw_layout_menu_contents(ui);
+                                        });
+                                        let theme_label = match self.theme_mode {
+                                            ThemeMode::Dark => "Switch to Light Mode",
+                                            ThemeMode::Light => "Switch to Dark Mode",
+                                        };
+                                        if ui.button(theme_label).clicked() {
+                                            self.theme_mode = self.theme_mode.toggled();
+                                            set_active_theme(self.theme_mode);
+                                            ui.close();
+                                        }
+                                        if ui.button("Show Menu Bar    Alt").clicked() {
+                                            self.menu_bar_open = true;
+                                            self.menu_nav.open(TopMenu::File);
+                                            ui.close();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Open application menu (Alt)");
+                                theme::paint_focus_ring(ui, &menu_resp, p);
                             }
                             if theme::accent_button(ui, p, "Save copy…")
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
@@ -3836,18 +3835,6 @@ impl Reader {
                             }
                             if self.unsaved || self.editor.dirty {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
-                            }
-                            let theme_label = match self.theme_mode {
-                                ThemeMode::Dark => "Light mode",
-                                ThemeMode::Light => "Dark mode",
-                            };
-                            if ui
-                                .button(theme_label)
-                                .on_hover_text("Switch color theme (Dark / Light)")
-                                .clicked()
-                            {
-                                self.theme_mode = self.theme_mode.toggled();
-                                set_active_theme(self.theme_mode);
                             }
                         },
                     );
@@ -4886,11 +4873,7 @@ impl Reader {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.menu_button(egui::RichText::new("Layout").small(), |ui| {
-                            self.draw_layout_menu_contents(ui);
-                        });
                         if !self.combat_open {
-                            ui.separator();
                             let pct_int = self.zoom.percent().round() as i32;
                             let is_fit = self.zoom.is_fit_width();
                             let zoom_hint = if is_fit {
@@ -4898,15 +4881,15 @@ impl Reader {
                             } else {
                                 "Click to fit page in window (Ctrl+0) · Ctrl+1 for 100%"
                             };
-                            if ui
+                            let zoom_btn = ui
                                 .add(egui::Button::new(
                                     egui::RichText::new(format!("{pct_int}%"))
                                         .small()
                                         .monospace(),
                                 ))
-                                .on_hover_text(zoom_hint)
-                                .clicked()
-                            {
+                                .on_hover_text(zoom_hint);
+                            theme::paint_focus_ring(ui, &zoom_btn, p);
+                            if zoom_btn.clicked() {
                                 if is_fit {
                                     self.zoom.set_100();
                                 } else {
@@ -4914,21 +4897,35 @@ impl Reader {
                                 }
                                 self.apply_zoom_immediately(ctx);
                             }
-                            if ui
-                                .small_button("+")
-                                .on_hover_text("Zoom in (Ctrl+=)")
-                                .clicked()
-                            {
+                            // Clickable + / − step controls (not redundant Tab stops: the slider
+                            // itself handles keyboard arrow zoom and Ctrl+= / Ctrl+- step by 5%).
+                            let plus_resp = ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new(" + ").small().strong())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Zoom in 5% (Ctrl+=)");
+                            if plus_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    plus_resp.rect,
+                                    egui::CornerRadius::same(theme::units::CORNER_RADIUS),
+                                    p.accent_soft,
+                                );
+                            }
+                            if plus_resp.clicked() {
                                 self.zoom.zoom_in();
                                 self.apply_zoom_immediately(ctx);
                             }
                             let mut pct = self.zoom.percent();
                             ui.spacing_mut().slider_width = 120.0;
-                            let slider = ui.add(
-                                egui::Slider::new(&mut pct, 50.0..=250.0)
-                                    .show_value(false)
-                                    .drag_value_speed(0.25),
-                            );
+                            let slider = ui
+                                .add(
+                                    egui::Slider::new(&mut pct, 50.0..=250.0)
+                                        .show_value(false)
+                                        .drag_value_speed(0.25),
+                                )
+                                .on_hover_text("Drag, scroll, or use ←/→ when focused to zoom");
+                            theme::paint_focus_ring(ui, &slider, p);
                             if slider.changed() {
                                 self.zoom.set_manual(pct / 100.0);
                                 if slider.dragged() {
@@ -4966,11 +4963,20 @@ impl Reader {
                                     self.mark_zoom_changed(ctx);
                                 }
                             }
-                            if ui
-                                .small_button("−")
-                                .on_hover_text("Zoom out (Ctrl+-)")
-                                .clicked()
-                            {
+                            let minus_resp = ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new(" − ").small().strong())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Zoom out 5% (Ctrl+-)");
+                            if minus_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    minus_resp.rect,
+                                    egui::CornerRadius::same(theme::units::CORNER_RADIUS),
+                                    p.accent_soft,
+                                );
+                            }
+                            if minus_resp.clicked() {
                                 self.zoom.zoom_out();
                                 self.apply_zoom_immediately(ctx);
                             }
