@@ -852,7 +852,7 @@ impl Launcher {
                 } else {
                     p.accent_soft
                 })
-                .corner_radius(egui::CornerRadius::same(6))
+                .corner_radius(egui::CornerRadius::same(4))
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.label(
@@ -2692,7 +2692,7 @@ impl Reader {
             ToolsBarPosition::Top | ToolsBarPosition::Bottom => {
                 let bar_frame = egui::Frame::new()
                     .fill(p.panel_bg)
-                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
                 let panel = if self.layout.tools_bar_position == ToolsBarPosition::Top {
                     egui::TopBottomPanel::top("mpmb-tools-bar")
@@ -2701,6 +2701,7 @@ impl Reader {
                 };
                 let mut next_pos: Option<ToolsBarPosition> = None;
                 panel.frame(bar_frame).show(ctx, |ui| {
+                    ui.visuals_mut().button_frame = false;
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             self.render_mpmb_tools_buttons(ctx, ui, &items);
@@ -2766,7 +2767,7 @@ impl Reader {
         self.draw_menu_bar(ctx, p);
         let toolbar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(12, 7))
+            .inner_margin(egui::Margin::symmetric(10, 5))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         let busy = !self.rt.is_available();
         let panel = if self.layout.toolbar_position == ToolbarPosition::Top {
@@ -2775,6 +2776,7 @@ impl Reader {
             egui::TopBottomPanel::bottom("toolbar")
         };
         panel.frame(toolbar_frame).show(ctx, |ui| {
+            ui.visuals_mut().button_frame = false;
             ui.add_enabled_ui(!busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -2928,7 +2930,7 @@ impl Reader {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(p.err_bg)
-                        .corner_radius(egui::CornerRadius::same(6))
+                        .corner_radius(egui::CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new(error).color(p.err));
@@ -3795,11 +3797,12 @@ impl Reader {
     fn draw_status_bar(&mut self, ctx: &egui::Context, p: &Palette, page_count: i32) {
         let bar_frame = egui::Frame::new()
             .fill(p.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(12, 5))
+            .inner_margin(egui::Margin::symmetric(10, 4))
             .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
         egui::TopBottomPanel::bottom("status_bar")
             .frame(bar_frame)
             .show(ctx, |ui| {
+                ui.visuals_mut().button_frame = false;
                 ui.horizontal(|ui| {
                     let dot_color = if self.status_is_error {
                         p.err
@@ -4139,7 +4142,7 @@ impl eframe::App for Reader {
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(palette.err_bg)
-                        .corner_radius(egui::CornerRadius::same(6))
+                        .corner_radius(egui::CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new(error).color(palette.err));
@@ -4788,7 +4791,7 @@ impl Dialog {
                     text = text.strong();
                 }
                 if is_red {
-                    text = text.color(egui::Color32::from_rgb(200, 32, 32));
+                    text = text.color(egui::Color32::from_rgb(218, 68, 83));
                 }
                 text
             };
@@ -4900,7 +4903,7 @@ impl Dialog {
                                 1.0_f32,
                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                             ))
-                            .corner_radius(egui::CornerRadius::same(6))
+                            .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::same(6));
                         list_frame.show(ui, |ui| {
                             ui.set_width(list_w);

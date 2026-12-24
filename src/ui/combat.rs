@@ -37,29 +37,29 @@ fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(10))
 }
 
 fn sub_card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(8))
 }
 
 fn crit_color(p: &Palette) -> (Color32, Color32) {
-    // Purple accent matching CombatDashboard critical hit styling
+    // Breeze ForegroundVisited purple accent for critical hit styling
     if p.canvas_bg.r() < 128 {
         (
-            Color32::from_rgb(209, 167, 250),
-            Color32::from_rgba_unmultiplied(150, 90, 220, 48),
+            Color32::from_rgb(186, 134, 212),
+            Color32::from_rgba_unmultiplied(155, 89, 182, 42),
         )
     } else {
         (
-            Color32::from_rgb(113, 56, 161),
-            Color32::from_rgba_unmultiplied(113, 56, 161, 24),
+            Color32::from_rgb(122, 62, 148),
+            Color32::from_rgba_unmultiplied(155, 89, 182, 24),
         )
     }
 }
@@ -599,7 +599,7 @@ fn vital_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, highligh
             1.0_f32,
             if highlight { p.accent } else { p.card_stroke },
         ))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -768,7 +768,7 @@ fn draw_strike_card(
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
