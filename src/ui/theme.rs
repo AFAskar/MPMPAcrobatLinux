@@ -556,6 +556,84 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, color);
 }
 
+/// Compact Breeze-style stacked ▲/▼ numeric stepper shared across dialogs and
+/// the Combat Dashboard so every increment/decrement control looks consistent
+/// without consuming horizontal layout budget.
+pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
+    let mut delta = 0_i64;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        ui.vertical(|ui| {
+            let btn_size = egui::vec2(14.0, 11.0);
+            for (step, up, enabled, tip, radius) in [
+                (
+                    1_i64,
+                    true,
+                    can_inc,
+                    "Increase value",
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 3,
+                        sw: 0,
+                        se: 0,
+                    },
+                ),
+                (
+                    -1_i64,
+                    false,
+                    can_dec,
+                    "Decrease value",
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 0,
+                        se: 3,
+                    },
+                ),
+            ] {
+                ui.add_enabled_ui(enabled, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let visuals = ui.style().interact(&resp);
+                        ui.painter().rect(
+                            rect,
+                            radius,
+                            visuals.bg_fill,
+                            visuals.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let c = rect.center();
+                        let dx = 3.0;
+                        let dy = 2.0;
+                        let pts = if up {
+                            vec![
+                                egui::pos2(c.x - dx, c.y + dy),
+                                egui::pos2(c.x + dx, c.y + dy),
+                                egui::pos2(c.x, c.y - dy),
+                            ]
+                        } else {
+                            vec![
+                                egui::pos2(c.x - dx, c.y - dy),
+                                egui::pos2(c.x + dx, c.y - dy),
+                                egui::pos2(c.x, c.y + dy),
+                            ]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            pts,
+                            visuals.fg_stroke.color,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    if resp.on_hover_text(tip).clicked() {
+                        delta += step;
+                    }
+                });
+            }
+        });
+    });
+    delta
+}
+
 pub fn status_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)

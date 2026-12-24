@@ -3658,7 +3658,8 @@ impl Reader {
                 };
                 let mut next_pos: Option<ToolsBarPosition> = None;
                 panel.frame(bar_frame).show(ctx, |ui| {
-                    ui.visuals_mut().button_frame = false;
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             self.render_mpmb_tools_buttons(ctx, ui, p, &items);
@@ -5450,6 +5451,8 @@ fn option_leaves(value: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<Strin
             path.push(name.clone());
             if let Some(n) = v.as_i64() {
                 out.push((path.clone(), n))
+            } else if let Some(b) = v.as_bool() {
+                out.push((path.clone(), if b { 1 } else { -1 }))
             } else {
                 option_leaves(v, path, out)
             }
@@ -5463,6 +5466,8 @@ fn select_option(value: &mut Value, path: &[String], multiple: bool) {
             for v in object.values_mut() {
                 if let Some(n) = v.as_i64() {
                     *v = json!(-n.abs().max(1));
+                } else if v.is_boolean() {
+                    *v = json!(false);
                 } else {
                     clear(v)
                 }
@@ -5476,12 +5481,16 @@ fn select_option(value: &mut Value, path: &[String], multiple: bool) {
     for key in path {
         current = &mut current[key];
     }
-    let old = current.as_i64().unwrap_or(-1);
-    *current = json!(if multiple && old > 0 {
-        -old
+    if let Some(old_bool) = current.as_bool() {
+        *current = json!(if multiple { !old_bool } else { true });
     } else {
-        old.abs().max(1)
-    });
+        let old = current.as_i64().unwrap_or(-1);
+        *current = json!(if multiple && old > 0 {
+            -old
+        } else {
+            old.abs().max(1)
+        });
+    }
 }
 struct HoistedAction {
     element: Value,
@@ -5525,11 +5534,13 @@ fn dialog_control_min_height(e: &Value, kind: &str) -> Option<f32> {
 
 fn static_text_wrap_width(e: &Value, display: &str, wrap_budget: f32) -> Option<f32> {
     let cap = wrap_budget.max(220.0);
+    let wraps = e["wrap_name"].as_bool().unwrap_or(false);
+    let min_w = if wraps { 48.0 } else { 120.0 };
     if let Some(w) = e["width"].as_f64().filter(|w| *w > 0.0) {
-        Some((w as f32).clamp(120.0, cap))
+        Some((w as f32).clamp(min_w, cap))
     } else if let Some(cw) = e["char_width"].as_f64().filter(|cw| *cw > 0.0) {
-        Some((cw as f32 * 6.8).clamp(120.0, cap))
-    } else if e["wrap_name"].as_bool().unwrap_or(false) || display.chars().count() > 64 {
+        Some((cw as f32 * 6.8).clamp(min_w, cap))
+    } else if wraps || display.chars().count() > 64 {
         Some(cap)
     } else {
         None
@@ -5749,6 +5760,13 @@ impl Dialog {
         let id = e["item_id"].as_str().unwrap_or("");
         let kind = e["type"].as_str().unwrap_or("view");
         if self.visible[id] == false || e["height"].as_i64().unwrap_or(0) < 0 {
+            // In Acrobat ADM dialogs, hiding a fixed-height leaf control preserves its
+            // vertical row slot so adjacent columns (e.g. Point Buy total) stay aligned.
+            if self.visible[id] == false && e["elements"].is_null() {
+                if let Some(min_h) = dialog_control_min_height(e, kind) {
+                    ui.allocate_space(egui::vec2(0.0, min_h));
+                }
+            }
             return None;
         }
         if skip_primary_actions && self.is_primary_action(e) {
@@ -5780,7 +5798,7 @@ impl Dialog {
                     Some("align_row" | "align_distribute")
                 ) {
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.vertical(|ui| {
@@ -5840,13 +5858,32 @@ impl Dialog {
                 "static_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
                     let display = dialog_display_text(s);
-                    if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
-                        ui.scope(|ui| {
-                            ui.set_max_width(max_w);
-                            ui.add(egui::Label::new(styled_text(s)).wrap());
-                        });
-                    } else {
-                        ui.label(styled_text(s));
+                    let alignment = e["alignment"].as_str();
+                    let draw_label = |ui: &mut egui::Ui| {
+                        if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
+                            ui.scope(|ui| {
+                                ui.set_max_width(max_w);
+                                ui.add(egui::Label::new(styled_text(s)).wrap());
+                            });
+                        } else {
+                            ui.label(styled_text(s));
+                        }
+                    };
+                    match alignment {
+                        Some("align_right") => {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    draw_label(ui);
+                                },
+                            );
+                        }
+                        Some("align_center") => {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                                draw_label(ui);
+                            });
+                        }
+                        _ => draw_label(ui),
                     }
                 }
                 "link_text" => {
@@ -6011,6 +6048,9 @@ impl Dialog {
                         && !e["PopupEdit"].as_bool().unwrap_or(false)
                         && !readonly;
                     ui.horizontal(|ui| {
+                        if spin {
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                        }
                         let edit = if e["multiline"].as_bool().unwrap_or(false)
                             || e["char_height"].as_i64().unwrap_or(1) > 1
                         {
@@ -6018,7 +6058,7 @@ impl Dialog {
                         } else {
                             egui::TextEdit::singleline(&mut text)
                                 .password(e["password"].as_bool().unwrap_or(false))
-                                .desired_width(width)
+                                .desired_width(if spin { width.max(28.0) } else { width })
                         };
                         let response = ui.add(edit.interactive(!readonly));
                         if wants_focus {
@@ -6033,24 +6073,21 @@ impl Dialog {
                             reply = Some(json!({"event":id}));
                         }
                         if spin {
-                            let current = value
-                                .as_str()
-                                .and_then(|s| s.trim().parse::<i64>().ok())
-                                .unwrap_or(0);
-                            if ui
-                                .small_button("−")
-                                .on_hover_text("Decrease value")
-                                .clicked()
-                            {
-                                *value = json!(current.saturating_sub(1).to_string());
-                                reply = Some(json!({"event":id}));
+                            let mut step = theme::spin_stepper(ui, true, true);
+                            if response.has_focus() {
+                                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                                    step += 1;
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                    step -= 1;
+                                }
                             }
-                            if ui
-                                .small_button("+")
-                                .on_hover_text("Increase value")
-                                .clicked()
-                            {
-                                *value = json!(current.saturating_add(1).to_string());
+                            if step != 0 {
+                                let current = value
+                                    .as_str()
+                                    .and_then(|s| s.trim().parse::<i64>().ok())
+                                    .unwrap_or(0);
+                                *value = json!(current.saturating_add(step).to_string());
                                 reply = Some(json!({"event":id}));
                             }
                         }
@@ -8028,5 +8065,28 @@ mod dialog_tests {
     fn native_window_options_set_desktop_app_id() {
         assert_eq!(options().viewport.app_id.as_deref(), Some(APP_ID));
         assert_eq!(dialog_options().viewport.app_id.as_deref(), Some(APP_ID));
+    }
+
+    #[test]
+    fn option_leaves_and_select_option_support_boolean_popup_entries() {
+        let mut popup = json!({
+            "*7th ability*": true,
+            "Honor": false,
+            "Sanity": false,
+        });
+        let mut leaves = Vec::new();
+        option_leaves(&popup, &mut Vec::new(), &mut leaves);
+        assert_eq!(
+            leaves,
+            vec![
+                (vec!["*7th ability*".into()], 1),
+                (vec!["Honor".into()], -1),
+                (vec!["Sanity".into()], -1),
+            ]
+        );
+        select_option(&mut popup, &["Honor".into()], false);
+        assert_eq!(popup["*7th ability*"], json!(false));
+        assert_eq!(popup["Honor"], json!(true));
+        assert_eq!(popup["Sanity"], json!(false));
     }
 }

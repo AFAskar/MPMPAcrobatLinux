@@ -564,20 +564,12 @@ pub fn draw_combat_dashboard(
                             sub_card_frame(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(lbl).strong().color(p.accent));
-                                    if ui.small_button("−").clicked() {
-                                        mutations.push(SheetMutation::AdjustNumericField {
-                                            field: field.into(),
-                                            delta: -1,
-                                            min: 0,
-                                            max_field: None,
-                                            blank_default_from_field: None,
-                                        });
-                                    }
                                     ui.label(RichText::new(cur.to_string()).strong());
-                                    if ui.small_button("+").clicked() {
+                                    let delta = theme::spin_stepper(ui, cur > 0, true);
+                                    if delta != 0 {
                                         mutations.push(SheetMutation::AdjustNumericField {
                                             field: field.into(),
-                                            delta: 1,
+                                            delta: delta as i32,
                                             min: 0,
                                             max_field: None,
                                             blank_default_from_field: None,
@@ -1218,27 +1210,17 @@ fn draw_resources_and_slots_card(
                                 };
                                 ui.label(RichText::new(sub).small().color(p.text_muted));
                             });
-                            if ui.small_button("−").clicked() {
+                            let delta = theme::spin_stepper(ui, used > 0, max == 0 || used < max);
+                            if delta != 0 {
                                 mutations.push(SheetMutation::AdjustNumericField {
                                     field: r.used_field.clone(),
-                                    delta: -1,
+                                    delta: delta as i32,
                                     min: 0,
-                                    max_field: None,
-                                    blank_default_from_field: None,
-                                });
-                            }
-                            if ui
-                                .add_enabled(
-                                    max == 0 || used < max,
-                                    egui::Button::new("+ Use").small(),
-                                )
-                                .clicked()
-                            {
-                                mutations.push(SheetMutation::AdjustNumericField {
-                                    field: r.used_field.clone(),
-                                    delta: 1,
-                                    min: 0,
-                                    max_field: Some(format!("Limited Feature Max Usages {}", r.id)),
+                                    max_field: if delta > 0 {
+                                        Some(format!("Limited Feature Max Usages {}", r.id))
+                                    } else {
+                                        None
+                                    },
                                     blank_default_from_field: None,
                                 });
                             }
