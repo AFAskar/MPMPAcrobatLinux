@@ -37,29 +37,29 @@ fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
 }
 
 fn sub_card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel_bg)
         .stroke(Stroke::new(1.0_f32, p.card_stroke))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
 }
 
 fn crit_color(p: &Palette) -> (Color32, Color32) {
-    // Purple accent matching CombatDashboard critical hit styling
+    // Breeze ForegroundVisited purple accent for critical hit styling
     if p.canvas_bg.r() < 128 {
         (
-            Color32::from_rgb(209, 167, 250),
-            Color32::from_rgba_unmultiplied(150, 90, 220, 48),
+            Color32::from_rgb(186, 134, 212),
+            Color32::from_rgba_unmultiplied(155, 89, 182, 42),
         )
     } else {
         (
-            Color32::from_rgb(113, 56, 161),
-            Color32::from_rgba_unmultiplied(113, 56, 161, 24),
+            Color32::from_rgb(122, 62, 148),
+            Color32::from_rgba_unmultiplied(155, 89, 182, 24),
         )
     }
 }
@@ -564,20 +564,12 @@ pub fn draw_combat_dashboard(
                             sub_card_frame(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(lbl).strong().color(p.accent));
-                                    if ui.small_button("−").clicked() {
-                                        mutations.push(SheetMutation::AdjustNumericField {
-                                            field: field.into(),
-                                            delta: -1,
-                                            min: 0,
-                                            max_field: None,
-                                            blank_default_from_field: None,
-                                        });
-                                    }
                                     ui.label(RichText::new(cur.to_string()).strong());
-                                    if ui.small_button("+").clicked() {
+                                    let delta = theme::spin_stepper(ui, cur > 0, true, true);
+                                    if delta != 0 {
                                         mutations.push(SheetMutation::AdjustNumericField {
                                             field: field.into(),
-                                            delta: 1,
+                                            delta: delta as i32,
                                             min: 0,
                                             max_field: None,
                                             blank_default_from_field: None,
@@ -599,8 +591,8 @@ fn vital_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, highligh
             1.0_f32,
             if highlight { p.accent } else { p.card_stroke },
         ))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::symmetric(theme::units::LARGE_SPACING as i8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -768,8 +760,8 @@ fn draw_strike_card(
     egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(8))
+        .corner_radius(CornerRadius::same(theme::units::CORNER_RADIUS))
+        .inner_margin(Margin::same(theme::units::LARGE_SPACING as i8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if show_label {
@@ -1218,27 +1210,18 @@ fn draw_resources_and_slots_card(
                                 };
                                 ui.label(RichText::new(sub).small().color(p.text_muted));
                             });
-                            if ui.small_button("−").clicked() {
+                            let delta =
+                                theme::spin_stepper(ui, used > 0, max == 0 || used < max, true);
+                            if delta != 0 {
                                 mutations.push(SheetMutation::AdjustNumericField {
                                     field: r.used_field.clone(),
-                                    delta: -1,
+                                    delta: delta as i32,
                                     min: 0,
-                                    max_field: None,
-                                    blank_default_from_field: None,
-                                });
-                            }
-                            if ui
-                                .add_enabled(
-                                    max == 0 || used < max,
-                                    egui::Button::new("+ Use").small(),
-                                )
-                                .clicked()
-                            {
-                                mutations.push(SheetMutation::AdjustNumericField {
-                                    field: r.used_field.clone(),
-                                    delta: 1,
-                                    min: 0,
-                                    max_field: Some(format!("Limited Feature Max Usages {}", r.id)),
+                                    max_field: if delta > 0 {
+                                        Some(format!("Limited Feature Max Usages {}", r.id))
+                                    } else {
+                                        None
+                                    },
                                     blank_default_from_field: None,
                                 });
                             }

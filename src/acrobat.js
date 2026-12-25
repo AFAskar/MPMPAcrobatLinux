@@ -287,10 +287,12 @@ var __host = (function () {
   function focusField(n,index){
     const f=n===null?null:fields[n];if(n!==null&&!f)throw Error('Unknown field '+n);
     if(f&&index===undefined){index=f._widgets.map(w=>w.page>=0).indexOf(true);if(index<0)index=0;}
-    if(data.focus===n&&(!f||(data.focusWidget||0)===index))return;
+    if(data.focus===n&&(!f||(data.focusWidget||0)===index))return false;
     const previous=fields[data.focus],previousWidget=data.focusWidget||0;data.focus=null;data.focusWidget=0;
-    if(previous)eventRun(previous,'Bl',previous.value,undefined,undefined,previousWidget);
-    if(f){data.focus=n;data.focusWidget=index;const page=f._widgets[index]&&f._widgets[index].page;if(page>=0)globalThis.pageNum=page;eventRun(f,'Fo',f.value,undefined,undefined,index);}
+    let ranAction=false;
+    if(previous){if(hasWidgetAction(previous,'Bl',previousWidget))ranAction=true;eventRun(previous,'Bl',previous.value,undefined,undefined,previousWidget);}
+    if(f){data.focus=n;data.focusWidget=index;const page=f._widgets[index]&&f._widgets[index].page;if(page>=0)globalThis.pageNum=page;if(hasWidgetAction(f,'Fo',index))ranAction=true;eventRun(f,'Fo',f.value,undefined,undefined,index);}
+    return ranAction;
   }
   // Applying the desktop editor completes a user edit, including leaving the
   // field. Programmatic edit/value assignment remains a separate operation.
@@ -315,12 +317,23 @@ var __host = (function () {
     if(globalThis.calculate&&app.calculate)calculateNow();
     return true;
   }
+  function hasWidgetAction(f,key,index){
+    const w=f._widgets[index];
+    if(w&&w.actions&&Object.prototype.hasOwnProperty.call(w.actions,key))return !!w.actions[key];
+    return !!(f._actions&&f._actions[key]);
+  }
   function activate(n,index=0,modifiers={}){
-    const f=fields[n];if(!f)throw Error('Unknown field '+n);focusField(n,index);
+    const f=fields[n];if(!f)throw Error('Unknown field '+n);
+    const before=revision;
+    const ranFocus=focusField(n,index);
     const mouse={shift:!!modifiers.shift,modifier:!!modifiers.modifier};
+    const ranDown=hasWidgetAction(f,'D',index);
     eventRun(f,'D',f.value,mouse,undefined,index);
-    if(!f.readonly&&(f.type==='checkbox'||f.type==='radiobutton'))f.checkThisBox(index,f.type==='radiobutton'||!f.isBoxChecked(index));
-    eventRun(f,'U',f.value,mouse,undefined,index);if(globalThis.calculate&&app.calculate)calculateNow();
+    const toggled=!f.readonly&&(f.type==='checkbox'||f.type==='radiobutton');
+    if(toggled)f.checkThisBox(index,f.type==='radiobutton'||!f.isBoxChecked(index));
+    const ranUp=hasWidgetAction(f,'U',index);
+    eventRun(f,'U',f.value,mouse,undefined,index);
+    if((ranFocus||toggled||ranDown||ranUp||revision!==before)&&globalThis.calculate&&app.calculate)calculateNow();
   }
   function pageWidgets(page){const result=[];for(const n of names){const f=fields[n];f._widgets.forEach((w,index)=>{const display=widgetDisplay(f,index);if(w.page===page&&display!==1&&display!==3)result.push({name:n,index,rect:w.rect,type:f.type,readonly:f.readonly})})}return result;}
   function syncDesktopClock(host) {
@@ -378,6 +391,7 @@ var __host = (function () {
   }
   return {activate,focusField,userEdit,selectChoice,pageWidgets,widgetDisplay,setWidgetDisplay,widgetRect,setWidgetRect,menuItems,popup,get revision(){return revision},markDirty(){revision++},recordError(e){errors.push(e)},fields,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
     consoleView(){return copyData(consoleState)},
+    highlightState(){return {enabled:!!__appState.runtimeHighlight,color:copyData(__appState.runtimeHighlightColor||['RGB',0.9,0.9,1])}},
     consoleVisible(visible){consoleState.visible=!!visible},
     consolePrint(message){consoleState.messages.push({document:data.file,text:message});__log(message)},
     consoleClear(){consoleState.messages.length=0},

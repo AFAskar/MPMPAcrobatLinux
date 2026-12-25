@@ -53,7 +53,7 @@ impl DesktopBridge {
         }
     }
 
-    fn mark_closed(&self) {
+    pub(super) fn mark_closed(&self) {
         self.closed.store(true, Ordering::Relaxed);
     }
 
