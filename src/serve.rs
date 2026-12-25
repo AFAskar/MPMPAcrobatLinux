@@ -287,7 +287,8 @@ const EXTRACT_STATE_FN_JS: &str = r#"(function(includeMenus){
       hpCurrent:gv('HP Current'),
       hpMax:gv('HP Max'),
       hpTemp:gv('HP Temp'),
-      inspiration:gb('Inspiration')
+      inspiration:gb('Inspiration'),
+      passivePerception:gv('Passive Perception')
     },
     spellcasting:{
       dc1:gv('Spell save DC 1'),

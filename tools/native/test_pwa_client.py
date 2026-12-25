@@ -118,9 +118,30 @@ PWA_HARNESS = textwrap.dedent(
     let confirmHandler = () => true;
     let nextTimerId = 1;
     const scheduledTimers = new Map();
+    const storageMap = new Map();
+    let throwOnStorage = false;
+    const playSubButtons = ['actions', 'abilities', 'skills', 'spells'].map((sub) => {
+      const b = element(`play-tab-${sub}`, 'BUTTON');
+      b.dataset.playSub = sub;
+      return b;
+    });
+    const skillFilterButtons = ['all', 'prof'].map((flt) => {
+      const b = element(`skill-flt-${flt}`, 'BUTTON');
+      b.dataset.skillFilter = flt;
+      return b;
+    });
     const context = {
       navigator: { onLine: true },
-      localStorage: { getItem() { return ''; }, setItem() {} },
+      localStorage: {
+        getItem(k) {
+          if (throwOnStorage) throw new Error('storage blocked');
+          return storageMap.has(k) ? storageMap.get(k) : '';
+        },
+        setItem(k, v) {
+          if (throwOnStorage) throw new Error('storage quota');
+          storageMap.set(k, String(v));
+        },
+      },
       window: { addEventListener() {}, open() {}, innerWidth: 1000, devicePixelRatio: 1 },
       document: {
         activeElement: null,
@@ -129,6 +150,8 @@ PWA_HARNESS = textwrap.dedent(
         querySelector() { return null; },
         querySelectorAll(sel) {
           if (sel === '[data-open-library]') return [element('sheet-shortcut'), element('tools-shortcut')];
+          if (sel === '[data-play-sub]') return playSubButtons;
+          if (sel === '[data-skill-filter]') return skillFilterButtons;
           if (sel === '.tab-panel') {
             return [element('tab-play'), element('tab-sheet'), element('tab-tools'), element('tab-library')];
           }
@@ -678,6 +701,131 @@ PWA_HARNESS = textwrap.dedent(
       assert.ok(findByClass(element('am-body'), 'ac-switch'), 'expected Spell Sheet checkbox rendered as switch');
       closeAcrobatModal('int-78-spells', 'srv-3');
       assert.equal(appState.activeInteraction, null);
+
+      // D&D Play UX: tap-to-roll Initiative/Skill/Attack + Adv/Dis reroll, Passive Senses,
+      // exact HP Damage/Heal, and Heroic Inspiration toggle.
+      const playAdjusts = [];
+      const playActivates = [];
+      fetchHandler = async (path, opts) => {
+        if (path === '/api/session/adjust') {
+          playAdjusts.push(JSON.parse(opts.body));
+          return jsonResp({ status: 'ok' });
+        }
+        if (path === '/api/session/activate') {
+          playActivates.push(JSON.parse(opts.body));
+          return jsonResp({ status: 'ok' });
+        }
+        throw new Error('Unexpected play UX fetch ' + path);
+      };
+      const prevPlaySheet = appState.sheet;
+      applySessionState({
+        open: true,
+        path: 'Hero.pdf',
+        serverInstanceId: 'srv-3',
+        sessionId: 'srv-3-hero',
+        stateSeq: appState.lastStateSeq + 1,
+        revision: 1,
+        vitals: { ac: '17', init: '+3', speed: '30 ft', proficiency: '+3', hpCurrent: '42', hpMax: '50', inspiration: true, passivePerception: '20' },
+        spellcasting: { dc1: '15', mod1: 'Int Mod' },
+        abilities: [{ label: 'STR', modifier: '+4', score: '18', scoreField: 'Str', saveProf: true, saveMod: '+7' }],
+        skills: [
+          { label: 'Perception', mod: '+5', proficient: true, expertise: false },
+          { label: 'Stealth', mod: '+2', proficient: false, expertise: false },
+        ],
+        attacks: [
+          { name: 'Flame Tongue', toHit: '+7', damage: '1d8 + 1d6 + 4', damageType: 'slashing' },
+          { name: 'Sacred Flame', toHit: 'DC 15 DEX', damage: '2d8', damageType: 'radiant' },
+        ],
+        currency: { pp: '1', gp: '45', ep: '0', sp: '12', cp: '8' },
+        resources: [],
+        spellSlots: [],
+        notes: [],
+      });
+      assert.equal(element('btn-inspiration').classList.contains('active'), true);
+      assert.equal(element('play-spell-dc').textContent, 'Spell DC 15 (INT)');
+      assert.ok(element('passives-grid').children[0].innerHTML.includes('20'), 'Sheet Passive Perception (20) should override 10 + 5');
+
+      // Play sub-tabs and skill search/filter work cleanly.
+      element('play-tab-skills').listeners.click();
+      assert.equal(element('play-sub-skills').classList.contains('hidden'), false);
+      assert.equal(element('play-sub-actions').classList.contains('hidden'), true);
+      assert.equal(element('skills-list').children.length, 2);
+      element('skill-flt-prof').listeners.click();
+      assert.equal(element('skills-list').children.length, 1);
+      element('skill-search').value = 'steal';
+      element('skill-search').listeners.input();
+      assert.equal(element('skills-list').children[0].textContent, 'No matching proficient skills.');
+      element('skill-flt-all').listeners.click();
+      assert.equal(element('skills-list').children.length, 1);
+      element('play-tab-actions').listeners.click();
+
+      // Conditions toggle persists and still works in memory when localStorage throws.
+      throwOnStorage = true;
+      const concBtn = element('conditions-grid').children.find((b) => b.textContent === 'Concentrating');
+      assert.ok(concBtn, 'expected Concentrating condition button');
+      concBtn.listeners.click();
+      assert.equal(element('conditions-active').children.length, 1);
+      assert.equal(element('conditions-active').children[0].textContent, 'Concentrating ×');
+      throwOnStorage = false;
+
+      // Tap Initiative rolls 1d20 + 3 and opens the floating roll toast.
+      element('btn-roll-init').listeners.click();
+      assert.equal(element('roll-toast').classList.contains('hidden'), false);
+      assert.equal(element('roll-toast-title').textContent, 'Initiative');
+      const initTotal = Number(element('roll-toast-total').textContent);
+      assert.ok(initTotal >= 4 && initTotal <= 23, 'Initiative 1d20+3 must be in [4, 23]');
+      element('roll-toast-adv').listeners.click();
+      assert.ok(element('roll-toast-detail').textContent.startsWith('Adv('), 'Adv reroll should roll 2d20');
+
+      // Multi-dice attack rolls all dice terms (1d8 + 1d6 + 4).
+      element('attacks-list').children[0].listeners.click();
+      assert.equal(element('roll-toast-title').textContent, 'Flame Tongue Attack');
+      assert.ok(element('roll-toast-detail').textContent.includes('d8[') && element('roll-toast-detail').textContent.includes('d6['), 'Multi-dice damage must include both d8 and d6');
+
+      // Save-DC attack rolls damage only without d20 attack or Adv/Dis buttons.
+      element('attacks-list').children[1].listeners.click();
+      assert.equal(element('roll-toast-title').textContent, 'Sacred Flame');
+      assert.equal(element('roll-toast-adv').classList.contains('hidden'), true);
+      assert.ok(element('roll-toast-detail').textContent.includes('DC 15 DEX · Dmg '), 'Save DC attack must show DC and damage');
+
+      // Exact HP Damage/Heal validates integer bounds [1..999] and submits exact deltas.
+      element('hp-custom-amount').value = '12.5';
+      element('btn-hp-dmg').listeners.click();
+      element('hp-custom-amount').value = '1000';
+      element('btn-hp-dmg').listeners.click();
+      await appState.stepChain;
+      assert.equal(playAdjusts.length, 0, 'invalid custom HP inputs must be ignored');
+      element('hp-custom-amount').value = '17';
+      element('btn-hp-dmg').listeners.click();
+      await appState.stepChain;
+      assert.equal(element('hp-custom-amount').value, '');
+      assert.equal(playAdjusts[0].field, 'HP Current');
+      assert.equal(playAdjusts[0].delta, -17);
+      element('hp-custom-amount').value = '12';
+      element('btn-hp-heal').listeners.click();
+      await appState.stepChain;
+      assert.equal(playAdjusts[1].delta, 12);
+
+      // Inspiration pill queues live Inspiration activation via stepChain.
+      element('btn-inspiration').listeners.click();
+      await appState.stepChain;
+      assert.equal(playActivates[0].field, 'Inspiration');
+
+      // Switching sheets dismisses roll toast and clears transient inputs.
+      element('hp-custom-amount').value = '9';
+      applySessionState({
+        open: true,
+        path: 'Other.pdf',
+        serverInstanceId: 'srv-3',
+        sessionId: 'srv-3-other',
+        stateSeq: appState.lastStateSeq + 1,
+        revision: 1,
+      });
+      assert.equal(element('roll-toast').classList.contains('hidden'), true);
+      assert.equal(appState.lastRollSpec, null);
+      assert.equal(element('hp-custom-amount').value, '');
+      assert.equal(element('skill-search').value, '');
+      appState.sheet = prevPlaySheet;
 
       // New server generation (srv-4) can cleanly reuse id 'int-77' without false collision,
       // AND a delayed 409 error from srv-3:int-77 must NOT close srv-4:int-77!
