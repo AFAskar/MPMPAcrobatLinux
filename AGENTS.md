@@ -2,7 +2,7 @@
 
 ## Core Constraints
 
-- **Desktop priority:** Design and test first on Fedora KDE Plasma with window decorations disabled. Keep essential window actions accessible in the app. Windows and other platforms are secondary.
+- **Desktop priority:** Design and test first on Fedora KDE Plasma with window decorations disabled. Do not draw custom client-side window decorations (`─`, `□`, `×`); respect the user's window-manager setup and keep essential window and document actions accessible via intuitive keyboard shortcuts and menus. Windows and other platforms are secondary.
 - **Atomic commits:** Keep each commit focused on one cohesive change with a clear commit message.
 - **Concrete verification:** Back every feature and fix with reproducible unit/integration tests.
 - **Keep agent artifacts out of Git:** Session handoffs, compatibility audits, adversarial reviews, test logs, and generated evidence belong in agent-side artifacts or gitignored `output/` — never tracked under `docs/`.

@@ -952,6 +952,13 @@ impl eframe::App for Launcher {
         } else {
             Palette::for_mode(self.theme_mode)
         };
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        }) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         // Accept drag-and-drop PDFs anywhere on the launcher window.
         let dropped: Option<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
@@ -960,27 +967,6 @@ impl eframe::App for Launcher {
                 return;
             }
         }
-        let top_frame = egui::Frame::new()
-            .fill(p.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
-        egui::TopBottomPanel::top("launcher-window-bar")
-            .frame(top_frame)
-            .show(ctx, |ui| {
-                ui.visuals_mut().button_frame = false;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("MPMB Reader")
-                            .small()
-                            .strong()
-                            .color(p.text_secondary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        header::window_controls_rtl(ui, &p, true, true);
-                        header::drag_spacer(ui, true);
-                    });
-                });
-            });
         let frame = egui::Frame::new()
             .fill(p.canvas_bg)
             .inner_margin(egui::Margin::same(24));
@@ -3872,13 +3858,9 @@ impl Reader {
                     }
                 });
 
-                // Keep window controls and drag-to-move outside the worker-busy disabled scope
-                // so borderless Wayland windows remain movable/closable even while busy.
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                     |ui| {
-                        header::window_controls_rtl(ui, p, true, true);
-                        ui.separator();
                         ui.add_enabled_ui(!busy, |ui| {
                             if theme::accent_button(ui, p, "Save copy…")
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
@@ -3890,7 +3872,6 @@ impl Reader {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
                             }
                         });
-                        header::drag_spacer(ui, true);
                     },
                 );
             });
@@ -6467,33 +6448,6 @@ impl eframe::App for Dialog {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        let title =
-            readable_display_text(self.description["name"].as_str().unwrap_or("MPMB Dialog"))
-                .into_owned();
-        let top_frame = egui::Frame::new()
-            .fill(palette.toolbar_bg)
-            .inner_margin(egui::Margin::symmetric(10, 4))
-            .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke));
-        egui::TopBottomPanel::top("standalone-dialog-bar")
-            .frame(top_frame)
-            .show(ctx, |ui| {
-                ui.visuals_mut().button_frame = false;
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&title)
-                                .small()
-                                .strong()
-                                .color(palette.text_secondary),
-                        )
-                        .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        header::window_controls_rtl(ui, &palette, self.alert_type != Some(2), true);
-                        header::drag_spacer(ui, true);
-                    });
-                });
-            });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {

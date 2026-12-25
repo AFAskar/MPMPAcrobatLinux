@@ -24,7 +24,7 @@ tools/native/lifecycle
 
 ### Desktop UI
 
-On Fedora KDE Plasma, the launcher, reader and dialogs include window controls for desktops with decorations disabled. Drag the title to move a window or double-click it to maximize or restore. Open a trusted sheet with `Ctrl+O` in the launcher, drop a PDF, or paste its path and press Enter. The selected theme carries into the reader.
+MPMB Reader respects the user's window-manager setup—including Fedora KDE Plasma with window decorations disabled—and does not draw custom client-side titlebar controls. Window and document actions stay accessible via intuitive keyboard shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Q`, `Esc`, `Alt` menus) and the compositor's own window controls. Open a trusted sheet with `Ctrl+O` in the launcher or drop a PDF onto the window; subsequent launches reopen the most recent sheet automatically. The selected theme carries into the reader.
 
 Use `Ctrl+D` to switch between Sheet and Combat. Click an editable text field on the PDF to reveal its editor, or use `Ctrl+F` to focus field search even when the sidebar is hidden.
 
