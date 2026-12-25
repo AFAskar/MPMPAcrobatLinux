@@ -42,7 +42,14 @@
     busy: false,
     modalValues: {},
     modalPopupOptions: {},
+    pdfGestureSuppressUntil: 0,
+    dualMoveInFlight: false,
+    dialogUi: { key: '', operationId: null, openSections: new Set(), sourceTab: 'incl', search: '', scrollTop: 0 },
   };
+
+  function resetDialogUi() {
+    appState.dialogUi = { key: '', operationId: null, openSections: new Set(), sourceTab: 'incl', search: '', scrollTop: 0 };
+  }
 
   // Capture optional ?token= query parameter once and strip from URL bar.
   const params = new URLSearchParams(location.search);
@@ -56,20 +63,24 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // Theme initialization
-  const savedTheme = localStorage.getItem('mpmb_theme') || 'dark';
-  applyTheme(savedTheme);
-  function applyTheme(mode) {
+  // Theme initialization (respect iOS system appearance until user toggles)
+  const systemTheme =
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+      ? 'light'
+      : 'dark';
+  const savedTheme = localStorage.getItem('mpmb_theme') || systemTheme;
+  applyTheme(savedTheme, false);
+  function applyTheme(mode, persist = true) {
     document.documentElement.setAttribute('data-theme', mode);
-    localStorage.setItem('mpmb_theme', mode);
+    if (persist) localStorage.setItem('mpmb_theme', mode);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = mode === 'light' ? '#f4f1ea' : '#111318';
+    if (meta) meta.content = mode === 'light' ? '#f2f2f7' : '#000000';
     const btn = $('btn-theme');
     if (btn) btn.textContent = mode === 'light' ? '☾' : '☀';
   }
   $('btn-theme').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
-    applyTheme(cur === 'light' ? 'dark' : 'light');
+    applyTheme(cur === 'light' ? 'dark' : 'light', true);
   });
 
   // Service Worker registration for offline PWA shell + cached reads
@@ -528,11 +539,9 @@
     const img = $('pdf-img');
     if (img) img.src = '';
     const pageLabel = $('page-label');
-    if (pageLabel) pageLabel.textContent = 'Page 1 / 1';
-    const prevBtn = $('btn-prev-page');
-    if (prevBtn) prevBtn.disabled = true;
-    const nextBtn = $('btn-next-page');
-    if (nextBtn) nextBtn.disabled = true;
+    if (pageLabel) pageLabel.textContent = '1 / 1';
+    const pageSel = $('page-select');
+    if (pageSel) pageSel.innerHTML = '';
     renderPdfOverlay();
   }
 
@@ -1043,28 +1052,80 @@
     }
   });
 
-  // --- PDF SHEET VIEW ---
-  $('btn-prev-page').addEventListener('click', () => {
-    if (appState.page > 0) {
-      setPdfPage(appState.page - 1);
-      loadPdfPage();
-    }
-  });
-  $('btn-next-page').addEventListener('click', () => {
+  // --- PDF SHEET VIEW (GESTURE-FIRST MOBILE CANVAS) ---
+  function stepPdfPage(delta) {
     const maxPages = appState.sheet?.pageCount || 1;
-    if (appState.page + 1 < maxPages) {
-      setPdfPage(appState.page + 1);
+    const next = appState.page + delta;
+    if (next >= 0 && next < maxPages) {
+      setPdfPage(next);
       loadPdfPage();
+      return true;
     }
-  });
-  $('btn-zoom-out').addEventListener('click', () => {
-    appState.zoom = Math.max(0.75, +(appState.zoom - 0.25).toFixed(2));
+    return false;
+  }
+
+  function syncPageSelect(page, maxPages) {
+    const pageSel = $('page-select');
+    if (!pageSel) return;
+    if (pageSel.children.length !== maxPages) {
+      pageSel.innerHTML = '';
+      for (let i = 0; i < maxPages; i++) {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = `Page ${i + 1} of ${maxPages}`;
+        pageSel.appendChild(opt);
+      }
+    }
+    pageSel.value = String(page);
+    pageSel.disabled = maxPages <= 1;
+  }
+
+  function applyPdfZoom() {
+    appState.zoom = Math.min(3.5, Math.max(1, Number(appState.zoom) || 1));
+    const pct = `${Math.round(appState.zoom * 100)}%`;
+    const zLabel = $('zoom-label');
+    if (zLabel) {
+      zLabel.textContent = pct;
+      zLabel.ariaLabel = `Fit page width, current zoom ${pct}`;
+      zLabel.classList.toggle('is-zoomed', appState.zoom > 1.02);
+    }
+    const stage = $('pdf-stage');
+    if (stage) stage.style.width = pct;
+  }
+
+  function setPdfZoomAround(nextZoom, clientX, clientY) {
+    const viewport = $('pdf-viewport');
+    const clamped = Math.min(3.5, Math.max(1, +nextZoom.toFixed(3)));
+    const prevZoom = appState.zoom || 1;
+    if (Math.abs(clamped - prevZoom) < 0.005) return;
+    const rect = viewport && typeof viewport.getBoundingClientRect === 'function'
+      ? viewport.getBoundingClientRect()
+      : { left: 0, top: 0, width: 390, height: 600 };
+    const localX = typeof clientX === 'number' ? clientX - rect.left : rect.width / 2;
+    const localY = typeof clientY === 'number' ? clientY - rect.top : rect.height / 2;
+    const contentX = ((viewport ? viewport.scrollLeft : 0) + localX) / prevZoom;
+    const contentY = ((viewport ? viewport.scrollTop : 0) + localY) / prevZoom;
+    appState.zoom = clamped;
     applyPdfZoom();
-  });
-  $('btn-zoom-in').addEventListener('click', () => {
-    appState.zoom = Math.min(2.5, +(appState.zoom + 0.25).toFixed(2));
-    applyPdfZoom();
-  });
+    if (viewport) {
+      viewport.scrollTop = Math.max(0, Math.round(contentY * clamped - localY));
+      if (clamped <= 1.01) {
+        viewport.scrollLeft = 0;
+      } else {
+        viewport.scrollLeft = Math.max(0, Math.round(contentX * clamped - localX));
+      }
+    }
+  }
+
+  if ($('page-select')) {
+    $('page-select').addEventListener('change', () => {
+      const target = parseInt($('page-select').value, 10);
+      if (!Number.isNaN(target) && target !== appState.page) {
+        setPdfPage(target);
+        loadPdfPage();
+      }
+    });
+  }
 
   $('zoom-label').addEventListener('click', () => {
     appState.zoom = 1;
@@ -1072,13 +1133,142 @@
     $('pdf-viewport').scrollLeft = 0;
   });
 
-  function applyPdfZoom() {
-    $('btn-zoom-out').disabled = appState.zoom <= 0.75;
-    $('btn-zoom-in').disabled = appState.zoom >= 2.5;
-    $('zoom-label').textContent = `${Math.round(appState.zoom * 100)}%`;
-    $('zoom-label').ariaLabel = `Fit page width, current zoom ${$('zoom-label').textContent}`;
-    $('pdf-stage').style.width = $('zoom-label').textContent;
-  }
+  // Mobile touch gestures: 2-finger pinch-to-zoom, double-tap zoom/reset, horizontal swipe page turn.
+  (() => {
+    const viewport = $('pdf-viewport');
+    const stage = $('pdf-stage');
+    if (!viewport || typeof viewport.addEventListener !== 'function') return;
+
+    let pinch = null;
+    let swipe = null;
+    let lastTap = { time: 0, x: 0, y: 0 };
+
+    function touchDist(t0, t1) {
+      return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+    }
+
+    function resetSwipeTransform() {
+      if (stage && stage.style) {
+        stage.style.transition = '';
+        stage.style.transform = '';
+      }
+    }
+
+    // Prevent iOS Safari native full-page pinch-zoom from fighting our canvas pinch handler.
+    const preventSafariGesture = (ev) => {
+      if (ev.cancelable && typeof ev.preventDefault === 'function') ev.preventDefault();
+    };
+    viewport.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    viewport.addEventListener('gesturechange', preventSafariGesture, { passive: false });
+
+    viewport.addEventListener('touchstart', (ev) => {
+      const touches = ev.touches || [];
+      if (touches.length === 2) {
+        swipe = null;
+        resetSwipeTransform();
+        pinch = {
+          startDist: Math.max(10, touchDist(touches[0], touches[1])),
+          startZoom: appState.zoom || 1,
+        };
+      } else if (touches.length === 1) {
+        pinch = null;
+        const t = touches[0];
+        swipe = {
+          startX: t.clientX,
+          startY: t.clientY,
+          dx: 0,
+          dy: 0,
+          locked: null,
+          canSwipePage: (appState.zoom || 1) <= 1.05 && (appState.sheet?.pageCount || 1) > 1,
+        };
+      }
+    }, { passive: true });
+
+    viewport.addEventListener('touchmove', (ev) => {
+      const touches = ev.touches || [];
+      if (pinch && touches.length === 2) {
+        if (ev.cancelable && typeof ev.preventDefault === 'function') ev.preventDefault();
+        const dist = Math.max(10, touchDist(touches[0], touches[1]));
+        const midX = (touches[0].clientX + touches[1].clientX) / 2;
+        const midY = (touches[0].clientY + touches[1].clientY) / 2;
+        const nextZoom = pinch.startZoom * (dist / pinch.startDist);
+        setPdfZoomAround(nextZoom, midX, midY);
+        appState.pdfGestureSuppressUntil = Date.now() + 300;
+        return;
+      }
+      if (swipe && touches.length === 1) {
+        const t = touches[0];
+        swipe.dx = t.clientX - swipe.startX;
+        swipe.dy = t.clientY - swipe.startY;
+        if (!swipe.locked && (Math.abs(swipe.dx) > 12 || Math.abs(swipe.dy) > 12)) {
+          swipe.locked = swipe.canSwipePage && Math.abs(swipe.dx) > Math.abs(swipe.dy) * 1.35 ? 'x' : 'y';
+        }
+        if (swipe.locked === 'x') {
+          if (ev.cancelable && typeof ev.preventDefault === 'function') ev.preventDefault();
+          const damped = Math.max(-72, Math.min(72, swipe.dx * 0.45));
+          if (stage && stage.style) {
+            stage.style.transition = 'none';
+            stage.style.transform = `translateX(${damped}px)`;
+          }
+          appState.pdfGestureSuppressUntil = Date.now() + 300;
+        }
+      }
+    }, { passive: false });
+
+    function finishTouch(ev) {
+      const touches = ev.touches || [];
+      if (pinch && touches.length < 2) {
+        pinch = null;
+        appState.pdfGestureSuppressUntil = Date.now() + 300;
+        return;
+      }
+      if (swipe && touches.length === 0) {
+        const s = swipe;
+        swipe = null;
+        resetSwipeTransform();
+        if (s.locked === 'x' && Math.abs(s.dx) >= 56) {
+          appState.pdfGestureSuppressUntil = Date.now() + 320;
+          stepPdfPage(s.dx < 0 ? 1 : -1);
+          return;
+        }
+        if (Math.abs(s.dx) < 12 && Math.abs(s.dy) < 12) {
+          const hitWidget = Boolean(
+            ev.target && typeof ev.target.closest === 'function' && ev.target.closest('.widget-box'),
+          );
+          if (hitWidget) {
+            lastTap = { time: 0, x: 0, y: 0 };
+            return;
+          }
+          const now = Date.now();
+          if (now - lastTap.time < 280 && Math.hypot(s.startX - lastTap.x, s.startY - lastTap.y) < 32) {
+            lastTap = { time: 0, x: 0, y: 0 };
+            appState.pdfGestureSuppressUntil = now + 320;
+            if ((appState.zoom || 1) > 1.05) {
+              setPdfZoomAround(1, s.startX, s.startY);
+            } else {
+              setPdfZoomAround(2.0, s.startX, s.startY);
+            }
+          } else {
+            lastTap = { time: now, x: s.startX, y: s.startY };
+          }
+        }
+      }
+    }
+
+    viewport.addEventListener('touchend', finishTouch, { passive: true });
+    viewport.addEventListener('touchcancel', () => {
+      pinch = null;
+      swipe = null;
+      resetSwipeTransform();
+    }, { passive: true });
+
+    viewport.addEventListener('wheel', (ev) => {
+      if (!ev.ctrlKey) return;
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setPdfZoomAround((appState.zoom || 1) * factor, ev.clientX, ev.clientY);
+    }, { passive: false });
+  })();
 
   async function loadPdfPage() {
     if (!appState.sheet || !appState.sheet.open) return;
@@ -1090,8 +1280,7 @@
     const sheetPath = appState.sheet.path || '';
     const maxPages = appState.sheet.pageCount || 1;
     $('page-label').textContent = `${page + 1} / ${maxPages}`;
-    $('btn-prev-page').disabled = page <= 0;
-    $('btn-next-page').disabled = page + 1 >= maxPages;
+    syncPageSelect(page, maxPages);
     applyPdfZoom();
 
     const width = Math.min(1800, Math.max(900, Math.round(window.innerWidth * (window.devicePixelRatio || 2))));
@@ -1132,6 +1321,7 @@
       box.style.height = `${Math.max(0.5, bottom - top)}%`;
       box.title = `${w.name} (${w.type})`;
       box.addEventListener('click', async (ev) => {
+        if (Date.now() < appState.pdfGestureSuppressUntil) return;
         ev.stopPropagation();
         const shift = $('chk-shift').checked || ev.shiftKey;
         const modifier = ev.ctrlKey || ev.metaKey;
@@ -1476,15 +1666,48 @@
     return Infinity;
   }
 
+  function normalizeDisplayText(text, unescapeAmp = false) {
+    if (typeof text !== 'string' || !text) return '';
+    // Normalize Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) and
+    // Planck italic h (U+210E) used by MPMB alerts/dialogs into clean SF Pro text,
+    // strip zero-width sort markers, and normalize en/em/narrow spaces.
+    let out = text
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[\u2000-\u200A\u202F\u205F]/g, ' ')
+      .replace(/\u210E/g, 'h')
+      .replace(/[\u{1D400}-\u{1D7FF}]/gu, (ch) => {
+        const cp = ch.codePointAt(0);
+        const ranges = [
+          [0x1d400, 26, 65], [0x1d41a, 26, 97], // Bold A-Z, a-z
+          [0x1d434, 26, 65], [0x1d44e, 26, 97], // Italic A-Z, a-z
+          [0x1d468, 26, 65], [0x1d482, 26, 97], // Bold Italic A-Z, a-z
+          [0x1d5a0, 26, 65], [0x1d5ba, 26, 97], // Sans A-Z, a-z
+          [0x1d5d4, 26, 65], [0x1d5ee, 26, 97], // Sans Bold A-Z, a-z
+          [0x1d608, 26, 65], [0x1d622, 26, 97], // Sans Italic A-Z, a-z
+          [0x1d63c, 26, 65], [0x1d656, 26, 97], // Sans Bold Italic A-Z, a-z
+          [0x1d670, 26, 65], [0x1d68a, 26, 97], // Monospace A-Z, a-z
+          [0x1d7ce, 10, 48], [0x1d7d8, 10, 48], [0x1d7e2, 10, 48], [0x1d7ec, 10, 48], [0x1d7f6, 10, 48], // Digits
+        ];
+        for (const [start, len, base] of ranges) {
+          if (cp >= start && cp < start + len) return String.fromCharCode(base + (cp - start));
+        }
+        return ch;
+      });
+    if (unescapeAmp && out.includes('&&')) out = out.replace(/&&/g, '&');
+    return out;
+  }
+
   function optionLeaves(obj, prefix = [], out = []) {
     if (!obj || typeof obj !== 'object') return out;
     const entries = Object.entries(obj).sort(([ka, va], [kb, vb]) => {
-      const d = optionMinOrder(va) - optionMinOrder(vb);
-      return d !== 0 ? d : ka.localeCompare(kb);
+      const oa = optionMinOrder(va);
+      const ob = optionMinOrder(vb);
+      return oa !== ob ? (oa < ob ? -1 : 1) : ka.localeCompare(kb);
     });
     for (const [k, v] of entries) {
       const next = prefix.concat([k]);
       if (typeof v === 'number') out.push({ path: next, value: v });
+      else if (typeof v === 'boolean') out.push({ path: next, value: v ? 1 : -1 });
       else if (v && typeof v === 'object') optionLeaves(v, next, out);
     }
     return out;
@@ -1495,6 +1718,7 @@
       if (!node || typeof node !== 'object') return;
       for (const k of Object.keys(node)) {
         if (typeof node[k] === 'number') node[k] = -Math.max(1, Math.abs(node[k]));
+        else if (typeof node[k] === 'boolean') node[k] = false;
         else clear(node[k]);
       }
     }
@@ -1502,8 +1726,12 @@
     let cur = tree;
     for (let i = 0; i < targetPath.length - 1; i++) cur = cur[targetPath[i]];
     const leaf = targetPath[targetPath.length - 1];
-    const old = typeof cur[leaf] === 'number' ? cur[leaf] : -1;
-    cur[leaf] = multiple && old > 0 ? -old : Math.max(1, Math.abs(old));
+    if (typeof cur[leaf] === 'boolean') {
+      cur[leaf] = multiple ? !cur[leaf] : true;
+    } else {
+      const old = typeof cur[leaf] === 'number' ? cur[leaf] : -1;
+      cur[leaf] = multiple && old > 0 ? -old : Math.max(1, Math.abs(old));
+    }
   }
 
   function interactionKey(inter) {
@@ -1627,15 +1855,19 @@
     }
     const body = $('am-body');
     const footer = $('am-footer');
+    const prevBodyScrollTop =
+      !$('acrobat-modal').classList.contains('hidden') && typeof body.scrollTop === 'number'
+        ? body.scrollTop
+        : null;
     body.innerHTML = '';
     footer.innerHTML = '';
 
     if (interaction.kind === 'alert') {
       const req = interaction.request || {};
-      $('am-title').textContent = req.cTitle || 'MPMB Alert';
+      $('am-title').textContent = normalizeDisplayText(req.cTitle || 'MPMB Alert', true);
       const msg = document.createElement('div');
       msg.className = 'ac-static';
-      msg.textContent = req.cMsg || '';
+      msg.textContent = normalizeDisplayText(req.cMsg || '');
       body.appendChild(msg);
 
       let chkInput = null;
@@ -1646,7 +1878,9 @@
         chkInput.type = 'checkbox';
         chkInput.checked = !!req.oCheckbox.bInitialValue;
         lbl.appendChild(chkInput);
-        lbl.appendChild(document.createTextNode(req.oCheckbox.cMsg || 'Do not show again'));
+        lbl.appendChild(
+          document.createTextNode(normalizeDisplayText(req.oCheckbox.cMsg || 'Do not show again'))
+        );
         body.appendChild(lbl);
       }
 
@@ -1672,7 +1906,7 @@
     // Standard Acrobat execDialog / popUpMenuEx
     const req = interaction.request || {};
     const desc = req.description || {};
-    $('am-title').textContent = desc.name || 'MPMB Dialog';
+    $('am-title').textContent = normalizeDisplayText(desc.name || 'MPMB Dialog', true);
     appState.modalValues = JSON.parse(JSON.stringify(req.values || {}));
     appState.modalPopupOptions = {};
     for (const [k, v] of Object.entries(appState.modalValues)) {
@@ -1683,47 +1917,876 @@
     const enabled = req.enabled || {};
     const visible = req.visible || {};
     const red = req.red || {};
+    const hoistedActions = [];
+    const dialogKey = normalizeDisplayText(desc.name || 'MPMB Dialog', true);
+    const dialogOpId = typeof interaction.operationId === 'string' && interaction.operationId
+      ? interaction.operationId
+      : null;
+    const isSameDialog =
+      appState.dialogUi.key === dialogKey &&
+      appState.dialogUi.operationId === dialogOpId;
+    if (isSameDialog) {
+      if (prevBodyScrollTop !== null) {
+        appState.dialogUi.scrollTop = prevBodyScrollTop;
+      }
+    } else {
+      appState.dialogUi = {
+        key: dialogKey,
+        operationId: dialogOpId,
+        openSections: new Set(),
+        sourceTab: 'incl',
+        search: '',
+        scrollTop: 0,
+      };
+    }
 
-    function renderNode(el, parentDisabled = false) {
+    const nodeMap = new Map();
+    const orderedIds = [];
+    function indexTree(node, parentDisabled = false, parentHidden = false) {
+      if (!node || typeof node !== 'object') return;
+      const nid = node.item_id || '';
+      const nkind = node.type || 'view';
+      const nodeHidden =
+        parentHidden ||
+        (nid && visible[nid] === false) ||
+        (typeof node.height === 'number' && node.height < 0);
+      const nodeDisabled = parentDisabled || (nid && enabled[nid] === false);
+      if (nid) {
+        nodeMap.set(nid, node);
+        orderedIds.push(nid);
+      }
+      if (
+        (nkind === 'ok' || nkind === 'ok_cancel' || nkind === 'ok_cancel_other') &&
+        !nodeHidden &&
+        node.alignment !== 'align_offscreen'
+      ) {
+        hoistedActions.push({ el: node, disabled: nodeDisabled });
+      }
+      if (Array.isArray(node.elements)) {
+        node.elements.forEach((child) => indexTree(child, nodeDisabled, nodeHidden));
+      }
+    }
+    indexTree(desc);
+
+    function makeDisclosure(key, summaryText, contentBuilder, defaultOpen = false) {
+      const det = document.createElement('details');
+      det.className = 'ac-disclosure';
+      const isOpen = appState.dialogUi.openSections.has(key) || (defaultOpen && !appState.dialogUi.openSections.has(`!${key}`));
+      if (isOpen) det.open = true;
+      const sum = document.createElement('summary');
+      sum.textContent = summaryText;
+      det.appendChild(sum);
+      const inner = document.createElement('div');
+      inner.className = 'ac-disclosure-body';
+      contentBuilder(inner);
+      det.appendChild(inner);
+      det.addEventListener('toggle', () => {
+        if (det.open) {
+          appState.dialogUi.openSections.add(key);
+          appState.dialogUi.openSections.delete(`!${key}`);
+        } else {
+          appState.dialogUi.openSections.delete(key);
+          if (defaultOpen) appState.dialogUi.openSections.add(`!${key}`);
+        }
+      });
+      return det;
+    }
+
+    function buildSpinInput(id, el, disabled) {
+      const rawVal = Object.prototype.hasOwnProperty.call(appState.modalValues, id) ? appState.modalValues[id] : '';
+      const isSpin = !!el.SpinEdit && !el.PopupEdit && !el.readonly;
+      const wrap = document.createElement('div');
+      wrap.className = isSpin ? 'ac-spin' : 'ac-col';
+      const inp = document.createElement('input');
+      inp.type = el.password ? 'password' : 'text';
+      if (isSpin) inp.inputMode = 'numeric';
+      if (!isSpin && typeof el.char_width === 'number' && el.char_width <= 4) {
+        inp.className = 'ac-compact-input';
+      }
+      inp.value = rawVal === undefined || rawVal === null ? '' : String(rawVal);
+      inp.disabled = disabled;
+      inp.readOnly = !!el.readonly;
+      inp.addEventListener('input', () => {
+        appState.modalValues[id] = inp.value;
+      });
+      inp.addEventListener('change', () => {
+        appState.modalValues[id] = inp.value;
+        if (appState.suppressNextBlurSubmit) {
+          appState.suppressNextBlurSubmit = false;
+          return;
+        }
+        submitInteraction({ event: id, values: appState.modalValues });
+      });
+      if (isSpin) {
+        const minus = document.createElement('button');
+        minus.type = 'button';
+        minus.className = 'ac-spin-btn';
+        minus.setAttribute('aria-label', 'Decrease');
+        minus.disabled = disabled;
+        minus.textContent = '−';
+        minus.addEventListener('click', () => {
+          const n = parseInt(inp.value, 10) || 0;
+          appState.modalValues[id] = String(n - 1);
+          submitInteraction({ event: id, values: appState.modalValues });
+        });
+        const plus = document.createElement('button');
+        plus.type = 'button';
+        plus.className = 'ac-spin-btn';
+        plus.setAttribute('aria-label', 'Increase');
+        plus.disabled = disabled;
+        plus.textContent = '+';
+        plus.addEventListener('click', () => {
+          const n = parseInt(inp.value, 10) || 0;
+          appState.modalValues[id] = String(n + 1);
+          submitInteraction({ event: id, values: appState.modalValues });
+        });
+        wrap.appendChild(minus);
+        wrap.appendChild(inp);
+        wrap.appendChild(plus);
+      } else {
+        wrap.appendChild(inp);
+      }
+      return wrap;
+    }
+
+    function renderAbilityScoresDialog() {
+      const root = document.createElement('div');
+      root.className = 'ac-mobile-ability';
+
+      // Discover dynamic columns (00, 01, 02, ...) in dialog order.
+      const colPrefixes = [];
+      orderedIds.forEach((cid) => {
+        const m = /^(\d\d)Nm$/.exec(cid);
+        if (m && !colPrefixes.includes(m[1])) colPrefixes.push(m[1]);
+      });
+      const colName = (p) => {
+        const raw = appState.modalValues[`${p}Nm`] || nodeMap.get(`${p}Nm`)?.name || `Col ${p}`;
+        return normalizeDisplayText(String(raw), true).replace(/\s+/g, ' ').trim();
+      };
+
+      // Sticky summary bar: Point Buy total + Add/Remove Column
+      const summary = document.createElement('div');
+      summary.className = 'ac-ab-summary';
+      const pbTotal = appState.modalValues.toPB ?? nodeMap.get('toPB')?.name ?? '0';
+      const pbChip = document.createElement('div');
+      pbChip.className = 'ac-ab-pb-total';
+      pbChip.innerHTML = `<span class="ac-ab-pb-label">Point Buy</span><strong>${esc(String(pbTotal))}</strong>`;
+      summary.appendChild(pbChip);
+
+      const colActions = document.createElement('div');
+      colActions.className = 'ac-ab-col-actions';
+      ['cAdB', 'cReB'].forEach((btnId) => {
+        const btnEl = nodeMap.get(btnId);
+        if (!btnEl || visible[btnId] === false) return;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn small';
+        b.disabled = enabled[btnId] === false;
+        b.textContent = normalizeDisplayText(appState.modalValues[btnId] || btnEl.name || btnId, true);
+        b.addEventListener('click', () => submitInteraction({ event: btnId, values: appState.modalValues }));
+        colActions.appendChild(b);
+      });
+      if (colActions.children.length > 0) summary.appendChild(colActions);
+      root.appendChild(summary);
+
+      // 6 core abilities + optional 7th ability
+      const abilities = [
+        { code: 'St', fallback: 'Strength' },
+        { code: 'Dx', fallback: 'Dexterity' },
+        { code: 'Cn', fallback: 'Constitution' },
+        { code: 'In', fallback: 'Intelligence' },
+        { code: 'Ws', fallback: 'Wisdom' },
+        { code: 'Ch', fallback: 'Charisma' },
+        { code: 'HS', fallback: '7th Ability', isSeventh: true },
+      ];
+
+      const list = document.createElement('div');
+      list.className = 'ac-ab-cards';
+
+      abilities.forEach(({ code, fallback, isSeventh }) => {
+        const card = document.createElement('div');
+        card.className = 'ac-ab-card';
+        const rowVisible = !isSeventh || visible[`00${code}`] !== false;
+
+        const hdr = document.createElement('div');
+        hdr.className = 'ac-ab-card-hdr';
+
+        const titleSide = document.createElement('div');
+        titleSide.className = 'ac-ab-title-side';
+
+        if (isSeventh && isPlainObj(appState.modalValues.nmHS)) {
+          const sel = document.createElement('select');
+          sel.className = 'ac-popup ac-ab-seventh-sel';
+          sel.disabled = enabled.nmHS === false;
+          const leaves = optionLeaves(appState.modalValues.nmHS);
+          leaves.forEach((l, idx) => {
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            opt.textContent = normalizeDisplayText(l.path.join(' › '));
+            if (l.value > 0) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.addEventListener('change', () => {
+            const chosen = leaves[Number(sel.value)];
+            if (!chosen) return;
+            const copy = JSON.parse(JSON.stringify(appState.modalValues.nmHS));
+            selectOption(copy, chosen.path, false);
+            appState.modalValues.nmHS = copy;
+            submitInteraction({ event: 'nmHS', values: appState.modalValues });
+          });
+          titleSide.appendChild(sel);
+        } else {
+          const nameEl = document.createElement('div');
+          nameEl.className = 'ac-ab-name';
+          nameEl.textContent = normalizeDisplayText(appState.modalValues[`nm${code}`] || nodeMap.get(`nm${code}`)?.name || fallback, true);
+          titleSide.appendChild(nameEl);
+        }
+
+        if (rowVisible) {
+          const meta = document.createElement('div');
+          meta.className = 'ac-ab-meta';
+          const curScore = appState.modalValues[`ol${code}`] ?? nodeMap.get(`ol${code}`)?.name ?? '—';
+          const pbVal = appState.modalValues[`pb${code}`] ?? nodeMap.get(`pb${code}`)?.name ?? '0';
+          meta.textContent = `Current ${curScore} · PB ${pbVal}`;
+          titleSide.appendChild(meta);
+        }
+        hdr.appendChild(titleSide);
+
+        if (rowVisible) {
+          const totalRaw = appState.modalValues[`to${code}`] ?? nodeMap.get(`to${code}`)?.name ?? '0';
+          const totalNum = parseInt(String(totalRaw), 10);
+          const modStr = !Number.isNaN(totalNum)
+            ? ` (${Math.floor((totalNum - 10) / 2) >= 0 ? '+' : ''}${Math.floor((totalNum - 10) / 2)})`
+            : '';
+          const badge = document.createElement('div');
+          badge.className = 'ac-ab-total-badge';
+          badge.innerHTML = `<span class="ac-ab-total-num">${esc(String(totalRaw))}</span><span class="ac-ab-total-mod">${esc(modStr)}</span>`;
+          hdr.appendChild(badge);
+        }
+        card.appendChild(hdr);
+
+        if (rowVisible) {
+          // Base score row
+          const baseId = `00${code}`;
+          const baseEl = nodeMap.get(baseId);
+          if (baseEl && visible[baseId] !== false) {
+            const baseRow = document.createElement('div');
+            baseRow.className = 'ac-ab-row';
+            const lbl = document.createElement('span');
+            lbl.className = 'ac-ab-row-lbl';
+            lbl.textContent = colName('00');
+            baseRow.appendChild(lbl);
+            baseRow.appendChild(buildSpinInput(baseId, baseEl, enabled[baseId] === false));
+            card.appendChild(baseRow);
+          }
+
+          // Bonus/override columns (01..NN)
+          const extraCols = colPrefixes.filter((p) => p !== '00' && nodeMap.has(`${p}${code}`) && visible[`${p}${code}`] !== false);
+          if (extraCols.length > 0) {
+            const activeChips = [];
+            extraCols.forEach((p) => {
+              const id = `${p}${code}`;
+              const label = colName(p);
+              const val = String(appState.modalValues[id] ?? '').trim();
+              const num = parseInt(val, 10);
+              const isMaxCol = /max total/i.test(label);
+              if (val && val !== '0' && !(isMaxCol && val === '20')) {
+                const display = !Number.isNaN(num) && !isMaxCol && !/override/i.test(label) && num > 0 ? `+${num}` : val;
+                activeChips.push(`${label}: ${display}`);
+              }
+            });
+
+            if (activeChips.length > 0) {
+              const chips = document.createElement('div');
+              chips.className = 'ac-ab-chips';
+              activeChips.forEach((txt) => {
+                const chip = document.createElement('span');
+                chip.className = 'ac-ab-chip';
+                chip.textContent = txt;
+                chips.appendChild(chip);
+              });
+              card.appendChild(chips);
+            }
+
+            const det = makeDisclosure(
+              `ab-${code}`,
+              activeChips.length > 0 ? `Bonuses & Overrides (${activeChips.length} active)` : 'Bonuses & Overrides',
+              (inner) => {
+                extraCols.forEach((p) => {
+                  const id = `${p}${code}`;
+                  const colEl = nodeMap.get(id);
+                  const row = document.createElement('div');
+                  row.className = 'ac-ab-row';
+                  const lbl = document.createElement('span');
+                  lbl.className = 'ac-ab-row-lbl';
+                  lbl.textContent = colName(p);
+                  row.appendChild(lbl);
+                  row.appendChild(buildSpinInput(id, colEl, enabled[id] === false));
+                  inner.appendChild(row);
+                });
+              },
+              false
+            );
+            card.appendChild(det);
+          }
+        }
+        list.appendChild(card);
+      });
+      root.appendChild(list);
+
+      // Collapsible Class Notes & Remarks
+      const infoItems = [];
+      orderedIds.forEach((nid) => {
+        if (/^cl[a-z]{2}$/.test(nid)) {
+          const cl = nodeMap.get(nid);
+          const tx = nodeMap.get(`tx${nid.slice(2)}`);
+          if (cl && tx && visible[nid] !== false) {
+            infoItems.push({
+              title: normalizeDisplayText(cl.name || '', true),
+              body: normalizeDisplayText(appState.modalValues[`tx${nid.slice(2)}`] || tx.name || '', true),
+            });
+          }
+        }
+      });
+      ['exT0', 'exT1'].forEach((tid) => {
+        const el = nodeMap.get(tid);
+        if (el && visible[tid] !== false) {
+          const txt = normalizeDisplayText(appState.modalValues[tid] || el.name || '', true).trim();
+          if (txt) infoItems.push({ title: tid === 'exT0' ? 'Point Buy & Standard Array' : 'Footnotes', body: txt });
+        }
+      });
+      if (infoItems.length > 0) {
+        root.appendChild(makeDisclosure('ab-notes', 'Class Improvements & Remarks', (inner) => {
+          infoItems.forEach(({ title, body: txt }) => {
+            const blk = document.createElement('div');
+            blk.className = 'ac-note-block';
+            if (title) {
+              const h = document.createElement('div');
+              h.className = 'ac-note-title';
+              h.textContent = title;
+              blk.appendChild(h);
+            }
+            const p = document.createElement('div');
+            p.className = 'ac-static';
+            p.textContent = txt;
+            blk.appendChild(p);
+            inner.appendChild(blk);
+          });
+        }, false));
+      }
+
+      return root;
+    }
+
+    function renderDualListDialog() {
+      const root = document.createElement('div');
+      root.className = 'ac-mobile-dual';
+
+      const inclLeaves = optionLeaves(appState.modalValues.IncL);
+      const exclLeaves = optionLeaves(appState.modalValues.ExcL);
+      const isGetMoreLeaf = (l) => /click this line to get more content/i.test(l.path.join(' '));
+      const inclCount = inclLeaves.length;
+      const exclCount = exclLeaves.filter((l) => !isGetMoreLeaf(l)).length;
+
+      // Segmented control: Included | Excluded
+      const seg = document.createElement('div');
+      seg.className = 'ac-seg-control';
+      seg.setAttribute('role', 'tablist');
+
+      const tabIncl = document.createElement('button');
+      tabIncl.type = 'button';
+      tabIncl.setAttribute('role', 'tab');
+      tabIncl.setAttribute('aria-selected', appState.dialogUi.sourceTab === 'incl' ? 'true' : 'false');
+      tabIncl.className = `ac-seg-btn${appState.dialogUi.sourceTab === 'incl' ? ' active' : ''}`;
+      tabIncl.textContent = `Included (${inclCount})`;
+
+      const tabExcl = document.createElement('button');
+      tabExcl.type = 'button';
+      tabExcl.setAttribute('role', 'tab');
+      tabExcl.setAttribute('aria-selected', appState.dialogUi.sourceTab === 'excl' ? 'true' : 'false');
+      tabExcl.className = `ac-seg-btn${appState.dialogUi.sourceTab === 'excl' ? ' active' : ''}`;
+      tabExcl.textContent = `Excluded (${exclCount})`;
+
+      seg.appendChild(tabIncl);
+      seg.appendChild(tabExcl);
+      root.appendChild(seg);
+
+      // Search bar
+      const searchWrap = document.createElement('div');
+      searchWrap.className = 'ac-search-wrap';
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'ac-search-input';
+      searchInput.placeholder = 'Filter items…';
+      searchInput.setAttribute('aria-label', 'Filter items');
+      searchInput.value = appState.dialogUi.search || '';
+      searchWrap.appendChild(searchInput);
+      root.appendChild(searchWrap);
+
+      // Bulk actions bar
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'ac-dual-actions';
+      root.appendChild(actionsRow);
+
+      // List container
+      const listWrap = document.createElement('div');
+      listWrap.className = 'ac-dual-list';
+      root.appendChild(listWrap);
+
+      function treeHasEnabledItem(node, targetId, enabledMap) {
+        if (!node || typeof node !== 'object') return false;
+        if (node.item_id === targetId) return !enabledMap || enabledMap[targetId] !== false;
+        return Array.isArray(node.elements) && node.elements.some((c) => treeHasEnabledItem(c, targetId, enabledMap));
+      }
+
+      async function moveLeaf(listId, moveBtnId, leaf) {
+        if (appState.dualMoveInFlight) return;
+        const startKey = interactionKey(appState.activeInteraction);
+        appState.dualMoveInFlight = true;
+        try {
+          const copy = JSON.parse(JSON.stringify(appState.modalValues[listId]));
+          selectOption(copy, leaf.path, false);
+          appState.modalValues[listId] = copy;
+          const step1 = await submitInteraction({ event: listId, values: appState.modalValues });
+          if (
+            moveBtnId &&
+            step1 &&
+            step1.ok &&
+            step1.interaction &&
+            step1.interaction.kind === 'dialog' &&
+            interactionKey(step1.interaction) !== startKey &&
+            appState.activeInteraction &&
+            interactionKey(appState.activeInteraction) === interactionKey(step1.interaction) &&
+            treeHasEnabledItem(
+              step1.interaction.request?.description,
+              moveBtnId,
+              step1.interaction.request?.enabled,
+            )
+          ) {
+            await submitInteraction({ event: moveBtnId, values: appState.modalValues });
+          }
+        } finally {
+          appState.dualMoveInFlight = false;
+        }
+      }
+
+      function renderActiveDualTab() {
+        const isIncl = appState.dialogUi.sourceTab === 'incl';
+        tabIncl.classList.toggle('active', isIncl);
+        tabExcl.classList.toggle('active', !isIncl);
+        tabIncl.setAttribute('aria-selected', isIncl ? 'true' : 'false');
+        tabExcl.setAttribute('aria-selected', !isIncl ? 'true' : 'false');
+
+        // Bulk action buttons for active tab
+        actionsRow.innerHTML = '';
+        const bulkId = isIncl ? 'BTLA' : 'BTRA';
+        if (nodeMap.has(bulkId) && visible[bulkId] !== false) {
+          const bulkBtn = document.createElement('button');
+          bulkBtn.type = 'button';
+          bulkBtn.className = 'btn small';
+          bulkBtn.disabled = enabled[bulkId] === false || (isIncl ? inclCount === 0 : exclCount === 0);
+          bulkBtn.textContent = isIncl ? 'Exclude All' : 'Include All';
+          bulkBtn.addEventListener('click', () => submitInteraction({ event: bulkId, values: appState.modalValues }));
+          actionsRow.appendChild(bulkBtn);
+        }
+        if (nodeMap.has('bMor') && visible.bMor !== false) {
+          const morBtn = document.createElement('button');
+          morBtn.type = 'button';
+          morBtn.className = 'btn small accent';
+          morBtn.disabled = enabled.bMor === false;
+          morBtn.textContent = normalizeDisplayText(appState.modalValues.bMor || nodeMap.get('bMor').name || 'Get More', true);
+          morBtn.addEventListener('click', () => submitInteraction({ event: 'bMor', values: appState.modalValues }));
+          actionsRow.appendChild(morBtn);
+        }
+        if (nodeMap.has('bSrc') && visible.bSrc !== false) {
+          const srcBtn = document.createElement('button');
+          srcBtn.type = 'button';
+          srcBtn.className = 'btn small';
+          srcBtn.disabled = enabled.bSrc === false;
+          srcBtn.textContent = 'Abbreviations';
+          srcBtn.addEventListener('click', () => submitInteraction({ event: 'bSrc', values: appState.modalValues }));
+          actionsRow.appendChild(srcBtn);
+        }
+        if (nodeMap.has('bWhy') && visible.bWhy !== false) {
+          const whyBtn = document.createElement('button');
+          whyBtn.type = 'button';
+          whyBtn.className = 'btn small';
+          whyBtn.textContent = normalizeDisplayText(nodeMap.get('bWhy').name || 'Why only SRD?', true);
+          whyBtn.addEventListener('click', () => submitInteraction({ event: 'bWhy', values: appState.modalValues }));
+          actionsRow.appendChild(whyBtn);
+        }
+        const bLinText = normalizeDisplayText(appState.modalValues.bLin || nodeMap.get('bLin')?.name || '', true).trim();
+        if (nodeMap.has('bLin') && visible.bLin !== false && bLinText) {
+          const linBtn = document.createElement('button');
+          linBtn.type = 'button';
+          linBtn.className = 'ac-link';
+          linBtn.textContent = bLinText;
+          linBtn.addEventListener('click', () => submitInteraction({ event: 'bLin', values: appState.modalValues }));
+          actionsRow.appendChild(linBtn);
+        }
+
+        // Render grouped list items
+        listWrap.innerHTML = '';
+        const listId = isIncl ? 'IncL' : 'ExcL';
+        const moveBtnId = isIncl ? 'BTL1' : 'BTR1';
+        const rawLeaves = isIncl ? inclLeaves : exclLeaves;
+        const q = (appState.dialogUi.search || '').trim().toLowerCase();
+
+        const groups = new Map();
+        rawLeaves.forEach((l) => {
+          const fullLabel = normalizeDisplayText(l.path.join(' › '));
+          if (q && !fullLabel.toLowerCase().includes(q)) return;
+          if (isGetMoreLeaf(l)) {
+            if (!groups.has('__more__')) groups.set('__more__', []);
+            groups.get('__more__').push(l);
+            return;
+          }
+          const grp = l.path.length > 1 ? normalizeDisplayText(l.path[0]) : '';
+          if (!groups.has(grp)) groups.set(grp, []);
+          groups.get(grp).push(l);
+        });
+
+        if (groups.size === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'ac-empty-list muted';
+          empty.textContent = q ? 'No matching items.' : (isIncl ? 'No included items.' : 'No excluded items.');
+          listWrap.appendChild(empty);
+          return;
+        }
+
+        for (const [grp, items] of groups.entries()) {
+          if (grp === '__more__') {
+            items.forEach((l) => {
+              const moreBtn = document.createElement('button');
+              moreBtn.type = 'button';
+              moreBtn.className = 'btn small accent ac-more-btn';
+              moreBtn.textContent = '+ Get More Content…';
+              moreBtn.addEventListener('click', () => {
+                if (nodeMap.has('bMor') && enabled.bMor !== false) {
+                  submitInteraction({ event: 'bMor', values: appState.modalValues });
+                } else {
+                  moveLeaf('ExcL', null, l);
+                }
+              });
+              listWrap.appendChild(moreBtn);
+            });
+            continue;
+          }
+          if (grp) {
+            const gh = document.createElement('div');
+            gh.className = 'ac-list-group-hdr';
+            gh.textContent = grp;
+            listWrap.appendChild(gh);
+          }
+          const card = document.createElement('div');
+          card.className = 'ac-grouped-rows';
+          items.forEach((l) => {
+            const row = document.createElement('div');
+            row.className = `ac-dual-row${l.value > 0 ? ' selected' : ''}`;
+
+            const mainBtn = document.createElement('button');
+            mainBtn.type = 'button';
+            mainBtn.className = 'ac-dual-row-main';
+            mainBtn.textContent = normalizeDisplayText(l.path.length > 1 ? l.path.slice(1).join(' › ') : l.path[0]);
+            mainBtn.addEventListener('click', () => {
+              const copy = JSON.parse(JSON.stringify(appState.modalValues[listId]));
+              selectOption(copy, l.path, false);
+              appState.modalValues[listId] = copy;
+              submitInteraction({ event: listId, values: appState.modalValues });
+            });
+            row.appendChild(mainBtn);
+
+            const rowCtrls = document.createElement('div');
+            rowCtrls.className = 'ac-dual-row-actions';
+            if (isIncl && nodeMap.has('BTNU') && visible.BTNU !== false) {
+              const upBtn = document.createElement('button');
+              upBtn.type = 'button';
+              upBtn.className = 'ac-dual-icon-btn';
+              upBtn.setAttribute('aria-label', 'Move up');
+              upBtn.disabled = enabled.BTNU === false;
+              upBtn.textContent = '↑';
+              upBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                moveLeaf('IncL', 'BTNU', l);
+              });
+              rowCtrls.appendChild(upBtn);
+            }
+            if (isIncl && nodeMap.has('BTND') && visible.BTND !== false) {
+              const downBtn = document.createElement('button');
+              downBtn.type = 'button';
+              downBtn.className = 'ac-dual-icon-btn';
+              downBtn.setAttribute('aria-label', 'Move down');
+              downBtn.disabled = enabled.BTND === false;
+              downBtn.textContent = '↓';
+              downBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                moveLeaf('IncL', 'BTND', l);
+              });
+              rowCtrls.appendChild(downBtn);
+            }
+            if (nodeMap.has(moveBtnId) && enabled[moveBtnId] !== false) {
+              const actBtn = document.createElement('button');
+              actBtn.type = 'button';
+              actBtn.className = `ac-dual-pill${isIncl ? ' danger-pill' : ' accent-pill'}`;
+              actBtn.textContent = isIncl ? 'Exclude' : 'Include';
+              actBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                moveLeaf(listId, moveBtnId, l);
+              });
+              rowCtrls.appendChild(actBtn);
+            }
+            if (rowCtrls.children.length > 0) row.appendChild(rowCtrls);
+            card.appendChild(row);
+          });
+          listWrap.appendChild(card);
+        }
+      }
+
+      tabIncl.addEventListener('click', () => {
+        appState.dialogUi.sourceTab = 'incl';
+        renderActiveDualTab();
+      });
+      tabExcl.addEventListener('click', () => {
+        appState.dialogUi.sourceTab = 'excl';
+        renderActiveDualTab();
+      });
+      searchInput.addEventListener('input', () => {
+        appState.dialogUi.search = searchInput.value;
+        renderActiveDualTab();
+      });
+      renderActiveDualTab();
+
+      // Render any additional interactive controls not handled above (e.g., Spell Sheet options Amnd/SAdd/SDep/Dash/Glos).
+      const handledDualIds = new Set([
+        'IncL', 'ExcL', 'BTL1', 'BTR1', 'BTLA', 'BTRA', 'BTNU', 'BTND',
+        'bMor', 'bSrc', 'bWhy', 'bLin', 'ExTx',
+        'bCla', 'bRac', 'bBac', 'bBaF', 'bFea', 'bSpe', 'bAtk', 'bArm', 'bAmm', 'bMag', 'bCom', 'bCre',
+      ]);
+      const extraInteractive = [];
+      orderedIds.forEach((eid) => {
+        if (handledDualIds.has(eid) || visible[eid] === false) return;
+        const el = nodeMap.get(eid);
+        if (!el || Array.isArray(el.elements)) return;
+        const k = el.type || '';
+        if (k === 'check_box' || k === 'radio' || k === 'popup' || k === 'edit_text' || k === 'button' || k === 'link_text') {
+          extraInteractive.push(el);
+        }
+      });
+      if (extraInteractive.length > 0) {
+        const optsCard = document.createElement('div');
+        optsCard.className = 'ac-cluster ac-dual-options-card';
+        const optsTitle = document.createElement('div');
+        optsTitle.className = 'ac-cluster-title';
+        optsTitle.textContent = 'Options';
+        optsCard.appendChild(optsTitle);
+        const optsInner = document.createElement('div');
+        optsInner.className = 'ac-col';
+        extraInteractive.forEach((el) => {
+          const renderedEl = renderNode(el, false, null);
+          if (renderedEl) optsInner.appendChild(renderedEl);
+        });
+        optsCard.appendChild(optsInner);
+        root.appendChild(optsCard);
+      }
+
+      // Category exclusion buttons (Classes, Species, Spells, etc.)
+      const catIds = ['bCla', 'bRac', 'bBac', 'bBaF', 'bFea', 'bSpe', 'bAtk', 'bArm', 'bAmm', 'bMag', 'bCom', 'bCre']
+        .filter((cid) => nodeMap.has(cid) && visible[cid] !== false);
+      if (catIds.length > 0) {
+        root.appendChild(makeDisclosure('dual-cats', 'Exclude Specific Elements', (inner) => {
+          const grid = document.createElement('div');
+          grid.className = 'ac-cat-grid';
+          catIds.forEach((cid) => {
+            const cel = nodeMap.get(cid);
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn small';
+            b.disabled = enabled[cid] === false;
+            b.textContent = normalizeDisplayText(appState.modalValues[cid] || cel.name || cid, true);
+            b.addEventListener('click', () => submitInteraction({ event: cid, values: appState.modalValues }));
+            grid.appendChild(b);
+          });
+          inner.appendChild(grid);
+        }, false));
+      }
+
+      // Auto-excluded elements disclosure
+      if (nodeMap.has('ExTx') && visible.ExTx !== false) {
+        const exVal = normalizeDisplayText(String(appState.modalValues.ExTx || ''), true).trim();
+        if (exVal) {
+          root.appendChild(makeDisclosure('dual-auto-excl', 'Automatically Excluded Elements', (inner) => {
+            ['ExH0', 'ExH1'].forEach((hid) => {
+              const hel = nodeMap.get(hid);
+              if (!hel || visible[hid] === false) return;
+              const htxt = normalizeDisplayText(appState.modalValues[hid] || hel.name || '', true).trim();
+              if (htxt) {
+                const p = document.createElement('div');
+                p.className = 'ac-static';
+                p.textContent = htxt;
+                inner.appendChild(p);
+              }
+            });
+            const pre = document.createElement('pre');
+            pre.className = 'ac-auto-excl-pre';
+            pre.textContent = exVal;
+            inner.appendChild(pre);
+          }, false));
+        }
+      }
+
+      // Collapsible Instructions
+      const noteTexts = ['tx00', 'txt0', 'txt1', 'tx02']
+        .filter((tid) => nodeMap.has(tid) && visible[tid] !== false)
+        .map((tid) => normalizeDisplayText(appState.modalValues[tid] || nodeMap.get(tid)?.name || '', true).trim())
+        .filter(Boolean);
+      if (noteTexts.length > 0) {
+        root.appendChild(makeDisclosure('dual-notes', 'Notes & Instructions', (inner) => {
+          noteTexts.forEach((t) => {
+            const p = document.createElement('div');
+            p.className = 'ac-static';
+            p.textContent = t;
+            inner.appendChild(p);
+          });
+        }, false));
+      }
+
+      return root;
+    }
+
+    function hasNestedCluster(node) {
+      if (!node || typeof node !== 'object') return false;
+      if (node.type === 'cluster') return true;
+      return Array.isArray(node.elements) && node.elements.some(hasNestedCluster);
+    }
+
+    function isHelpOnlyCluster(node) {
+      if (!node || node.type !== 'cluster' || !Array.isArray(node.elements)) return false;
+      const title = normalizeDisplayText(node.name || '', true).trim();
+      if (/^remarks$/i.test(title)) return true;
+      let totalChars = 0;
+      function onlyProse(el) {
+        if (!el || typeof el !== 'object') return true;
+        if (Array.isArray(el.elements)) return el.elements.every(onlyProse);
+        if (el.type === 'static_text' || el.type === 'gap') {
+          totalChars += String(el.name || '').length;
+          return true;
+        }
+        return false;
+      }
+      return onlyProse(node) && totalChars > 180;
+    }
+
+    function renderNode(el, parentDisabled = false, parentAlign = null) {
       if (!el) return null;
       const id = el.item_id || '';
       const kind = el.type || 'view';
-      if (visible[id] === false || (typeof el.height === 'number' && el.height < 0)) return null;
+      if (visible[id] === false || (typeof el.height === 'number' && el.height < 0)) {
+        const isSingleRowLeaf =
+          !Array.isArray(el.elements) &&
+          typeof el.height === 'number' &&
+          el.height >= 18 &&
+          el.height <= 80 &&
+          (kind === 'static_text' ||
+            kind === 'popup' ||
+            kind === 'button' ||
+            kind === 'check_box' ||
+            kind === 'radio' ||
+            (kind === 'edit_text' && !el.multiline && !(Number(el.char_height) > 1)));
+        if (visible[id] === false && isSingleRowLeaf) {
+          const slot = document.createElement('div');
+          slot.className = 'ac-hidden-slot';
+          return slot;
+        }
+        return null;
+      }
       const disabled = parentDisabled || enabled[id] === false;
 
+      if (kind === 'ok' || kind === 'ok_cancel' || kind === 'ok_cancel_other') {
+        return null;
+      }
+
       if (Array.isArray(el.elements)) {
+        const isRow = el.align_children === 'align_row' || el.align_children === 'align_distribute';
+        const childAlign =
+          el.align_children === 'align_center' || el.align_children === 'align_right'
+            ? el.align_children
+            : null;
+        const isMultiColumnTable =
+          isRow &&
+          el.elements.length >= 2 &&
+          !el.elements.some(hasNestedCluster) &&
+          el.elements.filter((c) => c && Array.isArray(c.elements)).length >= 2;
+        const layoutClass = isMultiColumnTable ? 'ac-row-scroll' : isRow ? 'ac-row' : 'ac-col';
+
         if (kind === 'cluster') {
-          const det = document.createElement('details');
-          det.className = 'ac-cluster';
-          det.open = true;
-          const sum = document.createElement('summary');
-          sum.textContent = el.name || 'Options';
-          det.appendChild(sum);
+          const titleText = normalizeDisplayText(el.name || '', true).trim();
+          if (titleText && isHelpOnlyCluster(el)) {
+            return makeDisclosure(`cl-${id || titleText}`, titleText, (inner) => {
+              const bodyWrap = document.createElement('div');
+              bodyWrap.className = layoutClass;
+              el.elements.forEach((c) => {
+                const child = renderNode(c, disabled, isRow ? null : childAlign);
+                if (child) bodyWrap.appendChild(child);
+              });
+              inner.appendChild(bodyWrap);
+            }, false);
+          }
+          const box = document.createElement('div');
+          box.className = 'ac-cluster';
+          if (titleText) {
+            const title = document.createElement('div');
+            title.className = 'ac-cluster-title';
+            title.textContent = titleText;
+            box.appendChild(title);
+          }
           const inner = document.createElement('div');
-          inner.className = el.align_children === 'align_row' ? 'ac-row' : 'ac-col';
+          inner.className = layoutClass;
           el.elements.forEach((c) => {
-            const child = renderNode(c, disabled);
+            const child = renderNode(c, disabled, isRow ? null : childAlign);
             if (child) inner.appendChild(child);
           });
-          det.appendChild(inner);
-          return det;
+          box.appendChild(inner);
+          return box;
         }
         const wrap = document.createElement('div');
-        wrap.className = (el.align_children === 'align_row' || el.align_children === 'align_distribute') ? 'ac-row' : 'ac-col';
+        wrap.className = layoutClass;
         el.elements.forEach((c) => {
-          const child = renderNode(c, disabled);
+          const child = renderNode(c, disabled, isRow ? null : childAlign);
           if (child) wrap.appendChild(child);
         });
         return wrap;
       }
 
       const rawVal = Object.prototype.hasOwnProperty.call(appState.modalValues, id) ? appState.modalValues[id] : undefined;
-      const textClass = `ac-static${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
+      const effAlign = el.alignment || parentAlign;
+      const alignClass =
+        effAlign === 'align_center'
+          ? ' ac-align-center'
+          : effAlign === 'align_right'
+            ? ' ac-align-right'
+            : '';
+      const slotClass =
+        kind === 'static_text' && typeof el.height === 'number' && el.height >= 18 && el.height <= 80
+          ? el.wrap_name && el.height >= 28
+            ? ' ac-hdr-slot'
+            : ' ac-row-slot'
+          : '';
+      const headingClass = el.font === 'heading' ? ' ac-heading' : '';
+      const labelTextClass = `ac-static${headingClass}${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
+      const textClass = `${labelTextClass}${alignClass}${slotClass}`;
 
       if (kind === 'static_text') {
         const div = document.createElement('div');
         div.className = textClass;
-        div.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        div.textContent = normalizeDisplayText(txt, true);
+        if (el.wrap_name) {
+          if (typeof el.char_width === 'number' && el.char_width > 0) {
+            div.style.maxWidth = `${Math.max(56, Math.round(el.char_width * 8.5))}px`;
+          } else if (typeof el.width === 'number' && el.width > 0) {
+            div.style.maxWidth = `${Math.max(120, Math.min(640, Math.round(el.width)))}px`;
+          }
+        }
         return div;
       }
       if (kind === 'link_text') {
@@ -1731,72 +2794,43 @@
         b.type = 'button';
         b.className = `ac-link${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
         b.disabled = disabled;
-        b.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        b.textContent = normalizeDisplayText(txt, true);
         b.addEventListener('click', () => submitInteraction({ event: id, values: appState.modalValues }));
         return b;
       }
       if (kind === 'button') {
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'btn';
+        b.className = 'btn small';
         b.disabled = disabled;
-        b.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || id);
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || id);
+        b.textContent = normalizeDisplayText(txt, true);
         b.addEventListener('click', () => submitInteraction({ event: id, values: appState.modalValues }));
         return b;
       }
-      if (kind === 'ok' || kind === 'ok_cancel' || kind === 'ok_cancel_other') {
-        const row = document.createElement('div');
-        row.className = 'ac-row';
-        const okBtn = document.createElement('button');
-        okBtn.type = 'button';
-        okBtn.className = 'btn primary';
-        okBtn.disabled = disabled;
-        okBtn.textContent = el.ok_name || 'OK';
-        okBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-        okBtn.addEventListener('click', () => submitInteraction({ result: 'ok', values: appState.modalValues }));
-        row.appendChild(okBtn);
-        if (kind === 'ok_cancel_other') {
-          const otherBtn = document.createElement('button');
-          otherBtn.type = 'button';
-          otherBtn.className = 'btn';
-          otherBtn.disabled = disabled;
-          otherBtn.textContent = el.other_name || 'Other';
-          otherBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-          otherBtn.addEventListener('click', () => submitInteraction({ result: 'other', values: appState.modalValues }));
-          row.appendChild(otherBtn);
-        }
-        if (kind !== 'ok') {
-          const cancelBtn = document.createElement('button');
-          cancelBtn.type = 'button';
-          cancelBtn.className = 'btn';
-          cancelBtn.textContent = el.cancel_name || 'Cancel';
-          cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-          cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
-          row.appendChild(cancelBtn);
-        }
-        return row;
-      }
       if (kind === 'check_box') {
         const lbl = document.createElement('label');
-        lbl.className = 'ac-check';
+        lbl.className = `ac-check ac-switch-row${alignClass}`;
+        const span = document.createElement('span');
+        span.className = labelTextClass;
+        span.textContent = normalizeDisplayText(el.name || id, true);
         const inp = document.createElement('input');
         inp.type = 'checkbox';
+        inp.className = 'ac-switch';
         inp.checked = !!rawVal;
         inp.disabled = disabled;
         inp.addEventListener('change', () => {
           appState.modalValues[id] = inp.checked;
           submitInteraction({ event: id, values: appState.modalValues });
         });
-        lbl.appendChild(inp);
-        const span = document.createElement('span');
-        span.className = textClass;
-        span.textContent = el.name || id;
         lbl.appendChild(span);
+        lbl.appendChild(inp);
         return lbl;
       }
       if (kind === 'radio') {
         const lbl = document.createElement('label');
-        lbl.className = 'ac-check';
+        lbl.className = `ac-check${alignClass}`;
         const inp = document.createElement('input');
         inp.type = 'radio';
         inp.name = el.group_id || 'radio';
@@ -1808,8 +2842,8 @@
         });
         lbl.appendChild(inp);
         const span = document.createElement('span');
-        span.className = textClass;
-        span.textContent = el.name || id;
+        span.className = labelTextClass;
+        span.textContent = normalizeDisplayText(el.name || id, true);
         lbl.appendChild(span);
         return lbl;
       }
@@ -1835,7 +2869,7 @@
           leaves.forEach((l, idx) => {
             const opt = document.createElement('option');
             opt.value = String(idx);
-            opt.textContent = l.path.join(' › ');
+            opt.textContent = normalizeDisplayText(l.path.join(' › '));
             if (l.value > 0) opt.selected = true;
             sel.appendChild(opt);
           });
@@ -1855,30 +2889,62 @@
       if ((kind === 'popup' || kind === 'list_box' || kind === 'hier_list_box' || kind === 'edit_text') && isPlainObj(rawVal)) {
         const leaves = optionLeaves(rawVal);
         if (kind === 'list_box' || kind === 'hier_list_box') {
+          const outer = document.createElement('div');
+          outer.className = 'ac-listbox-wrap';
           const box = document.createElement('div');
           box.className = 'ac-listbox';
-          leaves.forEach((l) => {
-            const item = document.createElement('button');
-            item.type = 'button';
-            item.className = `ac-list-opt${l.value > 0 ? ' selected' : ''}`;
-            item.disabled = disabled;
-            item.textContent = l.path.join(' › ');
-            item.addEventListener('click', (ev) => {
-              const copy = JSON.parse(JSON.stringify(appState.modalValues[id]));
-              selectOption(copy, l.path, ev.ctrlKey || ev.metaKey);
-              appState.modalValues[id] = copy;
-              submitInteraction({ event: id, values: appState.modalValues });
+          let query = '';
+          function fillBox() {
+            box.innerHTML = '';
+            const q = query.trim().toLowerCase();
+            let count = 0;
+            leaves.forEach((l) => {
+              const txt = normalizeDisplayText(l.path.join(' › '));
+              if (q && !txt.toLowerCase().includes(q)) return;
+              count += 1;
+              const item = document.createElement('button');
+              item.type = 'button';
+              item.className = `ac-list-opt${l.value > 0 ? ' selected' : ''}`;
+              item.disabled = disabled;
+              item.textContent = txt;
+              item.addEventListener('click', (ev) => {
+                const copy = JSON.parse(JSON.stringify(appState.modalValues[id]));
+                selectOption(copy, l.path, ev.ctrlKey || ev.metaKey);
+                appState.modalValues[id] = copy;
+                submitInteraction({ event: id, values: appState.modalValues });
+              });
+              box.appendChild(item);
             });
-            box.appendChild(item);
-          });
-          return box;
+            if (count === 0) {
+              const empty = document.createElement('div');
+              empty.className = 'ac-empty-list muted';
+              empty.textContent = 'No matching items.';
+              box.appendChild(empty);
+            }
+          }
+          if (leaves.length >= 10) {
+            const filterInp = document.createElement('input');
+            filterInp.type = 'search';
+            filterInp.className = 'ac-search-input';
+            filterInp.placeholder = `Filter (${leaves.length})…`;
+            filterInp.setAttribute('aria-label', 'Filter options');
+            filterInp.addEventListener('input', () => {
+              query = filterInp.value;
+              fillBox();
+            });
+            outer.appendChild(filterInp);
+          }
+          fillBox();
+          outer.appendChild(box);
+          return outer;
         }
         const sel = document.createElement('select');
+        sel.className = 'ac-popup';
         sel.disabled = disabled;
         leaves.forEach((l, idx) => {
           const opt = document.createElement('option');
           opt.value = String(idx);
-          opt.textContent = l.path.join(' › ');
+          opt.textContent = normalizeDisplayText(l.path.join(' › '));
           if (l.value > 0) opt.selected = true;
           sel.appendChild(opt);
         });
@@ -1894,11 +2960,10 @@
       }
       if (kind === 'edit_text') {
         const isMulti = !!el.multiline || (el.char_height && el.char_height > 1);
-        const isSpin = !!el.SpinEdit && !el.PopupEdit && !el.readonly;
+        if (!isMulti) return buildSpinInput(id, el, disabled);
         const wrap = document.createElement('div');
-        wrap.className = isSpin ? 'ac-spin' : 'ac-col';
-        const inp = document.createElement(isMulti ? 'textarea' : 'input');
-        if (!isMulti) inp.type = el.password ? 'password' : 'text';
+        wrap.className = 'ac-col';
+        const inp = document.createElement('textarea');
         inp.value = rawVal === undefined || rawVal === null ? '' : String(rawVal);
         inp.disabled = disabled;
         inp.readOnly = !!el.readonly;
@@ -1914,30 +2979,6 @@
           submitInteraction({ event: id, values: appState.modalValues });
         });
         wrap.appendChild(inp);
-        if (isSpin) {
-          const minus = document.createElement('button');
-          minus.type = 'button';
-          minus.className = 'btn small';
-          minus.disabled = disabled;
-          minus.textContent = '−';
-          minus.addEventListener('click', () => {
-            const n = parseInt(inp.value, 10) || 0;
-            appState.modalValues[id] = String(n - 1);
-            submitInteraction({ event: id, values: appState.modalValues });
-          });
-          const plus = document.createElement('button');
-          plus.type = 'button';
-          plus.className = 'btn small';
-          plus.disabled = disabled;
-          plus.textContent = '+';
-          plus.addEventListener('click', () => {
-            const n = parseInt(inp.value, 10) || 0;
-            appState.modalValues[id] = String(n + 1);
-            submitInteraction({ event: id, values: appState.modalValues });
-          });
-          wrap.appendChild(minus);
-          wrap.appendChild(plus);
-        }
         return wrap;
       }
       if (kind === 'image' && rawVal && rawVal.argb && rawVal.width && rawVal.height) {
@@ -1965,20 +3006,68 @@
       return null;
     }
 
-    const rendered = renderNode(desc);
+    const isAbilityScores = nodeMap.has('olSt') && nodeMap.has('00St') && nodeMap.has('toSt');
+    const isDualList =
+      nodeMap.has('ExcL') &&
+      nodeMap.has('IncL') &&
+      isPlainObj(appState.modalValues.ExcL) &&
+      isPlainObj(appState.modalValues.IncL);
+
+    const rendered = isAbilityScores
+      ? renderAbilityScoresDialog()
+      : isDualList
+        ? renderDualListDialog()
+        : renderNode(desc);
     if (rendered) body.appendChild(rendered);
 
-    // Always offer a Cancel button in the footer if the dialog didn't embed ok_cancel buttons (e.g. popup menus).
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'btn';
-    cancelBtn.textContent = 'Close / Cancel';
-    cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-    cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
-    footer.appendChild(cancelBtn);
+    // Pin hoisted Acrobat primary actions (Apply / OK / Cancel) to the sheet footer;
+    // fall back to a single Close / Cancel action only when the dialog had none.
+    if (hoistedActions.length > 0) {
+      hoistedActions.forEach(({ el, disabled }) => {
+        const kind = el.type || 'ok';
+        if (kind !== 'ok') {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn';
+          cancelBtn.textContent = normalizeDisplayText(el.cancel_name || 'Cancel', true);
+          cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+          cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
+          footer.appendChild(cancelBtn);
+        }
+        if (kind === 'ok_cancel_other') {
+          const otherBtn = document.createElement('button');
+          otherBtn.type = 'button';
+          otherBtn.className = 'btn';
+          otherBtn.disabled = disabled;
+          otherBtn.textContent = normalizeDisplayText(el.other_name || 'Other', true);
+          otherBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+          otherBtn.addEventListener('click', () => submitInteraction({ result: 'other', values: appState.modalValues }));
+          footer.appendChild(otherBtn);
+        }
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'btn primary';
+        okBtn.disabled = disabled;
+        okBtn.textContent = normalizeDisplayText(el.ok_name || 'OK', true);
+        okBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+        okBtn.addEventListener('click', () => submitInteraction({ result: 'ok', values: appState.modalValues }));
+        footer.appendChild(okBtn);
+      });
+    } else {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn';
+      cancelBtn.textContent = 'Close / Cancel';
+      cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+      cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
+      footer.appendChild(cancelBtn);
+    }
 
     suspendNewCharModalForAcrobat();
     $('acrobat-modal').classList.remove('hidden');
+    if (isSameDialog && typeof body.scrollTop === 'number') {
+      body.scrollTop = appState.dialogUi.scrollTop || 0;
+    }
     return true;
   }
 
@@ -2014,6 +3103,17 @@
       }
     } else {
       appState.inFlightInteractionKey = null;
+    }
+    const preserveDialogUi = Boolean(
+      hadMatchingInFlight || (clearedKey && inFlightSubmitKeys.has(clearedKey)),
+    );
+    if (preserveDialogUi) {
+      const amBody = $('am-body');
+      if (amBody && typeof amBody.scrollTop === 'number') {
+        appState.dialogUi.scrollTop = amBody.scrollTop;
+      }
+    } else {
+      resetDialogUi();
     }
     $('acrobat-modal').classList.add('hidden');
     appState.activeInteraction = null;
@@ -2051,16 +3151,19 @@
 
   async function submitInteraction(reply) {
     const inter = appState.activeInteraction;
-    if (!inter) return;
+    if (!inter) return { ok: false, interaction: null };
     const interId = inter.id;
     const interServerId = inter.serverInstanceId || appState.lastServerInstanceId || '';
     const interKey = interactionKey({ id: interId, serverInstanceId: interServerId });
     const interOpId =
       typeof inter.operationId === 'string' && inter.operationId ? inter.operationId : null;
     appState.suppressNextBlurSubmit = false;
-    if (appState.inFlightInteractionKey === interKey || inFlightSubmitKeys.has(interKey)) return;
+    if (appState.inFlightInteractionKey === interKey || inFlightSubmitKeys.has(interKey)) {
+      return { ok: false, interaction: null };
+    }
     appState.inFlightInteractionKey = interKey;
     inFlightSubmitKeys.set(interKey, interOpId);
+    let submitOutcome = { ok: false, interaction: null };
     let sawAmbiguousTransport = false;
     const wasUnopened = !appState.sheet || !appState.sheet.open;
     const prevSessionId = appState.sheet?.sessionId || null;
@@ -2085,6 +3188,7 @@
         const nextKey = interactionKey(res.interaction);
         openAcrobatInteraction(res.interaction, { allowAdoptNewInstance: false });
         inFlightSubmitKeys.delete(interKey);
+        submitOutcome = { ok: true, interaction: res.interaction };
         if (ownedStartupCreate && pendingStartupCreate === ownedStartupCreate) {
           let curKey = nextKey;
           while (recentSubmitOutcomes.has(curKey)) {
@@ -2149,6 +3253,7 @@
         closeAcrobatModal(interId, interServerId, {
           suppressSessionRefresh: Boolean(res && res.state),
         });
+        submitOutcome = { ok: true, interaction: null };
         const stateApplied = Boolean(res.state && applyHttpSessionState(res.state));
         if (recordUnownedOutcome && pendingStartupCreate && pendingStartupCreate.interactionKey !== interKey) {
           recentSubmitOutcomes.set(interKey, {
@@ -2193,7 +3298,7 @@
         if (err && err.message && err.message !== 'Authentication required' && err.status !== 401) {
           showBanner(err.message, 'err');
         }
-        return;
+        return { ok: false, interaction: null };
       }
       const isInteractionRejected = Boolean(
         err.status === 409 && err.data && err.data.code === 'interaction_rejected',
@@ -2211,7 +3316,7 @@
         if (stillActive) {
           showBanner(err.message, 'err');
         }
-        return;
+        return { ok: false, interaction: null };
       }
       if (hadPendingCreate) {
         clearPendingStartupCreate();
@@ -2259,6 +3364,7 @@
         }
       }
     }
+    return submitOutcome;
   }
 
   // --- LIBRARY & GIT TAB ---
