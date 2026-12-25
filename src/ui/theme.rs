@@ -157,8 +157,11 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(mode: ThemeMode) -> Self {
+        Self::from_accent(mode, system_kde_accent())
+    }
+
+    pub fn from_accent(mode: ThemeMode, custom_accent: Option<Color32>) -> Self {
         let breeze_blue = Color32::from_rgb(61, 174, 233); // #3daee9
-        let custom_accent = system_kde_accent();
         let accent = custom_accent.unwrap_or(breeze_blue);
         match mode {
             // KDE Breeze Dark (BreezeDark.colors)
@@ -560,10 +563,15 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) {
 /// `QSpinBox` + `org.kde.breeze/impl/SpinBoxIndicator.qml`) shared across
 /// dialogs and the Combat Dashboard so every increment/decrement control looks
 /// consistent without consuming horizontal layout budget.
-pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
+pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool, focusable: bool) -> i64 {
     let mut delta = 0_i64;
     let focus_color = ui.visuals().selection.stroke.color;
     let sep_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let sense = if focusable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::CLICK
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         ui.vertical(|ui| {
@@ -595,11 +603,13 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool) -> i64 {
                 ),
             ] {
                 ui.add_enabled_ui(enabled, |ui| {
-                    let (rect, resp) = ui.allocate_exact_size(btn_size, egui::Sense::CLICK);
+                    let (rect, resp) = ui.allocate_exact_size(btn_size, sense);
                     if ui.is_rect_visible(rect) {
                         let visuals = ui.style().interact(&resp);
-                        let active_or_hovered =
-                            enabled && (resp.hovered() || resp.is_pointer_button_down_on());
+                        let active_or_hovered = enabled
+                            && (resp.hovered()
+                                || resp.has_focus()
+                                || resp.is_pointer_button_down_on());
                         let fill = if active_or_hovered {
                             visuals.bg_fill
                         } else {
@@ -784,7 +794,7 @@ fn bookmark_hues_remain_visible_in_both_themes() {
 #[test]
 fn breeze_accent_button_meets_wcag_aa_contrast() {
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
-        let p = Palette::for_mode(mode);
+        let p = Palette::from_accent(mode, None);
         assert!(
             contrast(p.accent_fill, p.accent_text) >= 4.5,
             "accent button contrast too low in {mode:?}"

@@ -565,7 +565,7 @@ pub fn draw_combat_dashboard(
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(lbl).strong().color(p.accent));
                                     ui.label(RichText::new(cur.to_string()).strong());
-                                    let delta = theme::spin_stepper(ui, cur > 0, true);
+                                    let delta = theme::spin_stepper(ui, cur > 0, true, true);
                                     if delta != 0 {
                                         mutations.push(SheetMutation::AdjustNumericField {
                                             field: field.into(),
@@ -1210,7 +1210,8 @@ fn draw_resources_and_slots_card(
                                 };
                                 ui.label(RichText::new(sub).small().color(p.text_muted));
                             });
-                            let delta = theme::spin_stepper(ui, used > 0, max == 0 || used < max);
+                            let delta =
+                                theme::spin_stepper(ui, used > 0, max == 0 || used < max, true);
                             if delta != 0 {
                                 mutations.push(SheetMutation::AdjustNumericField {
                                     field: r.used_field.clone(),

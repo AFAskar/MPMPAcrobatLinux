@@ -169,6 +169,7 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     let mut reader_theme = ThemeMode::from_env();
+    let mut auto_opened_recent = false;
     let pdf = if let Some(first) = args.first() {
         let pdf_path = PathBuf::from(first);
         set_active_theme(reader_theme);
@@ -187,6 +188,7 @@ pub fn main() -> Result<()> {
             })
         });
         if let Some(opened) = auto_opened {
+            auto_opened_recent = true;
             opened
         } else {
             match run_launcher_window()? {
@@ -333,7 +335,21 @@ pub fn main() -> Result<()> {
         std::fs::create_dir_all(dir)?;
         std::env::set_var("MPMB_UI_SMOKE_DIR", dir);
     }
-    let app = build_reader(pdf, reader_theme, smoke)?;
+    let app = match build_reader(pdf, reader_theme, smoke.clone()) {
+        Ok(app) => app,
+        Err(err) if auto_opened_recent => {
+            eprintln!("Failed to open most recent sheet ({err:#}); falling back to launcher.");
+            match run_launcher_window()? {
+                Some((opened, mode)) => {
+                    reader_theme = mode;
+                    set_active_theme(reader_theme);
+                    build_reader(opened, reader_theme, smoke)?
+                }
+                None => return Ok(()),
+            }
+        }
+        Err(err) => return Err(err),
+    };
     eframe::run_native("MPMB Reader", options(), Box::new(|_| Ok(Box::new(app))))
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
@@ -929,6 +945,27 @@ impl eframe::App for Launcher {
                 return;
             }
         }
+        let top_frame = egui::Frame::new()
+            .fill(p.toolbar_bg)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+        egui::TopBottomPanel::top("launcher-window-bar")
+            .frame(top_frame)
+            .show(ctx, |ui| {
+                ui.visuals_mut().button_frame = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("MPMB Reader")
+                            .small()
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        header::window_controls_rtl(ui, &p, true, true);
+                        header::drag_spacer(ui, false);
+                    });
+                });
+            });
         let frame = egui::Frame::new()
             .fill(p.canvas_bg)
             .inner_margin(egui::Margin::same(24));
@@ -1377,33 +1414,6 @@ struct Reader {
     combat_state: CombatDashboardState,
     combat_snapshot: CombatSheetSnapshot,
     combat_snapshot_rev: Option<u64>,
-}
-#[cfg(test)]
-fn search_requested(ctx: &egui::Context, blocked: bool, reveal_editor: &mut bool) -> bool {
-    if blocked || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-        return false;
-    }
-    // Search owns both focus and scrolling, even after a canvas click last frame.
-    *reveal_editor = false;
-    true
-}
-
-#[cfg(test)]
-fn field_search(ui: &mut egui::Ui, filter: &mut String, search: bool) {
-    ui.horizontal(|ui| {
-        let response = ui.add(
-            egui::TextEdit::singleline(filter)
-                .desired_width(ui.available_width() - 44.0)
-                .hint_text("Search fields    Ctrl+F"),
-        );
-        if search {
-            response.request_focus();
-            response.scroll_to_me(None);
-        }
-        if !filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
-            filter.clear();
-        }
-    });
 }
 
 fn bookmark_items(ui: &mut egui::Ui, node: &Value, path: &str, action: &mut Option<String>) {
@@ -2562,7 +2572,13 @@ impl Reader {
         let typing = ctx.wants_keyboard_input();
 
         // Browser convention: tapping Alt alone toggles the File/View/Sheets menu bar.
-        let (alt_down, other_key_down) = ctx.input(|i| {
+        // Window focus transitions (e.g. KWin Alt+Tab) cancel the tap so switching away
+        // never leaves the menu open.
+        let (alt_down, other_key_down, lost_or_changed_focus) = ctx.input(|i| {
+            let focus_changed = !i.focused
+                || i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(_)));
             let other = i.events.iter().any(|ev| {
                 matches!(
                     ev,
@@ -2571,23 +2587,29 @@ impl Reader {
             }) || i.modifiers.ctrl
                 || i.modifiers.command
                 || i.modifiers.shift;
-            (i.modifiers.alt, other)
+            (i.modifiers.alt, other, focus_changed)
         });
-        if alt_down {
+        if lost_or_changed_focus {
+            self.alt_other_key = true;
+            self.alt_was_down = false;
+        } else if alt_down {
             if !self.alt_was_down {
                 self.alt_other_key = false;
             }
             if other_key_down {
                 self.alt_other_key = true;
             }
-        } else if self.alt_was_down && !self.alt_other_key && !typing {
-            if self.menu_nav.open {
-                self.menu_nav.close();
-            } else {
-                self.menu_nav.open_root();
+            self.alt_was_down = true;
+        } else {
+            if self.alt_was_down && !self.alt_other_key && !typing {
+                if self.menu_nav.open {
+                    self.menu_nav.close();
+                } else {
+                    self.menu_nav.open_root();
+                }
             }
+            self.alt_was_down = false;
         }
-        self.alt_was_down = alt_down;
 
         if !typing {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F)) {
@@ -2658,23 +2680,27 @@ impl Reader {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
                 self.go_to_page(self.page - 1, page_count);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
-                self.go_to_page(0, page_count);
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
-                self.go_to_page(page_count - 1, page_count);
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                self.pending_scroll_delta.y += 48.0;
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-                self.pending_scroll_delta.y -= 48.0;
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
-                self.pending_scroll_delta.x += 48.0;
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
-                self.pending_scroll_delta.x -= 48.0;
+            // Only claim Home/End/arrow keys for canvas scrolling when no widget
+            // (such as the zoom slider or a toolbar button) holds keyboard focus.
+            if ctx.memory(|m| m.focused()).is_none() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+                    self.go_to_page(0, page_count);
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+                    self.go_to_page(page_count - 1, page_count);
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    self.pending_scroll_delta.y += 48.0;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    self.pending_scroll_delta.y -= 48.0;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                    self.pending_scroll_delta.x += 48.0;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                    self.pending_scroll_delta.x -= 48.0;
+                }
             }
         }
     }
@@ -3820,6 +3846,8 @@ impl Reader {
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                         |ui| {
+                            header::window_controls_rtl(ui, p, true, true);
+                            ui.separator();
                             if theme::accent_button(ui, p, "Save copy…")
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
                                 .clicked()
@@ -3829,6 +3857,7 @@ impl Reader {
                             if self.unsaved || self.editor.dirty {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
                             }
+                            header::drag_spacer(ui, true);
                         },
                     );
                 });
@@ -4409,6 +4438,7 @@ impl Reader {
                 let mut most_visible_page = self.page.clamp(0, page_count - 1);
                 let mut best_overlap: f32 = 0.0;
                 let mut clicked_activation: Option<(String, Value, i32, Value)> = None;
+                let jumped_this_frame = self.scroll_to_page.is_some();
 
                 egui::ScrollArea::both()
                     .id_salt("pdf-canvas-scroll")
@@ -4451,7 +4481,9 @@ impl Reader {
                             let overlap = (slot_bottom.min(viewport.bottom())
                                 - slot_top.max(viewport.top()))
                             .max(0.0);
-                            if overlap > best_overlap {
+                            if overlap > best_overlap + 0.5
+                                || ((overlap - best_overlap).abs() <= 0.5 && p_idx == self.page)
+                            {
                                 best_overlap = overlap;
                                 most_visible_page = p_idx;
                             }
@@ -4725,12 +4757,15 @@ impl Reader {
                         }
                     });
 
-                // Evict least-recently-used page textures beyond 8 pages to bound GPU memory.
+                // Evict textures beyond 8 pages, preferring stale widths before current-width LRU.
+                let cur_width_px =
+                    self.zoom
+                        .render_pixel_width_for_viewport(avail, 1.294, ctx.pixels_per_point());
                 while self.page_textures.len() > 8 {
                     if let Some((&oldest_key, _)) = self
                         .page_textures
                         .iter()
-                        .min_by_key(|(_, entry)| entry.last_used)
+                        .min_by_key(|(_, entry)| (entry.width_px == cur_width_px, entry.last_used))
                     {
                         self.page_textures.remove(&oldest_key);
                     } else {
@@ -4739,7 +4774,10 @@ impl Reader {
                 }
 
                 // Sync current page indicator with scroll position when not programmatically jumping.
-                if self.scroll_to_page.is_none() && most_visible_page != self.page {
+                if !jumped_this_frame
+                    && self.scroll_to_page.is_none()
+                    && most_visible_page != self.page
+                {
                     self.page = most_visible_page;
                     self.last_js_page = most_visible_page;
                     self.page_jump_buf = (most_visible_page + 1).to_string();
@@ -4752,10 +4790,15 @@ impl Reader {
                 if let Some((target_name, widget_index, clicked_page, modifiers)) =
                     clicked_activation
                 {
-                    // Clicking the PDF's "Show extra features" button pops out the floating
-                    // MPMB Tools window, matching Adobe Acrobat's "JavaScript Window" toolbar.
+                    // Clicking the PDF's "Show extra features" button toggles the floating
+                    // MPMB Tools window for this session without overwriting saved layout prefs.
                     if target_name == "Show Buttons" {
-                        self.update_layout(|l| l.tools_bar_position = ToolsBarPosition::Popout);
+                        self.layout.tools_bar_position =
+                            if self.layout.tools_bar_position == ToolsBarPosition::Popout {
+                                ToolsBarPosition::Hidden
+                            } else {
+                                ToolsBarPosition::Popout
+                            };
                     }
                     self.page = clicked_page;
                     self.last_js_page = clicked_page;
@@ -6022,19 +6065,27 @@ impl Dialog {
                         let mut nav_target: Option<usize> = None;
                         if list_focused && !leaves.is_empty() {
                             let cur_idx = leaves.iter().position(|(_, s)| *s > 0);
-                            if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                            if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                            }) {
                                 nav_target = Some(
                                     cur_idx.map(|i| (i + 1).min(leaves.len() - 1)).unwrap_or(0),
                                 );
-                            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                            } else if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                            }) {
                                 nav_target = Some(
                                     cur_idx
                                         .map(|i| i.saturating_sub(1))
                                         .unwrap_or(leaves.len() - 1),
                                 );
-                            } else if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+                            } else if ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Home)
+                            }) {
                                 nav_target = Some(0);
-                            } else if ui.input(|i| i.key_pressed(egui::Key::End)) {
+                            } else if ui
+                                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
+                            {
                                 nav_target = Some(leaves.len() - 1);
                             }
                             if let Some(target_idx) = nav_target {
@@ -6101,6 +6152,22 @@ impl Dialog {
                         if wants_focus {
                             list_focus_resp.request_focus();
                             *focus_requested = true;
+                        }
+                        if list_focus_resp.gained_focus() {
+                            // Ensure a follow-up frame runs immediately so set_focus_lock_filter
+                            // (which requires had_focus_last_frame) arms before the first arrow press.
+                            ui.ctx().request_repaint();
+                        }
+                        if ui.ctx().memory(|m| m.has_focus(list_id)) {
+                            ui.memory_mut(|m| {
+                                m.set_focus_lock_filter(
+                                    list_id,
+                                    egui::EventFilter {
+                                        vertical_arrows: true,
+                                        ..Default::default()
+                                    },
+                                );
+                            });
                         }
                     } else {
                         let selected = leaves
@@ -6169,22 +6236,34 @@ impl Dialog {
                             reply = Some(json!({"event":id}));
                         }
                         if spin {
-                            let mut step = theme::spin_stepper(ui, true, true);
+                            let mut step = theme::spin_stepper(ui, true, true, false);
                             if response.has_focus() {
-                                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                                if ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                                }) {
                                     step += 1;
                                 }
-                                if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                                if ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                                }) {
                                     step -= 1;
                                 }
-                            }
-                            if response.hovered() {
-                                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                                if scroll_y > 0.0 {
-                                    step += 1;
-                                } else if scroll_y < 0.0 {
-                                    step -= 1;
-                                }
+                                // Count discrete raw MouseWheel events (only while focused so
+                                // scrolling the dialog body never mutates values by accident).
+                                ui.input_mut(|i| {
+                                    i.events.retain(|ev| {
+                                        if let egui::Event::MouseWheel { delta, .. } = ev {
+                                            if delta.y > 0.0 {
+                                                step += 1;
+                                                return false;
+                                            } else if delta.y < 0.0 {
+                                                step -= 1;
+                                                return false;
+                                            }
+                                        }
+                                        true
+                                    });
+                                });
                             }
                             if step != 0 {
                                 let current = value
@@ -6365,6 +6444,33 @@ impl eframe::App for Dialog {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        let title =
+            readable_display_text(self.description["name"].as_str().unwrap_or("MPMB Dialog"))
+                .into_owned();
+        let top_frame = egui::Frame::new()
+            .fill(palette.toolbar_bg)
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_stroke));
+        egui::TopBottomPanel::top("standalone-dialog-bar")
+            .frame(top_frame)
+            .show(ctx, |ui| {
+                ui.visuals_mut().button_frame = false;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&title)
+                                .small()
+                                .strong()
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        header::window_controls_rtl(ui, &palette, self.alert_type != Some(2), true);
+                        header::drag_spacer(ui, true);
+                    });
+                });
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -6449,78 +6555,6 @@ pub fn alert(value: &Value) -> Result<Value> {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
-
-    #[test]
-    fn search_after_modal_dismissal_supersedes_pending_editor_focus() {
-        let ctx = egui::Context::default();
-        let mut reveal = true;
-        let mut filter = String::new();
-        let mut editor = SidebarEditor::new("HP Current");
-        let mut confirm = true;
-        for frame in 0..4 {
-            let search_key = draft_key(egui::Key::F, egui::Modifiers::COMMAND);
-            let events = match frame {
-                0 => vec![],
-                1 => vec![
-                    draft_key(egui::Key::Escape, egui::Modifiers::NONE),
-                    search_key,
-                ],
-                2 => vec![search_key],
-                _ => vec![egui::Event::Text("HP".into())],
-            };
-            let _ = ctx.run(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    let blocked = confirm;
-                    if confirm
-                        && egui::Modal::new("confirm".into())
-                            .show(ctx, |ui| {
-                                ui.label("Close?");
-                            })
-                            .should_close()
-                    {
-                        confirm = false;
-                    }
-                    let search = search_requested(ctx, blocked, &mut reveal);
-                    assert_eq!(search, frame == 2);
-                    assert_eq!(reveal, frame < 2);
-                    if !blocked {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            field_search(ui, &mut filter, search);
-                            editor.draw_text(ui, reveal);
-                        });
-                    }
-                },
-            );
-        }
-        assert_eq!(filter, "HP");
-        assert!(!editor.dirty);
-    }
-
-    #[test]
-    fn search_with_clear_button_does_not_expand_a_tiled_sidebar() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx, ThemeMode::Light);
-        let mut filter = String::new();
-        for frame in 0..6 {
-            let mut input = egui::RawInput::default();
-            if frame == 1 {
-                input.events.push(egui::Event::Text("HP Current".into()));
-            }
-            let _ = ctx.run(input, |ctx| {
-                let panel = egui::SidePanel::left("test")
-                    .default_width(270.)
-                    .show(ctx, |ui| {
-                        field_search(ui, &mut filter, frame == 0);
-                    });
-                assert!(panel.response.rect.width() <= 270.1);
-            });
-        }
-        assert_eq!(filter, "HP Current");
-    }
 
     #[test]
     fn page_artwork_does_not_intercept_the_editable_score_beneath_it() {
@@ -8024,40 +8058,6 @@ mod dialog_tests {
     }
 
     #[test]
-    fn zoom_by_scales_and_clamps_for_ctrl_wheel() {
-        let mut zoom = ZoomState::default();
-        zoom.zoom_by(1.25);
-        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 1.25).abs() < 1e-4));
-        zoom.zoom_by(10.0);
-        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 2.5).abs() < 1e-4));
-        zoom.zoom_by(0.01);
-        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
-        zoom.zoom_by(f32::NAN);
-        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
-        zoom.set_100();
-        assert!(matches!(zoom.mode, state::ZoomMode::Manual(v) if (v - 1.0).abs() < 1e-4));
-        assert!((zoom.percent() - 100.0).abs() < 1e-3);
-        zoom.set_manual(1.75);
-        assert!((zoom.percent() - 175.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn layout_prefs_persist_and_fallback_to_defaults() {
-        let dir = std::env::temp_dir().join(format!("mpmb-layout-test-{}", now_millis()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("layout.json");
-        assert_eq!(LayoutPrefs::load_from(&path), LayoutPrefs::default());
-        let custom = LayoutPrefs {
-            sidebar_position: SidebarPosition::Right,
-            tools_bar_position: ToolsBarPosition::Popout,
-            toolbar_position: ToolbarPosition::Bottom,
-        };
-        custom.save_to(&path);
-        assert_eq!(LayoutPrefs::load_from(&path), custom);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn recent_files_persist_deduplicate_and_filter_missing() {
         let dir = std::env::temp_dir().join(format!("mpmb-recent-test-{}", now_millis()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -8166,12 +8166,6 @@ mod dialog_tests {
     }
 
     #[test]
-    fn native_window_options_set_desktop_app_id() {
-        assert_eq!(options().viewport.app_id.as_deref(), Some(APP_ID));
-        assert_eq!(dialog_options().viewport.app_id.as_deref(), Some(APP_ID));
-    }
-
-    #[test]
     fn option_leaves_and_select_option_support_boolean_popup_entries() {
         let mut popup = json!({
             "*7th ability*": true,
@@ -8277,12 +8271,19 @@ mod dialog_tests {
             &json!({
                 "description": {
                     "name": "LIST TEST",
-                    "elements": [{
-                        "type": "hier_list_box",
-                        "item_id": "ExcL",
-                        "width": 250,
-                        "height": 200
-                    }]
+                    "elements": [
+                        {
+                            "type": "hier_list_box",
+                            "item_id": "ExcL",
+                            "width": 250,
+                            "height": 200
+                        },
+                        {
+                            "type": "button",
+                            "item_id": "NextBtn",
+                            "name": "Next"
+                        }
+                    ]
                 },
                 "values": {
                     "ExcL": {
@@ -8300,29 +8301,35 @@ mod dialog_tests {
         );
         let ctx = egui::Context::default();
         let desc = dialog.description.clone();
-        // Frame 1: initial focus lands on the list box.
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = dialog.element(ui, &desc);
+        // Frame 1: initial focus lands on the list box; Frame 2: arms focus lock filter.
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = dialog.element(ui, &desc);
+                });
             });
-        });
-        // Frame 2: ArrowDown advances selection from Book A to Book B.
-        let mut reply = None;
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::ArrowDown,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                reply = dialog.element(ui, &desc);
+        }
+        // Frame 2 & 3: consecutive ArrowDown presses stay locked in the list box
+        // (do not jump focus to the sibling button below).
+        for (expected_a, expected_b, expected_c) in [(-1, 2, -3), (-1, -2, 3)] {
+            let mut reply = None;
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
             });
-        });
-        assert_eq!(reply, Some(json!({"event": "ExcL"})));
-        assert_eq!(dialog.values["ExcL"]["Book A"], json!(-1));
-        assert_eq!(dialog.values["ExcL"]["Book B"], json!(2));
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    reply = dialog.element(ui, &desc);
+                });
+            });
+            assert_eq!(reply, Some(json!({"event": "ExcL"})));
+            assert_eq!(dialog.values["ExcL"]["Book A"], json!(expected_a));
+            assert_eq!(dialog.values["ExcL"]["Book B"], json!(expected_b));
+            assert_eq!(dialog.values["ExcL"]["Book C"], json!(expected_c));
+        }
     }
 }

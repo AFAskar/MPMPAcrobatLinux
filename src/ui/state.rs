@@ -2,8 +2,6 @@ use anyhow::Result;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -59,14 +57,6 @@ impl LayoutPrefs {
 }
 
 use crate::{pdf::Pdf, runtime::Runtime};
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldFilter {
-    All,
-    CurrentPage,
-    Writable,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldCatalogEntry {
@@ -207,42 +197,6 @@ impl ZoomState {
         let raw =
             self.display_width_for_viewport(avail, page_aspect) * pixels_per_point.clamp(1.0, 3.0);
         raw.round().clamp(320.0, 4096.0) as usize
-    }
-
-    #[cfg(test)]
-    pub fn effective_scale(&mut self, available_width: f32) -> f32 {
-        let scale = match self.mode {
-            ZoomMode::FitWidth => {
-                let target = (available_width - 48.0).max(320.0);
-                (target / Self::BASE_PAGE_WIDTH).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
-            }
-            ZoomMode::Manual(z) => z.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM),
-        };
-        self.last_effective = scale;
-        scale
-    }
-
-    #[cfg(test)]
-    pub fn display_width(&mut self, available_width: f32) -> f32 {
-        match self.mode {
-            ZoomMode::FitWidth => {
-                self.effective_scale(available_width);
-                (available_width - 48.0).clamp(320.0, Self::BASE_PAGE_WIDTH * Self::MAX_ZOOM)
-            }
-            ZoomMode::Manual(z) => {
-                let clamped = z.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
-                self.last_effective = clamped;
-                Self::BASE_PAGE_WIDTH * clamped
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn render_pixel_width(&mut self, available_width: f32, pixels_per_point: f32) -> usize {
-        let raw = self.display_width(available_width) * pixels_per_point.clamp(1.0, 2.5);
-        // Quantize to 64px steps so smooth window dragging doesn't re-render every pixel.
-        let quantized = ((raw / 64.0).round() * 64.0).clamp(640.0, 2304.0);
-        quantized as usize
     }
 
     pub fn zoom_in(&mut self) {
@@ -391,33 +345,6 @@ impl ProjectionCache {
     }
 }
 
-#[cfg(test)]
-pub fn filter_fields<'a>(
-    catalog: &'a [FieldCatalogEntry],
-    query: &str,
-    mode: FieldFilter,
-    page_widget_names: &BTreeSet<String>,
-) -> Vec<&'a FieldCatalogEntry> {
-    let needle = query.trim().to_ascii_lowercase();
-    let mut matches: Vec<&'a FieldCatalogEntry> = catalog
-        .iter()
-        .filter(|entry| {
-            if !needle.is_empty() && !entry.name.to_ascii_lowercase().contains(&needle) {
-                return false;
-            }
-            match mode {
-                FieldFilter::All => true,
-                FieldFilter::CurrentPage => page_widget_names.contains(&entry.name),
-                FieldFilter::Writable => !entry.readonly && entry.kind != "button",
-            }
-        })
-        .collect();
-    if !needle.is_empty() {
-        matches.sort_by_key(|entry| !entry.name.eq_ignore_ascii_case(&needle));
-    }
-    matches
-}
-
 pub fn pdf_rect_to_screen(
     pdf_rect: &[Value],
     page_size: (f32, f32),
@@ -448,12 +375,9 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn zoom_state_clamps_and_quantizes_render_widths() {
+    fn zoom_state_clamps_and_renders_viewport_pixel_widths() {
         let mut zoom = ZoomState::default();
         assert_eq!(zoom.mode, ZoomMode::FitWidth);
-        let w = zoom.render_pixel_width(900.0, 1.0);
-        assert_eq!(w % 64, 0);
-        assert!((640..=2304).contains(&w));
         // Exact physical-pixel rendering distinguishes Fit Page from 50% and scales cleanly on HiDPI.
         let vp = egui::vec2(1000.0, 760.0);
         let fit_px = zoom.render_pixel_width_for_viewport(vp, 1.294, 1.0);
@@ -479,111 +403,6 @@ mod tests {
         assert!(matches!(zoom.mode, ZoomMode::Manual(v) if (v - 0.5).abs() < 1e-4));
         zoom.set_fit_width();
         assert_eq!(zoom.mode, ZoomMode::FitWidth);
-    }
-
-    #[test]
-    fn field_filter_respects_query_page_and_writable_modes() {
-        let catalog = vec![
-            FieldCatalogEntry {
-                name: "PC Name".into(),
-                kind: "text".into(),
-                readonly: false,
-            },
-            FieldCatalogEntry {
-                name: "Str Mod".into(),
-                kind: "text".into(),
-                readonly: true,
-            },
-            FieldCatalogEntry {
-                name: "ResetButton".into(),
-                kind: "button".into(),
-                readonly: false,
-            },
-            FieldCatalogEntry {
-                name: "Notes.Left".into(),
-                kind: "text".into(),
-                readonly: false,
-            },
-        ];
-        let on_page = BTreeSet::from(["PC Name".into(), "Str Mod".into()]);
-        assert_eq!(
-            filter_fields(&catalog, "", FieldFilter::All, &on_page).len(),
-            4
-        );
-        assert_eq!(
-            filter_fields(&catalog, "", FieldFilter::CurrentPage, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["PC Name", "Str Mod"]
-        );
-        assert_eq!(
-            filter_fields(&catalog, "", FieldFilter::Writable, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["PC Name", "Notes.Left"]
-        );
-        assert_eq!(
-            filter_fields(&catalog, "mod", FieldFilter::All, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Str Mod"]
-        );
-    }
-
-    #[test]
-    fn field_filter_ranks_exact_name_match_first_and_preserves_remaining_order() {
-        let catalog = vec![
-            FieldCatalogEntry {
-                name: "AC.Str".into(),
-                kind: "text".into(),
-                readonly: true,
-            },
-            FieldCatalogEntry {
-                name: "Extra.Str.Bonus".into(),
-                kind: "text".into(),
-                readonly: false,
-            },
-            FieldCatalogEntry {
-                name: "Str Mod".into(),
-                kind: "text".into(),
-                readonly: true,
-            },
-            FieldCatalogEntry {
-                name: "Str".into(),
-                kind: "text".into(),
-                readonly: false,
-            },
-            FieldCatalogEntry {
-                name: "Str Save".into(),
-                kind: "text".into(),
-                readonly: true,
-            },
-        ];
-        let on_page = BTreeSet::from(["AC.Str".into(), "Str".into(), "Str Save".into()]);
-        assert_eq!(
-            filter_fields(&catalog, "str", FieldFilter::All, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Str", "AC.Str", "Extra.Str.Bonus", "Str Mod", "Str Save"]
-        );
-        assert_eq!(
-            filter_fields(&catalog, "  STR  ", FieldFilter::CurrentPage, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Str", "AC.Str", "Str Save"]
-        );
-        assert_eq!(
-            filter_fields(&catalog, "Str", FieldFilter::Writable, &on_page)
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Str", "Extra.Str.Bonus"]
-        );
     }
 
     #[test]
