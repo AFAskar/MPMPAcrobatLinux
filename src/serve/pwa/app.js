@@ -56,20 +56,24 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // Theme initialization
-  const savedTheme = localStorage.getItem('mpmb_theme') || 'dark';
-  applyTheme(savedTheme);
-  function applyTheme(mode) {
+  // Theme initialization (respect iOS system appearance until user toggles)
+  const systemTheme =
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+      ? 'light'
+      : 'dark';
+  const savedTheme = localStorage.getItem('mpmb_theme') || systemTheme;
+  applyTheme(savedTheme, false);
+  function applyTheme(mode, persist = true) {
     document.documentElement.setAttribute('data-theme', mode);
-    localStorage.setItem('mpmb_theme', mode);
+    if (persist) localStorage.setItem('mpmb_theme', mode);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = mode === 'light' ? '#f4f1ea' : '#111318';
+    if (meta) meta.content = mode === 'light' ? '#f2f2f7' : '#000000';
     const btn = $('btn-theme');
     if (btn) btn.textContent = mode === 'light' ? '☾' : '☀';
   }
   $('btn-theme').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme');
-    applyTheme(cur === 'light' ? 'dark' : 'light');
+    applyTheme(cur === 'light' ? 'dark' : 'light', true);
   });
 
   // Service Worker registration for offline PWA shell + cached reads
@@ -1476,6 +1480,32 @@
     return Infinity;
   }
 
+  function normalizeDisplayText(text, unescapeAmp = false) {
+    if (typeof text !== 'string' || !text) return '';
+    // Normalize Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) used
+    // by MPMB alerts/dialogs for fake bold/italic into clean SF Pro text.
+    let out = text.replace(/[\u{1D400}-\u{1D7FF}]/gu, (ch) => {
+      const cp = ch.codePointAt(0);
+      const ranges = [
+        [0x1d400, 26, 65], [0x1d41a, 26, 97], // Bold A-Z, a-z
+        [0x1d434, 26, 65], [0x1d44e, 26, 97], // Italic A-Z, a-z
+        [0x1d468, 26, 65], [0x1d482, 26, 97], // Bold Italic A-Z, a-z
+        [0x1d5a0, 26, 65], [0x1d5ba, 26, 97], // Sans A-Z, a-z
+        [0x1d5d4, 26, 65], [0x1d5ee, 26, 97], // Sans Bold A-Z, a-z
+        [0x1d608, 26, 65], [0x1d622, 26, 97], // Sans Italic A-Z, a-z
+        [0x1d63c, 26, 65], [0x1d656, 26, 97], // Sans Bold Italic A-Z, a-z
+        [0x1d670, 26, 65], [0x1d68a, 26, 97], // Monospace A-Z, a-z
+        [0x1d7ce, 10, 48], [0x1d7d8, 10, 48], [0x1d7e2, 10, 48], [0x1d7ec, 10, 48], [0x1d7f6, 10, 48], // Digits
+      ];
+      for (const [start, len, base] of ranges) {
+        if (cp >= start && cp < start + len) return String.fromCharCode(base + (cp - start));
+      }
+      return ch;
+    });
+    if (unescapeAmp && out.includes('&&')) out = out.replace(/&&/g, '&');
+    return out;
+  }
+
   function optionLeaves(obj, prefix = [], out = []) {
     if (!obj || typeof obj !== 'object') return out;
     const entries = Object.entries(obj).sort(([ka, va], [kb, vb]) => {
@@ -1485,6 +1515,7 @@
     for (const [k, v] of entries) {
       const next = prefix.concat([k]);
       if (typeof v === 'number') out.push({ path: next, value: v });
+      else if (typeof v === 'boolean') out.push({ path: next, value: v ? 1 : -1 });
       else if (v && typeof v === 'object') optionLeaves(v, next, out);
     }
     return out;
@@ -1495,6 +1526,7 @@
       if (!node || typeof node !== 'object') return;
       for (const k of Object.keys(node)) {
         if (typeof node[k] === 'number') node[k] = -Math.max(1, Math.abs(node[k]));
+        else if (typeof node[k] === 'boolean') node[k] = false;
         else clear(node[k]);
       }
     }
@@ -1502,8 +1534,12 @@
     let cur = tree;
     for (let i = 0; i < targetPath.length - 1; i++) cur = cur[targetPath[i]];
     const leaf = targetPath[targetPath.length - 1];
-    const old = typeof cur[leaf] === 'number' ? cur[leaf] : -1;
-    cur[leaf] = multiple && old > 0 ? -old : Math.max(1, Math.abs(old));
+    if (typeof cur[leaf] === 'boolean') {
+      cur[leaf] = multiple ? !cur[leaf] : true;
+    } else {
+      const old = typeof cur[leaf] === 'number' ? cur[leaf] : -1;
+      cur[leaf] = multiple && old > 0 ? -old : Math.max(1, Math.abs(old));
+    }
   }
 
   function interactionKey(inter) {
@@ -1632,10 +1668,10 @@
 
     if (interaction.kind === 'alert') {
       const req = interaction.request || {};
-      $('am-title').textContent = req.cTitle || 'MPMB Alert';
+      $('am-title').textContent = normalizeDisplayText(req.cTitle || 'MPMB Alert', true);
       const msg = document.createElement('div');
       msg.className = 'ac-static';
-      msg.textContent = req.cMsg || '';
+      msg.textContent = normalizeDisplayText(req.cMsg || '');
       body.appendChild(msg);
 
       let chkInput = null;
@@ -1646,7 +1682,9 @@
         chkInput.type = 'checkbox';
         chkInput.checked = !!req.oCheckbox.bInitialValue;
         lbl.appendChild(chkInput);
-        lbl.appendChild(document.createTextNode(req.oCheckbox.cMsg || 'Do not show again'));
+        lbl.appendChild(
+          document.createTextNode(normalizeDisplayText(req.oCheckbox.cMsg || 'Do not show again'))
+        );
         body.appendChild(lbl);
       }
 
@@ -1672,7 +1710,7 @@
     // Standard Acrobat execDialog / popUpMenuEx
     const req = interaction.request || {};
     const desc = req.description || {};
-    $('am-title').textContent = desc.name || 'MPMB Dialog';
+    $('am-title').textContent = normalizeDisplayText(desc.name || 'MPMB Dialog', true);
     appState.modalValues = JSON.parse(JSON.stringify(req.values || {}));
     appState.modalPopupOptions = {};
     for (const [k, v] of Object.entries(appState.modalValues)) {
@@ -1683,47 +1721,93 @@
     const enabled = req.enabled || {};
     const visible = req.visible || {};
     const red = req.red || {};
+    const hoistedActions = [];
 
-    function renderNode(el, parentDisabled = false) {
+    function renderNode(el, parentDisabled = false, parentAlign = null) {
       if (!el) return null;
       const id = el.item_id || '';
       const kind = el.type || 'view';
-      if (visible[id] === false || (typeof el.height === 'number' && el.height < 0)) return null;
+      if (visible[id] === false || (typeof el.height === 'number' && el.height < 0)) {
+        if (visible[id] === false && !Array.isArray(el.elements) && typeof el.height === 'number' && el.height >= 18) {
+          const slot = document.createElement('div');
+          slot.className = 'ac-hidden-slot';
+          return slot;
+        }
+        return null;
+      }
       const disabled = parentDisabled || enabled[id] === false;
 
+      if (kind === 'ok' || kind === 'ok_cancel' || kind === 'ok_cancel_other') {
+        hoistedActions.push({ el, disabled });
+        return null;
+      }
+
       if (Array.isArray(el.elements)) {
+        const isRow = el.align_children === 'align_row' || el.align_children === 'align_distribute';
+        const childAlign =
+          el.align_children === 'align_center' || el.align_children === 'align_right'
+            ? el.align_children
+            : null;
+        const isMultiColumnTable =
+          isRow &&
+          el.elements.length >= 2 &&
+          !el.elements.some((c) => c && c.type === 'cluster') &&
+          el.elements.filter((c) => c && Array.isArray(c.elements)).length >= 2;
+        const layoutClass = isMultiColumnTable ? 'ac-row-scroll' : isRow ? 'ac-row' : 'ac-col';
+
         if (kind === 'cluster') {
-          const det = document.createElement('details');
-          det.className = 'ac-cluster';
-          det.open = true;
-          const sum = document.createElement('summary');
-          sum.textContent = el.name || 'Options';
-          det.appendChild(sum);
+          const box = document.createElement('div');
+          box.className = 'ac-cluster';
+          const titleText = normalizeDisplayText(el.name || '', true).trim();
+          if (titleText) {
+            const title = document.createElement('div');
+            title.className = 'ac-cluster-title';
+            title.textContent = titleText;
+            box.appendChild(title);
+          }
           const inner = document.createElement('div');
-          inner.className = el.align_children === 'align_row' ? 'ac-row' : 'ac-col';
+          inner.className = layoutClass;
           el.elements.forEach((c) => {
-            const child = renderNode(c, disabled);
+            const child = renderNode(c, disabled, isRow ? null : childAlign);
             if (child) inner.appendChild(child);
           });
-          det.appendChild(inner);
-          return det;
+          box.appendChild(inner);
+          return box;
         }
         const wrap = document.createElement('div');
-        wrap.className = (el.align_children === 'align_row' || el.align_children === 'align_distribute') ? 'ac-row' : 'ac-col';
+        wrap.className = layoutClass;
         el.elements.forEach((c) => {
-          const child = renderNode(c, disabled);
+          const child = renderNode(c, disabled, isRow ? null : childAlign);
           if (child) wrap.appendChild(child);
         });
         return wrap;
       }
 
       const rawVal = Object.prototype.hasOwnProperty.call(appState.modalValues, id) ? appState.modalValues[id] : undefined;
-      const textClass = `ac-static${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
+      const effAlign = el.alignment || parentAlign;
+      const alignClass =
+        effAlign === 'align_center'
+          ? ' ac-align-center'
+          : effAlign === 'align_right'
+            ? ' ac-align-right'
+            : '';
+      const slotClass =
+        kind === 'static_text' && typeof el.height === 'number' && el.height >= 18 && el.height <= 80
+          ? el.wrap_name && el.height >= 28
+            ? ' ac-hdr-slot'
+            : ' ac-row-slot'
+          : '';
+      const headingClass = el.font === 'heading' ? ' ac-heading' : '';
+      const textClass = `ac-static${headingClass}${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}${alignClass}${slotClass}`;
 
       if (kind === 'static_text') {
         const div = document.createElement('div');
         div.className = textClass;
-        div.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        div.textContent = normalizeDisplayText(txt, true);
+        if (el.wrap_name && typeof el.char_width === 'number' && el.char_width > 0) {
+          div.style.maxWidth = `${Math.max(56, Math.round(el.char_width * 8.5))}px`;
+        }
         return div;
       }
       if (kind === 'link_text') {
@@ -1731,50 +1815,20 @@
         b.type = 'button';
         b.className = `ac-link${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
         b.disabled = disabled;
-        b.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
+        b.textContent = normalizeDisplayText(txt, true);
         b.addEventListener('click', () => submitInteraction({ event: id, values: appState.modalValues }));
         return b;
       }
       if (kind === 'button') {
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'btn';
+        b.className = 'btn small';
         b.disabled = disabled;
-        b.textContent = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || id);
+        const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || id);
+        b.textContent = normalizeDisplayText(txt, true);
         b.addEventListener('click', () => submitInteraction({ event: id, values: appState.modalValues }));
         return b;
-      }
-      if (kind === 'ok' || kind === 'ok_cancel' || kind === 'ok_cancel_other') {
-        const row = document.createElement('div');
-        row.className = 'ac-row';
-        const okBtn = document.createElement('button');
-        okBtn.type = 'button';
-        okBtn.className = 'btn primary';
-        okBtn.disabled = disabled;
-        okBtn.textContent = el.ok_name || 'OK';
-        okBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-        okBtn.addEventListener('click', () => submitInteraction({ result: 'ok', values: appState.modalValues }));
-        row.appendChild(okBtn);
-        if (kind === 'ok_cancel_other') {
-          const otherBtn = document.createElement('button');
-          otherBtn.type = 'button';
-          otherBtn.className = 'btn';
-          otherBtn.disabled = disabled;
-          otherBtn.textContent = el.other_name || 'Other';
-          otherBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-          otherBtn.addEventListener('click', () => submitInteraction({ result: 'other', values: appState.modalValues }));
-          row.appendChild(otherBtn);
-        }
-        if (kind !== 'ok') {
-          const cancelBtn = document.createElement('button');
-          cancelBtn.type = 'button';
-          cancelBtn.className = 'btn';
-          cancelBtn.textContent = el.cancel_name || 'Cancel';
-          cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-          cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
-          row.appendChild(cancelBtn);
-        }
-        return row;
       }
       if (kind === 'check_box') {
         const lbl = document.createElement('label');
@@ -1874,11 +1928,12 @@
           return box;
         }
         const sel = document.createElement('select');
+        sel.className = 'ac-popup';
         sel.disabled = disabled;
         leaves.forEach((l, idx) => {
           const opt = document.createElement('option');
           opt.value = String(idx);
-          opt.textContent = l.path.join(' › ');
+          opt.textContent = normalizeDisplayText(l.path.join(' › '));
           if (l.value > 0) opt.selected = true;
           sel.appendChild(opt);
         });
@@ -1899,6 +1954,9 @@
         wrap.className = isSpin ? 'ac-spin' : 'ac-col';
         const inp = document.createElement(isMulti ? 'textarea' : 'input');
         if (!isMulti) inp.type = el.password ? 'password' : 'text';
+        if (!isMulti && !isSpin && typeof el.char_width === 'number' && el.char_width <= 4) {
+          inp.className = 'ac-compact-input';
+        }
         inp.value = rawVal === undefined || rawVal === null ? '' : String(rawVal);
         inp.disabled = disabled;
         inp.readOnly = !!el.readonly;
@@ -1913,11 +1971,11 @@
           }
           submitInteraction({ event: id, values: appState.modalValues });
         });
-        wrap.appendChild(inp);
         if (isSpin) {
           const minus = document.createElement('button');
           minus.type = 'button';
-          minus.className = 'btn small';
+          minus.className = 'ac-spin-btn';
+          minus.setAttribute('aria-label', 'Decrease');
           minus.disabled = disabled;
           minus.textContent = '−';
           minus.addEventListener('click', () => {
@@ -1927,7 +1985,8 @@
           });
           const plus = document.createElement('button');
           plus.type = 'button';
-          plus.className = 'btn small';
+          plus.className = 'ac-spin-btn';
+          plus.setAttribute('aria-label', 'Increase');
           plus.disabled = disabled;
           plus.textContent = '+';
           plus.addEventListener('click', () => {
@@ -1936,7 +1995,10 @@
             submitInteraction({ event: id, values: appState.modalValues });
           });
           wrap.appendChild(minus);
+          wrap.appendChild(inp);
           wrap.appendChild(plus);
+        } else {
+          wrap.appendChild(inp);
         }
         return wrap;
       }
@@ -1968,14 +2030,48 @@
     const rendered = renderNode(desc);
     if (rendered) body.appendChild(rendered);
 
-    // Always offer a Cancel button in the footer if the dialog didn't embed ok_cancel buttons (e.g. popup menus).
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'btn';
-    cancelBtn.textContent = 'Close / Cancel';
-    cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
-    cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
-    footer.appendChild(cancelBtn);
+    // Pin hoisted Acrobat primary actions (Apply / OK / Cancel) to the sheet footer;
+    // fall back to a single Close / Cancel action only when the dialog had none.
+    if (hoistedActions.length > 0) {
+      hoistedActions.forEach(({ el, disabled }) => {
+        const kind = el.type || 'ok';
+        if (kind !== 'ok') {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn';
+          cancelBtn.textContent = normalizeDisplayText(el.cancel_name || 'Cancel', true);
+          cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+          cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
+          footer.appendChild(cancelBtn);
+        }
+        if (kind === 'ok_cancel_other') {
+          const otherBtn = document.createElement('button');
+          otherBtn.type = 'button';
+          otherBtn.className = 'btn';
+          otherBtn.disabled = disabled;
+          otherBtn.textContent = normalizeDisplayText(el.other_name || 'Other', true);
+          otherBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+          otherBtn.addEventListener('click', () => submitInteraction({ result: 'other', values: appState.modalValues }));
+          footer.appendChild(otherBtn);
+        }
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'btn primary';
+        okBtn.disabled = disabled;
+        okBtn.textContent = normalizeDisplayText(el.ok_name || 'OK', true);
+        okBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+        okBtn.addEventListener('click', () => submitInteraction({ result: 'ok', values: appState.modalValues }));
+        footer.appendChild(okBtn);
+      });
+    } else {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn';
+      cancelBtn.textContent = 'Close / Cancel';
+      cancelBtn.addEventListener('pointerdown', () => { appState.suppressNextBlurSubmit = true; });
+      cancelBtn.addEventListener('click', () => submitInteraction({ result: 'cancel', values: appState.modalValues }));
+      footer.appendChild(cancelBtn);
+    }
 
     suspendNewCharModalForAcrobat();
     $('acrobat-modal').classList.remove('hidden');
