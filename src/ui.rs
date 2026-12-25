@@ -174,7 +174,9 @@ pub fn main() -> Result<()> {
         let pdf_path = PathBuf::from(first);
         set_active_theme(reader_theme);
         let opened = Arc::new(Pdf::open(&pdf_path)?);
-        if std::env::var_os("MPMB_UI_SMOKE_DIR").is_none() {
+        let is_smoke = args.get(1).map(String::as_str) == Some("--desktop-smoke")
+            || std::env::var_os("MPMB_UI_SMOKE_DIR").is_some();
+        if !is_smoke {
             record_recent_file(&opened.path);
         }
         opened
@@ -350,7 +352,8 @@ pub fn main() -> Result<()> {
         }
         Err(err) => return Err(err),
     };
-    eframe::run_native("MPMB Reader", options(), Box::new(|_| Ok(Box::new(app))))
+    let window_title = format!("{} — MPMB Reader", app.doc_title);
+    eframe::run_native(&window_title, options(), Box::new(|_| Ok(Box::new(app))))
         .map_err(|e| anyhow::anyhow!(e.to_string()))
 }
 
@@ -461,6 +464,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         pending_scroll_delta: egui::Vec2::ZERO,
         page_frame_tick: 0,
         page_textures: BTreeMap::new(),
+        page_aspects: BTreeMap::new(),
         page_widgets_cache: BTreeMap::new(),
         editor,
         status: "Ready".into(),
@@ -766,6 +770,7 @@ struct Launcher {
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
     recent_files: Vec<PathBuf>,
+    recent_store: Option<PathBuf>,
 }
 
 impl Launcher {
@@ -777,7 +782,11 @@ impl Launcher {
         }
         match Pdf::open(&path) {
             Ok(pdf) => {
-                record_recent_file(&pdf.path);
+                if let Some(store) = &self.recent_store {
+                    record_recent_file_in(store, &pdf.path);
+                } else {
+                    record_recent_file(&pdf.path);
+                }
                 *self.chosen.lock().unwrap() = Some((Arc::new(pdf), self.theme_mode));
                 self.status.clear();
                 self.status_is_error = false;
@@ -986,6 +995,7 @@ fn run_launcher_window() -> Result<Option<(Arc<Pdf>, ThemeMode)>> {
         theme_mode: ThemeMode::from_env(),
         theme_applied: None,
         recent_files: load_recent_files(),
+        recent_store: None,
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1404,6 +1414,7 @@ struct Reader {
     pending_scroll_delta: egui::Vec2,
     page_frame_tick: u64,
     page_textures: BTreeMap<i32, CachedPageTexture>,
+    page_aspects: BTreeMap<i32, f32>,
     page_widgets_cache: BTreeMap<i32, (u64, Arc<[Value]>)>,
     editor: SidebarEditor,
     status: String,
@@ -1963,6 +1974,7 @@ impl Reader {
             );
             rev_changed = self.render_revision != prev_rev;
             self.cached_runtime_highlight = None;
+            self.cached_menu_items = None;
             if rev_changed {
                 self.cache.invalidate_all();
                 self.cached_metadata_rev = None;
@@ -2103,6 +2115,8 @@ impl Reader {
                 self.unsaved = true;
             }
             ActionCompletion::Timer { result } => {
+                self.cached_runtime_highlight = None;
+                self.cached_menu_items = None;
                 if let Err(e) = result {
                     self.status = format!("Timer failed: {e:#}");
                     self.status_is_error = true;
@@ -2344,7 +2358,6 @@ impl Reader {
         };
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let bridge = Arc::new(DesktopBridge::new(dialog_tx));
-        bridge.attach_context(ctx);
         let rt = match DesktopRuntime::spawn(
             Arc::clone(&pdf),
             Vec::new(),
@@ -2358,6 +2371,7 @@ impl Reader {
                 return;
             }
         };
+        bridge.attach_context(ctx);
         let editor = load_editor(&rt, "PC Name").unwrap_or_else(|_| SidebarEditor::new("PC Name"));
         let (initial_rev, initial_js_dirty) = rt
             .call(|rt| {
@@ -2401,6 +2415,7 @@ impl Reader {
         self.pending_scroll_delta = egui::Vec2::ZERO;
         self.page_jump_buf = "1".into();
         self.page_textures.clear();
+        self.page_aspects.clear();
         self.page_widgets_cache.clear();
         self.editor = editor;
         self.active_field_editor_open = false;
@@ -2412,6 +2427,8 @@ impl Reader {
         self.confirm_close = false;
         self.pending_open_path = None;
         self.combat_open = false;
+        self.combat_state = CombatDashboardState::default();
+        self.combat_snapshot = CombatSheetSnapshot::default();
         self.combat_snapshot_rev = None;
         self.bookmarks_pane_applied = false;
         self.cached_runtime_highlight = None;
@@ -2551,6 +2568,9 @@ impl Reader {
                     };
                 }
                 committed_draft = true;
+            }
+            if changed_page {
+                let _ = rt.eval(&format!("pageNum={target_page}"));
             }
             ActionCompletion::Standard {
                 result: Ok(()),
@@ -3315,6 +3335,7 @@ impl Reader {
             )
         };
         let mut cat_anchor: Option<egui::Pos2> = None;
+        let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         let root_area = egui::Area::new(egui::Id::new("vivaldi-menu-root"))
             .order(egui::Order::Foreground)
             .fixed_pos(root_pos)
@@ -3331,7 +3352,7 @@ impl Reader {
                         if is_sel && entry.has_submenu {
                             cat_anchor = Some(egui::pos2(resp.rect.right() + 6.0, resp.rect.top()));
                         }
-                        if resp.hovered() && !busy {
+                        if resp.hovered() && pointer_moved && !busy {
                             if self.menu_nav.root_index != r_idx {
                                 self.menu_nav.root_index = r_idx;
                                 self.menu_nav.item_index = 0;
@@ -3382,7 +3403,7 @@ impl Reader {
                                     sub_anchor =
                                         Some(egui::pos2(resp.rect.right() + 6.0, resp.rect.top()));
                                 }
-                                if resp.hovered() && !busy {
+                                if resp.hovered() && pointer_moved && !busy {
                                     if self.menu_nav.item_index != idx {
                                         self.menu_nav.item_index = idx;
                                         self.menu_nav.sub_index = 0;
@@ -3423,6 +3444,7 @@ impl Reader {
                                     self.menu_nav.depth == 2 && self.menu_nav.sub_index == s_idx;
                                 let resp = draw_row(ui, entry, is_sel, is_sel, 280.0);
                                 if resp.hovered()
+                                    && pointer_moved
                                     && !busy
                                     && !matches!(entry.action, MenuAction::Disabled)
                                 {
@@ -3769,10 +3791,10 @@ impl Reader {
         };
         panel.frame(toolbar_frame).show(ctx, |ui| {
             ui.visuals_mut().button_frame = false;
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::units::MEDIUM_SPACING;
-                    ui.spacing_mut().button_padding.x = theme::units::LARGE_SPACING;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::units::MEDIUM_SPACING;
+                ui.spacing_mut().button_padding.x = theme::units::LARGE_SPACING;
+                ui.add_enabled_ui(!busy, |ui| {
                     // Vivaldi-style application menu button (Alt / Alt+F / Alt+V / Alt+S)
                     let menu_btn = theme::selectable_button(ui, p, self.menu_nav.open, "☰")
                         .on_hover_text("Application menu (Alt · Alt+F · Alt+V · Alt+S)");
@@ -3842,12 +3864,16 @@ impl Reader {
                             egui::RichText::new(format!("/ {page_count}")).color(p.text_secondary),
                         );
                     }
+                });
 
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                        |ui| {
-                            header::window_controls_rtl(ui, p, true, true);
-                            ui.separator();
+                // Keep window controls and drag-to-move outside the worker-busy disabled scope
+                // so borderless Wayland windows remain movable/closable even while busy.
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        header::window_controls_rtl(ui, p, true, true);
+                        ui.separator();
+                        ui.add_enabled_ui(!busy, |ui| {
                             if theme::accent_button(ui, p, "Save copy…")
                                 .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
                                 .clicked()
@@ -3857,10 +3883,10 @@ impl Reader {
                             if self.unsaved || self.editor.dirty {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
                             }
-                            header::drag_spacer(ui, true);
-                        },
-                    );
-                });
+                        });
+                        header::drag_spacer(ui, true);
+                    },
+                );
             });
         });
         self.draw_menu_bar(ctx, p);
@@ -4469,6 +4495,7 @@ impl Reader {
                                         1.294
                                     }
                                 })
+                                .or_else(|| self.page_aspects.get(&p_idx).copied())
                                 .unwrap_or(1.294);
                             let img_size = egui::vec2(display_w, display_w * aspect);
                             let slot_h = img_size.y + 2.0;
@@ -4534,6 +4561,10 @@ impl Reader {
                                                     egui::TextureOptions::LINEAR,
                                                 );
                                                 let ps = self.renderer.page_size.get();
+                                                if w > 0 {
+                                                    self.page_aspects
+                                                        .insert(p_idx, h as f32 / w as f32);
+                                                }
                                                 self.page_textures.insert(
                                                     p_idx,
                                                     CachedPageTexture {
@@ -6060,7 +6091,7 @@ impl Dialog {
                         let list_id = ui.make_persistent_id(("dialog-listbox", id));
                         let list_focused = ui.ctx().memory(|m| m.has_focus(list_id));
                         let mut nav_target: Option<usize> = None;
-                        if list_focused && !leaves.is_empty() {
+                        if list_focused && ui.is_enabled() && !leaves.is_empty() {
                             let cur_idx = leaves.iter().position(|(_, s)| *s > 0);
                             if ui.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
@@ -7438,6 +7469,7 @@ mod dialog_tests {
             theme_mode: ThemeMode::Dark,
             theme_applied: Some(ThemeMode::Dark),
             recent_files: Vec::new(),
+            recent_store: Some(dir.join("recent.json")),
         };
         let ctx = egui::Context::default();
         let p = theme::apply(&ctx, ThemeMode::Dark);

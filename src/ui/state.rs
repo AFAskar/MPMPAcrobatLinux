@@ -207,6 +207,10 @@ impl ZoomState {
     }
 
     pub fn zoom_out(&mut self) {
+        // Do not enlarge a fitted page that is already scaled below MIN_ZOOM.
+        if self.last_effective <= Self::MIN_ZOOM {
+            return;
+        }
         // Step in clean 5% increments.
         let next = (((self.last_effective * 20.0 - 1e-4).ceil() - 1.0) / 20.0).max(Self::MIN_ZOOM);
         self.mode = ZoomMode::Manual(next);
@@ -215,6 +219,9 @@ impl ZoomState {
 
     pub fn zoom_by(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if factor < 1.0 && self.last_effective <= Self::MIN_ZOOM {
             return;
         }
         let next = (self.last_effective * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
@@ -244,7 +251,7 @@ impl ZoomState {
     }
 
     pub fn percent(&self) -> f32 {
-        (self.last_effective * 100.0).clamp(Self::MIN_ZOOM * 100.0, Self::MAX_ZOOM * 100.0)
+        (self.last_effective * 100.0).clamp(10.0, Self::MAX_ZOOM * 100.0)
     }
 }
 
