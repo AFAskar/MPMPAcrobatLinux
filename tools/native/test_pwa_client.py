@@ -733,8 +733,13 @@ PWA_HARNESS = textwrap.dedent(
           { label: 'Stealth', mod: '+2', proficient: false, expertise: false },
         ],
         attacks: [
-          { name: 'Flame Tongue', toHit: '+7', damage: '1d8 + 1d6 + 4', damageType: 'slashing' },
+          { name: 'Flame Tongue', toHit: '+7', damage: '1d8 + 1d6 / 1d10 + 1d6', damageType: 'slashing' },
           { name: 'Sacred Flame', toHit: 'DC 15 DEX', damage: '2d8', damageType: 'radiant' },
+          { name: 'Blessed Longsword', toHit: '+5 + 1d4', damage: '1d8 + 4 / 1d10 + 4', damageType: 'slashing' },
+          { name: 'Eldritch Blast', toHit: '+7', damage: '2×1d10+4', damageType: 'force' },
+          { name: 'Inline Versatile', toHit: '+6', damage: '1d8/1d10 + 3', damageType: 'slashing' },
+          { name: 'Half Damage', toHit: 'DC 13 CON', damage: '1d8/2', damageType: 'necrotic' },
+          { name: 'Zero Multi', toHit: 'DC 12 DEX', damage: '0×1d10+4', damageType: 'force' },
         ],
         currency: { pp: '1', gp: '45', ep: '0', sp: '12', cp: '8' },
         resources: [],
@@ -777,10 +782,12 @@ PWA_HARNESS = textwrap.dedent(
       element('roll-toast-adv').listeners.click();
       assert.ok(element('roll-toast-detail').textContent.startsWith('Adv('), 'Adv reroll should roll 2d20');
 
-      // Multi-dice attack rolls all dice terms (1d8 + 1d6 + 4).
+      // Multi-dice versatile pair (1d8 + 1d6 / 1d10 + 1d6) rolls primary branch only without merging across "/".
       element('attacks-list').children[0].listeners.click();
       assert.equal(element('roll-toast-title').textContent, 'Flame Tongue Attack');
-      assert.ok(element('roll-toast-detail').textContent.includes('d8[') && element('roll-toast-detail').textContent.includes('d6['), 'Multi-dice damage must include both d8 and d6');
+      const flameDetail = element('roll-toast-detail').textContent;
+      assert.ok(flameDetail.includes('d8[') && flameDetail.includes('d6[') && !flameDetail.includes('d10['), 'Multi-dice versatile pair must roll primary d8 + d6 only');
+      assert.equal((flameDetail.match(/d6\[/g) || []).length, 1, 'Secondary branch d6 must not leak into primary branch');
 
       // Save-DC attack rolls damage only without d20 attack or Adv/Dis buttons.
       element('attacks-list').children[1].listeners.click();
@@ -788,23 +795,62 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('roll-toast-adv').classList.contains('hidden'), true);
       assert.ok(element('roll-toast-detail').textContent.includes('DC 15 DEX · Dmg '), 'Save DC attack must show DC and damage');
 
-      // Exact HP Damage/Heal validates integer bounds [1..999] and submits exact deltas.
+      // Rollable to-hit formula (+5 + 1d4) keeps attack roll + Adv/Dis reroll and picks primary versatile damage (1d8 + 4).
+      element('attacks-list').children[2].listeners.click();
+      assert.equal(element('roll-toast-title').textContent, 'Blessed Longsword Attack');
+      assert.equal(element('roll-toast-adv').classList.contains('hidden'), false);
+      const blessedDetail = element('roll-toast-detail').textContent;
+      assert.ok(blessedDetail.includes('1d4['), 'To-hit formula must roll 1d4 bonus');
+      assert.ok(blessedDetail.includes('d8[') && !blessedDetail.includes('d10['), 'Versatile damage must roll primary 1d8 + 4 only');
+      element('roll-toast-adv').listeners.click();
+      const blessedAdv = element('roll-toast-detail').textContent;
+      assert.ok(blessedAdv.startsWith('Adv(') && blessedAdv.includes('1d4[') && blessedAdv.includes('d8['), 'Adv reroll must preserve formula bonus and primary versatile damage');
+
+      // Multi-hit damage (2×1d10+4) rolls each hit explicitly instead of turning 2 into a flat bonus.
+      element('attacks-list').children[3].listeners.click();
+      assert.equal(element('roll-toast-title').textContent, 'Eldritch Blast Attack');
+      assert.ok(element('roll-toast-detail').textContent.includes('2×['), 'Multi-hit damage must report explicit 2x per-hit rolls');
+
+      // Inline die-only versatile ("1d8/1d10 + 3") keeps primary die and trailing bonus.
+      element('attacks-list').children[4].listeners.click();
+      const inlineDetail = element('roll-toast-detail').textContent;
+      assert.ok(inlineDetail.includes('d8[') && inlineDetail.includes('+ 3') && !inlineDetail.includes('d10['), 'Inline versatile must keep primary d8 + 3');
+
+      // Invalid slash/multi-hit formulas ("1d8/2", "0×1d10+4") are rejected cleanly rather than partially rolled.
+      element('attacks-list').children[5].listeners.click();
+      assert.equal(element('roll-toast-total').textContent, 'DC 13 CON', '1d8/2 must not silently roll full 1d8');
+      element('attacks-list').children[6].listeners.click();
+      assert.equal(element('roll-toast-total').textContent, 'DC 12 DEX', '0×1d10+4 must not silently coerce 0 hits to 1');
+
+      // Exact HP Damage/Heal validates integer bounds [1..999], ignores badInput, defaults blank to 1, and submits exact deltas.
       element('hp-custom-amount').value = '12.5';
       element('btn-hp-dmg').listeners.click();
       element('hp-custom-amount').value = '1000';
       element('btn-hp-dmg').listeners.click();
+      element('hp-custom-amount').value = '';
+      element('hp-custom-amount').validity = { badInput: true };
+      element('btn-hp-dmg').listeners.click();
+      element('hp-custom-amount').validity = { badInput: false };
       await appState.stepChain;
-      assert.equal(playAdjusts.length, 0, 'invalid custom HP inputs must be ignored');
+      assert.equal(playAdjusts.length, 0, 'invalid and badInput custom HP inputs must be ignored');
+      element('hp-custom-amount').value = '';
+      element('btn-hp-dmg').listeners.click();
+      await appState.stepChain;
+      assert.equal(playAdjusts[0].delta, -1, 'blank amount should default to 1 HP damage');
+      element('hp-custom-amount').value = '';
+      element('btn-hp-heal').listeners.click();
+      await appState.stepChain;
+      assert.equal(playAdjusts[1].delta, 1, 'blank amount should default to 1 HP heal');
       element('hp-custom-amount').value = '17';
       element('btn-hp-dmg').listeners.click();
       await appState.stepChain;
       assert.equal(element('hp-custom-amount').value, '');
-      assert.equal(playAdjusts[0].field, 'HP Current');
-      assert.equal(playAdjusts[0].delta, -17);
+      assert.equal(playAdjusts[2].field, 'HP Current');
+      assert.equal(playAdjusts[2].delta, -17);
       element('hp-custom-amount').value = '12';
       element('btn-hp-heal').listeners.click();
       await appState.stepChain;
-      assert.equal(playAdjusts[1].delta, 12);
+      assert.equal(playAdjusts[3].delta, 12);
 
       // Inspiration pill queues live Inspiration activation via stepChain.
       element('btn-inspiration').listeners.click();

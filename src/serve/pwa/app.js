@@ -871,22 +871,37 @@
     return Math.floor(Math.random() * s) + 1;
   }
 
-  function rollDamageExpr(expr, isCrit = false) {
-    let cleaned = String(expr || '').trim().replace(/\u2212/g, '-');
-    if (!cleaned) return null;
-    // Versatile notation like "1d8/1d10 + 4": keep primary die before "/" plus any trailing modifier.
-    cleaned = cleaned.replace(/(\d*d\d+)\s*\/\s*\d*d\d+/gi, '$1');
+  const STRICT_FORMULA_RE = /^\s*[+-]?\s*(?:\d*d\d+|\d+)(?:\s*[+-]\s*(?:\d*d\d+|\d+))*\s*$/i;
+  const NORMALIZE_DASH_RE = /[\u2212\u2013\u2014]/g;
+
+  function isValidSingleDamageFormula(s) {
+    const t = String(s || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!t) return false;
+    const m = /^(\d+)\s*[×x]\s*(.+)$/i.exec(t);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      return Number.isFinite(n) && n >= 1 && STRICT_FORMULA_RE.test(m[2].trim());
+    }
+    return STRICT_FORMULA_RE.test(t);
+  }
+
+  function rollAdditiveFormula(rawExpr, isCrit = false, { clampMinZero = false } = {}) {
+    const cleaned = String(rawExpr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!cleaned || !STRICT_FORMULA_RE.test(cleaned)) return null;
     const tokenRe = /([+-]?)\s*(?:(\d*)d(\d+)|(\d+))/gi;
     let total = 0;
     const parts = [];
-    let matchedAny = false;
     let m;
     while ((m = tokenRe.exec(cleaned)) !== null) {
       const sign = m[1] === '-' ? -1 : 1;
       if (m[3]) {
         const baseCount = m[2] ? parseInt(m[2], 10) : 1;
-        const count = Math.min(20, Math.max(1, baseCount)) * (isCrit && sign > 0 ? 2 : 1);
-        const sides = Math.min(100, Math.max(2, parseInt(m[3], 10)));
+        const rawSides = parseInt(m[3], 10);
+        if (!Number.isFinite(baseCount) || baseCount < 1 || !Number.isFinite(rawSides) || rawSides < 2) {
+          return null;
+        }
+        const count = Math.min(20, baseCount) * (isCrit && sign > 0 ? 2 : 1);
+        const sides = Math.min(100, rawSides);
         const rolls = [];
         let sum = 0;
         for (let i = 0; i < count; i++) {
@@ -897,18 +912,58 @@
         total += sign * sum;
         const prefix = parts.length === 0 ? (sign < 0 ? '−' : '') : (sign < 0 ? ' − ' : ' + ');
         parts.push(`${prefix}${count}d${sides}[${rolls.join(',')}]`);
-        matchedAny = true;
       } else if (m[4]) {
         const flat = parseInt(m[4], 10);
         total += sign * flat;
         const prefix = parts.length === 0 ? (sign < 0 ? '−' : '') : (sign < 0 ? ' − ' : ' + ');
         parts.push(`${prefix}${flat}`);
-        matchedAny = true;
       }
     }
-    if (!matchedAny) return null;
-    const clamped = Math.max(0, total);
-    return { total: clamped, text: `${clamped} (${parts.join('')})` };
+    const finalTotal = clampMinZero ? Math.max(0, total) : total;
+    return { total: finalTotal, partsText: parts.join(''), text: `${finalTotal} (${parts.join('')})` };
+  }
+
+  function rollDamageExpr(expr, isCrit = false) {
+    let cleaned = String(expr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!cleaned) return null;
+    // Anchored inline die-only versatile notation ("1d8/1d10 + 4" or "2×1d8/1d10 + 4"):
+    // only match at start (before any +/-) so full pairs like "1d8 + 1d6 / 1d10 + 1d6" stay intact.
+    cleaned = cleaned.replace(/^((?:\d+\s*[×x]\s*)?)(\d*d\d+)\s*\/\s*\d*d\d+(?=\s*[+-]|\s*$)/i, '$1$2');
+    // Full versatile pair ("1d8 + 4 / 1d10 + 4"): require exactly two valid formulas, pick primary.
+    if (cleaned.includes('/')) {
+      const branches = cleaned.split('/');
+      if (branches.length !== 2) return null;
+      const lhs = branches[0].trim();
+      const rhs = branches[1].trim();
+      if (
+        !isValidSingleDamageFormula(lhs) ||
+        !isValidSingleDamageFormula(rhs) ||
+        !/\d*d\d+/i.test(lhs) ||
+        !/\d*d\d+/i.test(rhs)
+      ) {
+        return null;
+      }
+      cleaned = lhs;
+    }
+    // Multi-hit notation ("2×1d10+4" or "3x1d4+1"): roll each hit explicitly.
+    const multiMatch = /^(\d+)\s*[×x]\s*(.+)$/i.exec(cleaned);
+    if (multiMatch) {
+      const parsedHits = parseInt(multiMatch[1], 10);
+      if (!Number.isFinite(parsedHits) || parsedHits < 1) return null;
+      const hits = Math.min(10, parsedHits);
+      const inner = multiMatch[2].trim();
+      if (!STRICT_FORMULA_RE.test(inner)) return null;
+      let sum = 0;
+      const perHit = [];
+      for (let i = 0; i < hits; i++) {
+        const h = rollAdditiveFormula(inner, isCrit, { clampMinZero: true });
+        if (!h) return null;
+        sum += h.total;
+        perHit.push(h.total);
+      }
+      return { total: sum, text: `${sum} (${hits}×[${perHit.join(', ')}])` };
+    }
+    return rollAdditiveFormula(cleaned, isCrit, { clampMinZero: true });
   }
 
   function dismissRollToast() {
@@ -943,9 +998,9 @@
   }
 
   function rollAttackEntry(a) {
-    const toHitNum = parseSignedInt(a.toHit);
-    if (toHitNum !== null) {
-      return rollD20Check(`${a.name} Attack`, a.toHit, 'normal', { expr: a.damage, type: a.damageType });
+    const hitRaw = String(a.toHit || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (hitRaw && STRICT_FORMULA_RE.test(hitRaw)) {
+      return rollD20Check(`${a.name} Attack`, hitRaw, 'normal', { expr: a.damage, type: a.damageType });
     }
     appState.lastRollSpec = null;
     const dmg = rollDamageExpr(a.damage, false);
@@ -966,8 +1021,12 @@
   }
 
   function rollD20Check(label, modStr, mode = 'normal', extraDamage = null) {
-    const mod = parseSignedInt(modStr);
-    const modVal = mod === null ? 0 : mod;
+    const modRaw = String(modStr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    const modInt = parseSignedInt(modRaw);
+    const modFormula = modInt === null && modRaw && STRICT_FORMULA_RE.test(modRaw)
+      ? rollAdditiveFormula(modRaw, false)
+      : null;
+    const modVal = modInt !== null ? modInt : (modFormula ? modFormula.total : 0);
     appState.lastRollSpec = { label, modStr, extraDamage };
     const d1 = rollDie(20);
     const d2 = mode === 'adv' || mode === 'dis' ? rollDie(20) : null;
@@ -977,7 +1036,12 @@
     const isFumble = chosen === 1;
 
     const d20Txt = d2 === null ? `d20(${d1})` : `${mode === 'adv' ? 'Adv' : 'Dis'}(${d1},${d2} → ${chosen})`;
-    const modTxt = mod !== null ? ` ${modVal >= 0 ? '+' : '−'} ${Math.abs(modVal)}` : '';
+    let modTxt = '';
+    if (modInt !== null) {
+      modTxt = ` ${modVal >= 0 ? '+' : '−'} ${Math.abs(modVal)}`;
+    } else if (modFormula) {
+      modTxt = ` + (${modFormula.partsText})`;
+    }
     let detail = `${d20Txt}${modTxt}`;
     if (extraDamage && extraDamage.expr) {
       const dmg = rollDamageExpr(extraDamage.expr, isCrit);
@@ -1386,21 +1450,7 @@
     return appState.stepChain;
   }
 
-  // HP Quick Steppers & Quick Actions
-  document.querySelectorAll('[data-hp-delta]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const delta = parseInt(btn.dataset.hpDelta, 10);
-      const target = currentSessionRef();
-      if (!target) return;
-      enqueueStep(target, (ref) => adjustField({
-        field: 'HP Current',
-        delta,
-        min: 0,
-        maxField: 'HP Max',
-        blankDefaultFromField: 'HP Max',
-      }, ref));
-    });
-  });
+  // HP Quick Actions
   $('btn-hp-full').addEventListener('click', () => {
     const target = currentSessionRef();
     if (!target) return;
@@ -1413,10 +1463,14 @@
   $('btn-hp-temp').addEventListener('click', () => openFieldEditorByName('HP Temp'));
   function applyCustomHp(sign) {
     const inp = $('hp-custom-amount');
+    if (inp && inp.validity && inp.validity.badInput) return;
     const txt = inp ? String(inp.value || '').trim() : '';
-    if (!/^\d+$/.test(txt)) return;
-    const raw = parseInt(txt, 10);
-    if (Number.isNaN(raw) || raw < 1 || raw > 999) return;
+    let raw = 1;
+    if (txt !== '') {
+      if (!/^\d+$/.test(txt)) return;
+      raw = parseInt(txt, 10);
+      if (Number.isNaN(raw) || raw < 1 || raw > 999) return;
+    }
     if (inp) inp.value = '';
     const target = currentSessionRef();
     if (!target) return;

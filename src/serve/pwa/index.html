@@ -100,18 +100,14 @@
                   <span class="hp-temp-badge hidden" id="v-hp-temp-wrap">+<span id="v-hp-temp">0</span> temp</span>
                 </div>
               </div>
-              <button class="btn small" id="btn-hp-temp" type="button">Temp HP</button>
+              <div class="hp-header-actions">
+                <button class="btn small" id="btn-hp-temp" type="button">Temp HP</button>
+                <button class="btn small" id="btn-hp-full" type="button">Full</button>
+              </div>
             </div>
             <div class="hp-bar-track"><div class="hp-bar-fill" id="hp-bar-fill"></div></div>
-            <div class="hp-steppers">
-              <button class="btn danger small" data-hp-delta="-5" type="button">−5</button>
-              <button class="btn danger small" data-hp-delta="-1" type="button">−1</button>
-              <button class="btn success small" data-hp-delta="1" type="button">+1</button>
-              <button class="btn success small" data-hp-delta="5" type="button">+5</button>
-              <button class="btn small" id="btn-hp-full" type="button">Full</button>
-            </div>
             <div class="hp-custom-row">
-              <input type="number" id="hp-custom-amount" class="hp-custom-input" inputmode="numeric" min="1" max="999" placeholder="Amount…" aria-label="Hit point damage or heal amount" />
+              <input type="number" id="hp-custom-amount" class="hp-custom-input" inputmode="numeric" min="1" max="999" placeholder="Amount (1)" aria-label="Hit point damage or heal amount" />
               <button class="btn danger small" id="btn-hp-dmg" type="button">Damage</button>
               <button class="btn success small" id="btn-hp-heal" type="button">Heal</button>
             </div>
