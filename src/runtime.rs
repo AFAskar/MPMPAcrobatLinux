@@ -1597,7 +1597,7 @@ mod tests {
     #[test]
     fn plain_text_activation_skips_unnecessary_recalculation() {
         host(
-            r#"globalThis.calcCount=0;globalThis.operand=1;getField('B').setAction('Calculate','globalThis.calcCount++;event.value=globalThis.operand');__host.activate('A');var afterPlain=globalThis.calcCount;getField('C').setAction('OnFocus','globalThis.operand=7');__host.activate('C');var afterFocusScript=getField('B').value;afterPlain===0&&afterFocusScript===7"#,
+            r#"globalThis.calcCount=0;globalThis.operand=1;getField('B').setAction('Calculate','globalThis.calcCount++;event.value=globalThis.operand');__host.activate('A');var afterPlain=globalThis.calcCount;getField('C').setAction('OnFocus','globalThis.operand=7');getField('C').setAction('OnBlur','globalThis.operand=9');__host.activate('C');var afterFocus=getField('B').value;__host.activate('A');var afterBlur=getField('B').value;var cb=getField('C');cb.type='checkbox';cb.exportValues=['Yes'];cb.setAction('OnFocus','');cb.setAction('OnBlur','');var beforeCb=globalThis.calcCount;__host.activate('C');afterPlain===0&&afterFocus===7&&afterBlur===9&&globalThis.calcCount>beforeCb"#,
         );
     }
     #[test]

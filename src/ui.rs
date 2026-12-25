@@ -174,9 +174,11 @@ pub fn main() -> Result<()> {
         let pdf_path = PathBuf::from(first);
         set_active_theme(reader_theme);
         let opened = Arc::new(Pdf::open(&pdf_path)?);
-        let is_smoke = args.get(1).map(String::as_str) == Some("--desktop-smoke")
-            || std::env::var_os("MPMB_UI_SMOKE_DIR").is_some();
-        if !is_smoke {
+        let skip_recent = matches!(
+            args.get(1).map(String::as_str),
+            Some("--desktop-smoke" | "--probe")
+        ) || std::env::var_os("MPMB_UI_SMOKE_DIR").is_some();
+        if !skip_recent {
             record_recent_file(&opened.path);
         }
         opened
@@ -819,7 +821,11 @@ impl Launcher {
                         .add(egui::Button::new(egui::RichText::new("Clear").small()).frame(false))
                         .clicked()
                     {
-                        clear_recent_files();
+                        if let Some(store) = &self.recent_store {
+                            let _ = std::fs::write(store, "[]");
+                        } else {
+                            clear_recent_files();
+                        }
                         self.recent_files.clear();
                     }
                 });
@@ -1960,6 +1966,8 @@ impl Reader {
     }
 
     fn result_with_selection(&mut self, mut r: Result<()>, selection: Option<&str>) {
+        self.cached_runtime_highlight = None;
+        self.cached_menu_items = None;
         let mut rev_changed = false;
         if r.is_ok() {
             let prev_rev = self.render_revision;
@@ -1973,8 +1981,6 @@ impl Reader {
                 &mut self.unsaved,
             );
             rev_changed = self.render_revision != prev_rev;
-            self.cached_runtime_highlight = None;
-            self.cached_menu_items = None;
             if rev_changed {
                 self.cache.invalidate_all();
                 self.cached_metadata_rev = None;
@@ -4440,6 +4446,7 @@ impl Reader {
                             1.294
                         }
                     })
+                    .or_else(|| self.page_aspects.get(&self.page).copied())
                     .unwrap_or(1.294);
                 let target_px = self.zoom.render_pixel_width_for_viewport(
                     avail,
@@ -5151,6 +5158,7 @@ impl eframe::App for Reader {
                 self.page_widgets_cache.clear();
             }
             if self.cached_metadata_rev != Some(self.render_revision) {
+                let prev_pages = self.cache.page_count;
                 let pdf = Arc::clone(&self.pdf);
                 let rev = self.render_revision;
                 let mut cache = std::mem::take(&mut self.cache);
@@ -5158,6 +5166,9 @@ impl eframe::App for Reader {
                     cache.ensure_metadata(rt, &pdf, rev);
                     cache
                 }) {
+                    if next_cache.page_count != prev_pages {
+                        self.page_aspects.clear();
+                    }
                     self.cache = next_cache;
                     self.cached_metadata_rev = Some(rev);
                 }
