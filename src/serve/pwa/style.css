@@ -1152,7 +1152,7 @@ textarea { min-height: 110px; resize: vertical; }
 .cb-action-info { flex: 1; min-width: 150px; }
 .cb-action-name { font-size: 15px; display: block; }
 .cb-action-ctrls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.cb-mini-select { width: auto !important; padding: 6px 8px !important; font-size: 13px !important; min-height: 36px; }
+.cb-mini-select { width: auto !important; padding: 6px 8px !important; font-size: 16px !important; min-height: 36px; }
 .cb-inline-res { margin-top: 8px; }
 .cb-action-sum { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; font-size: 13px; }
 .cb-strikes-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px; }

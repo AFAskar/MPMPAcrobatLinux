@@ -482,6 +482,79 @@ PWA_HARNESS = textwrap.dedent(
       closeAcrobatModal('int-79', 'srv-3');
       assert.equal(appState.activeInteraction, null);
 
+      // Boolean popup options preserve boolean types on selection, and zero-width / italic display
+      // normalization only changes rendered option text without mutating submitted raw keys.
+      const rawNewKey = '\u200B\u{1D40D}\u{1D404}\u{1D416} \u210Eonor';
+      const dialogPopup = {
+        id: 'int-78-popup',
+        serverInstanceId: 'srv-3',
+        kind: 'dialog',
+        request: {
+          description: {
+            name: 'Ability Scores',
+            elements: [
+              { type: 'popup', item_id: 'ab7' },
+              { type: 'ok_cancel' },
+            ],
+          },
+          values: {
+            ab7: {
+              '*7th ability*': true,
+              Honor: false,
+              [rawNewKey]: false,
+            },
+          },
+        },
+      };
+      const submittedPopupPayloads = [];
+      fetchHandler = async (path, opts) => {
+        if (path === '/api/session/interaction/int-78-popup') {
+          submittedPopupPayloads.push(JSON.parse(opts.body));
+          return jsonResp({ status: 'interaction_required', interaction: dialogPopup }, 202);
+        }
+        throw new Error('Unexpected popup test fetch ' + path);
+      };
+      assert.equal(openAcrobatInteraction(dialogPopup), true);
+      const findSelect = (node) => {
+        if (!node || typeof node !== 'object') return null;
+        if (node.tagName === 'SELECT') return node;
+        for (const c of node.children || []) {
+          const hit = findSelect(c);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const popupSel = findSelect(element('am-body'));
+      assert.ok(popupSel, 'expected <select> for popup element');
+      const optSeventh = popupSel.children.find((o) => o.textContent === '*7th ability*');
+      const optHonor = popupSel.children.find((o) => o.textContent === 'Honor');
+      const optNormalized = popupSel.children.find((o) => o.textContent === 'NEW honor');
+      assert.ok(optSeventh, 'expected *7th ability* option');
+      assert.strictEqual(optSeventh.selected, true, '*7th ability* should be initially selected');
+      assert.ok(optHonor, 'expected Honor option');
+      assert.ok(optNormalized, 'expected zero-width and italic Unicode to normalize for display');
+
+      // Selecting Honor clears *7th ability*, preserves boolean values, and submits them cleanly.
+      popupSel.value = optHonor.value;
+      popupSel.listeners.change();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(submittedPopupPayloads.length, 1);
+      assert.strictEqual(submittedPopupPayloads[0].values.ab7['*7th ability*'], false);
+      assert.strictEqual(submittedPopupPayloads[0].values.ab7.Honor, true);
+      assert.strictEqual(submittedPopupPayloads[0].values.ab7[rawNewKey], false);
+      assert.strictEqual(appState.inFlightInteractionKey, null);
+
+      // Selecting the normalized option submits the exact raw key (with zero-width marker) as true.
+      popupSel.value = optNormalized.value;
+      popupSel.listeners.change();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(submittedPopupPayloads.length, 2);
+      assert.strictEqual(submittedPopupPayloads[1].values.ab7.Honor, false);
+      assert.strictEqual(submittedPopupPayloads[1].values.ab7[rawNewKey], true);
+      assert.equal(Object.prototype.hasOwnProperty.call(submittedPopupPayloads[1].values.ab7, 'NEW honor'), false);
+      closeAcrobatModal('int-78-popup', 'srv-3');
+      assert.equal(appState.activeInteraction, null);
+
       // New server generation (srv-4) can cleanly reuse id 'int-77' without false collision,
       // AND a delayed 409 error from srv-3:int-77 must NOT close srv-4:int-77!
       assert.equal(openAcrobatInteraction({ ...alert77, serverInstanceId: 'srv-4' }), true);
