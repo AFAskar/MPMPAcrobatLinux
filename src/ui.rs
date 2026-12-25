@@ -5412,7 +5412,6 @@ impl Dialog {
             alert_type: data["alert_type"].as_i64(),
             theme_mode,
             theme_applied: false,
-            suppress_scroll_tail: false,
         }
     }
 
@@ -5464,7 +5463,6 @@ struct Dialog {
     alert_type: Option<i64>,
     theme_mode: ThemeMode,
     theme_applied: bool,
-    suppress_scroll_tail: bool,
 }
 fn argb_image(value: &Value) -> Option<ColorImage> {
     let argb = value["argb"].as_str()?;
@@ -5779,24 +5777,11 @@ impl Dialog {
                     })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let had_tail = std::mem::take(&mut self.suppress_scroll_tail);
                         if let Some(r) =
                             self.element_inner(ui, &description, !hoisted.is_empty(), wrap_budget)
                         {
                             // An edit losing focus must not replace a footer click.
                             reply.get_or_insert(r);
-                        }
-                        // Drain remaining smooth_scroll_delta tail frames from an already-consumed
-                        // SpinEdit wheel event so the dialog body does not scroll afterwards.
-                        if !self.suppress_scroll_tail && had_tail {
-                            ui.input_mut(|i| {
-                                if i.raw_scroll_delta == egui::Vec2::ZERO
-                                    && i.smooth_scroll_delta != egui::Vec2::ZERO
-                                {
-                                    i.smooth_scroll_delta = egui::Vec2::ZERO;
-                                    self.suppress_scroll_tail = true;
-                                }
-                            });
                         }
                     });
             });
@@ -6260,51 +6245,6 @@ impl Dialog {
                                 }) {
                                     step -= 1;
                                 }
-                                // Count discrete raw MouseWheel events only when focused AND
-                                // hovered so scrolling elsewhere in the dialog never mutates values.
-                                if response.hovered() {
-                                    let accum_id = ui.make_persistent_id(("spin-wheel-accum", id));
-                                    let mut accum =
-                                        ui.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
-                                    let mut consumed_wheel = false;
-                                    ui.input_mut(|i| {
-                                        i.events.retain(|ev| {
-                                            if let egui::Event::MouseWheel {
-                                                unit,
-                                                delta,
-                                                modifiers,
-                                            } = ev
-                                            {
-                                                if modifiers.is_none() && delta.y.abs() > 0.0 {
-                                                    consumed_wheel = true;
-                                                    match unit {
-                                                        egui::MouseWheelUnit::Point => {
-                                                            accum += delta.y;
-                                                            let steps = (accum / 40.0).trunc();
-                                                            if steps != 0.0 {
-                                                                step += steps as i64;
-                                                                accum -= steps * 40.0;
-                                                            }
-                                                        }
-                                                        egui::MouseWheelUnit::Line
-                                                        | egui::MouseWheelUnit::Page => {
-                                                            step +=
-                                                                if delta.y > 0.0 { 1 } else { -1 };
-                                                        }
-                                                    }
-                                                    return false;
-                                                }
-                                            }
-                                            true
-                                        });
-                                        if consumed_wheel {
-                                            i.smooth_scroll_delta = egui::Vec2::ZERO;
-                                            i.raw_scroll_delta = egui::Vec2::ZERO;
-                                            self.suppress_scroll_tail = true;
-                                        }
-                                    });
-                                    ui.data_mut(|d| d.insert_temp(accum_id, accum));
-                                }
                             }
                             if step != 0 {
                                 let current = value
@@ -6644,7 +6584,6 @@ mod dialog_tests {
             alert_type: kind,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
-            suppress_scroll_tail: false,
         }
     }
 
@@ -6803,7 +6742,6 @@ mod dialog_tests {
             alert_type: None,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
-            suppress_scroll_tail: false,
         };
         for events in [vec![], vec![egui::Event::Text("changed".into())]] {
             let _ = ctx.run(
@@ -6913,7 +6851,6 @@ mod dialog_tests {
             alert_type: None,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
-            suppress_scroll_tail: false,
         };
         let control = json!({"type":"edit_text","item_id":"text"});
         let mut frame = |events: Vec<egui::Event>| {
@@ -8077,7 +8014,6 @@ mod dialog_tests {
             capture_requested: false,
             theme_mode: ThemeMode::Dark,
             theme_applied: false,
-            suppress_scroll_tail: false,
             focus: None,
             focus_requested: false,
             edited_controls: BTreeSet::new(),
@@ -8376,100 +8312,5 @@ mod dialog_tests {
             assert_eq!(dialog.values["ExcL"]["Book B"], json!(expected_b));
             assert_eq!(dialog.values["ExcL"]["Book C"], json!(expected_c));
         }
-    }
-
-    #[test]
-    fn spin_edit_wheel_steps_once_without_scrolling_dialog_body() {
-        let mut elements = vec![json!({
-            "type": "edit_text",
-            "item_id": "str",
-            "char_width": 4,
-            "SpinEdit": true
-        })];
-        for i in 0..25 {
-            elements.push(json!({
-                "type": "static_text",
-                "name": format!("Spacer row {i}"),
-                "height": 24
-            }));
-        }
-        let mut dialog = Dialog::from_request(
-            &json!({
-                "description": {
-                    "name": "SPIN WHEEL TEST",
-                    "elements": elements
-                },
-                "values": { "str": "10" },
-                "focus": "str",
-                "enabled": {},
-                "visible": {},
-                "red": {}
-            }),
-            ThemeMode::Dark,
-        );
-        let ctx = egui::Context::default();
-        let palette = Palette::from_accent(ThemeMode::Dark, None);
-        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 220.0));
-        let scroll_id = egui::Id::new(("dialog-body", 7u64));
-        // Frame 1: focus lands on the SpinEdit; hover pointer directly over it.
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![egui::Event::PointerMoved(egui::pos2(24.0, 24.0))],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = dialog.render_dialog_body_and_footer(ui, &palette, 7);
-                });
-            },
-        );
-        // Frame 2: single Line wheel notch down -> steps 10 -> 9.
-        let mut reply = None;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(egui::pos2(24.0, 24.0)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: egui::vec2(0.0, -1.0),
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    reply = dialog.render_dialog_body_and_footer(ui, &palette, 7);
-                });
-            },
-        );
-        assert_eq!(reply, Some(json!({"event": "str"})));
-        assert_eq!(dialog.values["str"], json!("9"));
-        // Follow-up frames: smooth_scroll_delta tail must not scroll the dialog body.
-        for frame in 0..12 {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    time: Some(0.016 * (frame as f64 + 3.0)),
-                    events: vec![egui::Event::PointerMoved(egui::pos2(24.0, 24.0))],
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = dialog.render_dialog_body_and_footer(ui, &palette, 7);
-                    });
-                },
-            );
-            let offset_y = egui::scroll_area::State::load(&ctx, scroll_id)
-                .map(|s| s.offset.y)
-                .unwrap_or(0.0);
-            assert!(
-                offset_y.abs() < 0.1,
-                "dialog body scrolled to {offset_y} on tail frame {frame}"
-            );
-        }
-        assert_eq!(dialog.values["str"], json!("9"));
     }
 }
