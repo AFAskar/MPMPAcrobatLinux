@@ -3134,7 +3134,7 @@ impl Reader {
             self.menu_nav.root_index = 0;
         }
         let active_cat = self.menu_nav.active_category();
-        let cat_items = active_cat.map(&entries_for).unwrap_or_default();
+        let cat_items = active_cat.map(entries_for).unwrap_or_default();
         if self.menu_nav.depth >= 1 && cat_items.is_empty() {
             self.menu_nav.depth = 0;
         }
@@ -3223,7 +3223,7 @@ impl Reader {
 
         // Recompute visible panels after any keyboard navigation
         let active_cat = self.menu_nav.active_category();
-        let cat_items = active_cat.map(&entries_for).unwrap_or_default();
+        let cat_items = active_cat.map(entries_for).unwrap_or_default();
         let sub_items = cat_items
             .get(self.menu_nav.item_index)
             .map(|e| submenu_for(&e.action))
@@ -3257,7 +3257,7 @@ impl Reader {
                     rect,
                     egui::CornerRadius::same(theme::units::CORNER_RADIUS),
                     p.accent_soft,
-                    egui::Stroke::new(if focused { 2.0 } else { 1.0 }, p.accent),
+                    egui::Stroke::new(if focused { 2.0_f32 } else { 1.0_f32 }, p.accent),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -5969,7 +5969,7 @@ impl Dialog {
                         ui.painter().rect_stroke(
                             response.rect.expand(2.0),
                             egui::CornerRadius::same(theme::units::CORNER_RADIUS),
-                            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+                            egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
                             egui::StrokeKind::Outside,
                         );
                     }

@@ -616,7 +616,7 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool, focusable: 
                             Color32::TRANSPARENT
                         };
                         let stroke = if active_or_hovered {
-                            egui::Stroke::new(1.0, focus_color)
+                            egui::Stroke::new(1.0_f32, focus_color)
                         } else {
                             egui::Stroke::NONE
                         };
@@ -629,7 +629,7 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool, focusable: 
                                 egui::pos2(rect.left() + 0.5, rect.bottom() - 1.5),
                             ],
                             egui::Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if active_or_hovered {
                                     focus_color
                                 } else {
@@ -646,7 +646,7 @@ pub fn spin_stepper(ui: &mut egui::Ui, can_dec: bool, can_inc: bool, focusable: 
                         } else {
                             visuals.fg_stroke.color
                         };
-                        let chevron_stroke = egui::Stroke::new(1.35, chevron_color);
+                        let chevron_stroke = egui::Stroke::new(1.35_f32, chevron_color);
                         let pts = if up {
                             vec![
                                 egui::pos2(c.x - dx, c.y + dy),
