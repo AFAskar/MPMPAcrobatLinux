@@ -962,7 +962,7 @@ impl eframe::App for Launcher {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         header::window_controls_rtl(ui, &p, true, true);
-                        header::drag_spacer(ui, false);
+                        header::drag_spacer(ui, true);
                     });
                 });
             });
@@ -4758,14 +4758,11 @@ impl Reader {
                     });
 
                 // Evict textures beyond 8 pages, preferring stale widths before current-width LRU.
-                let cur_width_px =
-                    self.zoom
-                        .render_pixel_width_for_viewport(avail, 1.294, ctx.pixels_per_point());
                 while self.page_textures.len() > 8 {
                     if let Some((&oldest_key, _)) = self
                         .page_textures
                         .iter()
-                        .min_by_key(|(_, entry)| (entry.width_px == cur_width_px, entry.last_used))
+                        .min_by_key(|(_, entry)| (entry.width_px == target_px, entry.last_used))
                     {
                         self.page_textures.remove(&oldest_key);
                     } else {
@@ -6248,22 +6245,46 @@ impl Dialog {
                                 }) {
                                     step -= 1;
                                 }
-                                // Count discrete raw MouseWheel events (only while focused so
-                                // scrolling the dialog body never mutates values by accident).
-                                ui.input_mut(|i| {
-                                    i.events.retain(|ev| {
-                                        if let egui::Event::MouseWheel { delta, .. } = ev {
-                                            if delta.y > 0.0 {
-                                                step += 1;
-                                                return false;
-                                            } else if delta.y < 0.0 {
-                                                step -= 1;
-                                                return false;
+                                // Count discrete raw MouseWheel events only when focused AND
+                                // hovered so scrolling elsewhere in the dialog never mutates values.
+                                if response.hovered() {
+                                    let accum_id = ui.make_persistent_id(("spin-wheel-accum", id));
+                                    let mut accum =
+                                        ui.data(|d| d.get_temp::<f32>(accum_id).unwrap_or(0.0));
+                                    let mut consumed_wheel = false;
+                                    ui.input_mut(|i| {
+                                        i.events.retain(|ev| {
+                                            if let egui::Event::MouseWheel { unit, delta, .. } = ev
+                                            {
+                                                if delta.y.abs() > 0.0 {
+                                                    consumed_wheel = true;
+                                                    match unit {
+                                                        egui::MouseWheelUnit::Point => {
+                                                            accum += delta.y;
+                                                            let steps = (accum / 40.0).trunc();
+                                                            if steps != 0.0 {
+                                                                step += steps as i64;
+                                                                accum -= steps * 40.0;
+                                                            }
+                                                        }
+                                                        egui::MouseWheelUnit::Line
+                                                        | egui::MouseWheelUnit::Page => {
+                                                            step +=
+                                                                if delta.y > 0.0 { 1 } else { -1 };
+                                                        }
+                                                    }
+                                                    return false;
+                                                }
                                             }
+                                            true
+                                        });
+                                        if consumed_wheel {
+                                            i.smooth_scroll_delta = egui::Vec2::ZERO;
+                                            i.raw_scroll_delta = egui::Vec2::ZERO;
                                         }
-                                        true
                                     });
-                                });
+                                    ui.data_mut(|d| d.insert_temp(accum_id, accum));
+                                }
                             }
                             if step != 0 {
                                 let current = value
