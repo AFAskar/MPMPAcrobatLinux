@@ -2639,9 +2639,6 @@ impl Reader {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.open_save_modal();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
         }
@@ -5329,6 +5326,11 @@ impl eframe::App for Reader {
         }
         let page_count = self.cache.page_count;
 
+        if !self.confirm_close
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if !modal_at_start {
             self.handle_shortcuts(ctx, page_count);
         }
@@ -5800,6 +5802,7 @@ impl Dialog {
                     })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut root_natural_w = 0.0_f32;
                         if let Some(r) = self.element_inner(
                             ui,
                             &description,
@@ -5807,6 +5810,7 @@ impl Dialog {
                             wrap_budget,
                             0.0,
                             None,
+                            &mut root_natural_w,
                         ) {
                             // An edit losing focus must not replace a footer click.
                             reply.get_or_insert(r);
@@ -5837,9 +5841,11 @@ impl Dialog {
 
     #[cfg(test)]
     fn element(&mut self, ui: &mut egui::Ui, e: &Value) -> Option<Value> {
-        self.element_inner(ui, e, false, 640.0, 0.0, None)
+        let mut natural_w = 0.0_f32;
+        self.element_inner(ui, e, false, 640.0, 0.0, None, &mut natural_w)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn element_inner(
         &mut self,
         ui: &mut egui::Ui,
@@ -5848,6 +5854,7 @@ impl Dialog {
         wrap_budget: f32,
         parent_col_w: f32,
         parent_align: Option<&str>,
+        col_natural_w: &mut f32,
     ) -> Option<Value> {
         let id = e["item_id"].as_str().unwrap_or("");
         let kind = e["type"].as_str().unwrap_or("view");
@@ -5887,9 +5894,12 @@ impl Dialog {
                             Some(a @ ("align_center" | "align_right")) => Some(a),
                             _ => None,
                         };
-                        let inner = ui.vertical(|ui| {
+                        let mut inner_natural_w = 0.0_f32;
+                        ui.vertical(|ui| {
                             if !cluster_title.trim().is_empty() {
-                                ui.label(egui::RichText::new(cluster_title.as_str()).strong());
+                                let title_resp =
+                                    ui.label(egui::RichText::new(cluster_title.as_str()).strong());
+                                inner_natural_w = inner_natural_w.max(title_resp.rect.width());
                                 ui.add_space(4.0);
                             }
                             for (i, c) in children.iter().enumerate() {
@@ -5901,26 +5911,29 @@ impl Dialog {
                                         wrap_budget,
                                         prev_w,
                                         child_align,
+                                        &mut inner_natural_w,
                                     ) {
                                         reply = Some(r)
                                     }
                                 });
                             }
                         });
-                        let measured_w = inner.response.rect.width();
-                        if (measured_w - prev_w).abs() > 0.5 {
-                            ui.ctx().data_mut(|d| d.insert_temp(col_id, measured_w));
+                        if (inner_natural_w - prev_w).abs() > 0.5 {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(col_id, inner_natural_w));
                             ui.ctx().request_repaint();
                         }
+                        *col_natural_w = col_natural_w.max(inner_natural_w + 16.0);
                     });
                 } else if matches!(
                     e["align_children"].as_str(),
                     Some("align_row" | "align_distribute")
                 ) {
-                    ui.horizontal_top(|ui| {
+                    let row = ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
+                                let mut child_natural_w = 0.0_f32;
                                 ui.vertical(|ui| {
                                     if let Some(r) = self.element_inner(
                                         ui,
@@ -5929,6 +5942,7 @@ impl Dialog {
                                         wrap_budget,
                                         0.0,
                                         None,
+                                        &mut child_natural_w,
                                     ) {
                                         reply = Some(r)
                                     }
@@ -5936,6 +5950,7 @@ impl Dialog {
                             });
                         }
                     });
+                    *col_natural_w = col_natural_w.max(row.response.rect.width());
                 } else {
                     let col_id = ui.id().with("adm-col-w");
                     let prev_w = ui.ctx().data(|d| d.get_temp::<f32>(col_id).unwrap_or(0.0));
@@ -5943,7 +5958,8 @@ impl Dialog {
                         Some(a @ ("align_center" | "align_right")) => Some(a),
                         _ => None,
                     };
-                    let inner = ui.vertical(|ui| {
+                    let mut inner_natural_w = 0.0_f32;
+                    ui.vertical(|ui| {
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 if let Some(r) = self.element_inner(
@@ -5953,17 +5969,19 @@ impl Dialog {
                                     wrap_budget,
                                     prev_w,
                                     child_align,
+                                    &mut inner_natural_w,
                                 ) {
                                     reply = Some(r)
                                 }
                             });
                         }
                     });
-                    let measured_w = inner.response.rect.width();
-                    if (measured_w - prev_w).abs() > 0.5 {
-                        ui.ctx().data_mut(|d| d.insert_temp(col_id, measured_w));
+                    if (inner_natural_w - prev_w).abs() > 0.5 {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(col_id, inner_natural_w));
                         ui.ctx().request_repaint();
                     }
+                    *col_natural_w = col_natural_w.max(inner_natural_w);
                 }
                 return;
             }
@@ -6002,36 +6020,50 @@ impl Dialog {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
                     let display = dialog_display_text(s);
                     let alignment = e["alignment"].as_str().or(parent_align);
-                    let col_w = parent_col_w;
-                    let draw_label = |ui: &mut egui::Ui| {
-                        if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
-                            ui.scope(|ui| {
-                                ui.set_max_width(max_w);
-                                ui.add(egui::Label::new(styled_text(s)).wrap());
-                            });
-                        } else {
-                            ui.label(styled_text(s));
-                        }
+                    let halign = match alignment {
+                        Some("align_center") => egui::Align::Center,
+                        Some("align_right") => egui::Align::RIGHT,
+                        _ => egui::Align::LEFT,
                     };
-                    // Align within the enclosing vertical container's measured natural width
-                    // (matching Acrobat ADM column alignment without claiming unbounded row width).
-                    match (alignment, col_w > 1.0) {
-                        (Some("align_right"), true) => {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, 0.0),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| draw_label(ui),
-                            );
-                        }
-                        (Some("align_center"), true) => {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(col_w, 0.0),
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| draw_label(ui),
-                            );
-                        }
-                        _ => draw_label(ui),
-                    }
+                    let mut job = Arc::unwrap_or_clone(
+                        egui::WidgetText::from(styled_text(s)).into_layout_job(
+                            ui.style(),
+                            egui::FontSelection::Default,
+                            ui.text_valign(),
+                        ),
+                    );
+                    job.wrap = if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget)
+                    {
+                        egui::text::TextWrapping::from_wrap_mode_and_width(
+                            egui::TextWrapMode::Wrap,
+                            max_w,
+                        )
+                    } else {
+                        egui::text::TextWrapping::from_wrap_mode_and_width(
+                            egui::TextWrapMode::Extend,
+                            f32::INFINITY,
+                        )
+                    };
+                    job.halign = halign;
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let natural_size = galley.size();
+                    *col_natural_w = col_natural_w.max(natural_size.x);
+                    let box_w = if halign != egui::Align::LEFT && parent_col_w > 1.0 {
+                        parent_col_w.max(natural_size.x)
+                    } else {
+                        natural_size.x
+                    };
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(box_w, natural_size.y),
+                        egui::Sense::hover(),
+                    );
+                    let text_pos = match halign {
+                        egui::Align::Center => egui::pos2(rect.center().x, rect.top()),
+                        egui::Align::RIGHT => egui::pos2(rect.right(), rect.top()),
+                        egui::Align::LEFT => rect.left_top(),
+                    };
+                    ui.painter()
+                        .galley(text_pos, galley, ui.visuals().text_color());
                 }
                 "link_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
@@ -6431,6 +6463,9 @@ impl Dialog {
                 if used < min_h {
                     ui.add_space(min_h - used);
                 }
+            }
+            if kind != "static_text" {
+                *col_natural_w = col_natural_w.max(ui.min_rect().width());
             }
         });
         reply
@@ -8306,15 +8341,15 @@ mod dialog_tests {
                             {
                                 "type": "view",
                                 "elements": [
-                                    { "type": "static_text", "name": "Wide Left Column Header" },
-                                    { "type": "static_text", "name": "Right:", "alignment": "align_right" }
+                                    { "type": "static_text", "item_id": "wide", "name": "Wide Left Column Header" },
+                                    { "type": "static_text", "item_id": "rght", "name": "Right:", "alignment": "align_right" }
                                 ]
                             },
                             {
                                 "type": "view",
                                 "elements": [
-                                    { "type": "static_text", "name": "Point Buy Header" },
-                                    { "type": "static_text", "name": "0", "alignment": "align_center" }
+                                    { "type": "static_text", "item_id": "pbhd", "name": "Point Buy", "wrap_name": true, "alignment": "align_center" },
+                                    { "type": "static_text", "item_id": "pbvl", "name": "0", "alignment": "align_center" }
                                 ]
                             }
                         ]
@@ -8329,33 +8364,53 @@ mod dialog_tests {
         );
         let ctx = egui::Context::default();
         let desc = dialog.description.clone();
-        let mut last_output = None;
-        for _ in 0..2 {
-            last_output = Some(ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::pos2(0.0, 0.0),
-                        egui::vec2(640.0, 240.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = dialog.element(ui, &desc);
-                    });
-                },
-            ));
-        }
-        let mut rects: BTreeMap<String, egui::Rect> = BTreeMap::new();
-        for clipped in &last_output.unwrap().shapes {
-            if let egui::Shape::Text(text) = &clipped.shape {
-                rects.insert(text.galley.text().to_owned(), text.visual_bounding_rect());
+        let run_two_frames = |dialog: &mut Dialog| -> (BTreeMap<String, (egui::Rect, usize)>, f32) {
+            let mut last_output = None;
+            let mut total_w = 0.0_f32;
+            for _ in 0..2 {
+                last_output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(640.0, 240.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let resp = ui.scope(|ui| {
+                                let _ = dialog.element(ui, &desc);
+                            });
+                            total_w = resp.response.rect.width();
+                        });
+                    },
+                ));
             }
-        }
-        let left_hdr = rects["Wide Left Column Header"];
-        let right_lbl = rects["Right:"];
-        let pb_hdr = rects["Point Buy Header"];
-        let pb_val = rects["0"];
+            let mut rects: BTreeMap<String, (egui::Rect, usize)> = BTreeMap::new();
+            for clipped in &last_output.unwrap().shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    rects.insert(
+                        text.galley.text().to_owned(),
+                        (text.visual_bounding_rect(), text.galley.rows.len()),
+                    );
+                }
+            }
+            (rects, total_w)
+        };
+
+        let (rects, total_w) = run_two_frames(&mut dialog);
+        let left_hdr = rects["Wide Left Column Header"].0;
+        let right_lbl = rects["Right:"].0;
+        let pb_hdr = rects["Point Buy"].0;
+        let pb_val = rects["0"].0;
+        assert!(
+            total_w < 350.0,
+            "wrapped align_center label must not explode row width to wrap_budget (got {total_w})"
+        );
+        assert!(
+            pb_hdr.left() >= left_hdr.right(),
+            "wrapped align_center column must not spill left into sibling: {pb_hdr:?} vs {left_hdr:?}"
+        );
         assert!(
             (right_lbl.right() - left_hdr.right()).abs() < 4.0,
             "align_right should align to column right edge: {right_lbl:?} vs {left_hdr:?}"
@@ -8363,6 +8418,29 @@ mod dialog_tests {
         assert!(
             (pb_val.center().x - pb_hdr.center().x).abs() < 4.0,
             "align_center should center under column header: {pb_val:?} vs {pb_hdr:?}"
+        );
+
+        // Hiding the wide sibling must shrink the column (no high-water-mark latch).
+        dialog.visible["wide"] = json!(false);
+        let (shrunk_rects, shrunk_w) = run_two_frames(&mut dialog);
+        assert!(
+            shrunk_w + 40.0 < total_w,
+            "hiding wide sibling must shrink column width: before={total_w}, after={shrunk_w}"
+        );
+        assert!(
+            shrunk_rects["Right:"].0.left() < right_lbl.left() - 40.0,
+            "align_right label should move left when column shrinks"
+        );
+
+        // Dynamically widening an unwrapped align_center label must extend on one line.
+        dialog
+            .values
+            .insert("pbvl".into(), json!("Over the point buy limit"));
+        let (grown_rects, _) = run_two_frames(&mut dialog);
+        let (grown, grown_rows) = grown_rects["Over the point buy limit"];
+        assert_eq!(
+            grown_rows, 1,
+            "unwrapped align_center label must extend on one line instead of wrapping: {grown:?}"
         );
     }
 
