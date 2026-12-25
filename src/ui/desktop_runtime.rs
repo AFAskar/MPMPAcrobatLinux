@@ -159,6 +159,8 @@ pub(super) enum ActionCompletion {
         select_field: Option<String>,
         refresh_combat: bool,
         reveal_canvas_editor: bool,
+        close_canvas_editor: bool,
+        target_editor_location: Option<(Option<usize>, Option<i32>)>,
         mark_unsaved: bool,
         target_page: Option<i32>,
     },

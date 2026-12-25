@@ -454,6 +454,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         confirm_close: false,
         allow_close: false,
         pending_close: false,
+        pending_save_in_place: false,
         smoke,
         smoke_phase: 0,
         pdf,
@@ -1544,6 +1545,7 @@ struct Reader {
     confirm_close: bool,
     allow_close: bool,
     pending_close: bool,
+    pending_save_in_place: bool,
     smoke: Option<PathBuf>,
     smoke_phase: u8,
     pdf: Arc<Pdf>,
@@ -1750,6 +1752,8 @@ impl Reader {
                         select_field: None,
                         refresh_combat,
                         reveal_canvas_editor: false,
+                        close_canvas_editor: false,
+                        target_editor_location: None,
                         mark_unsaved: false,
                         target_page: None,
                     };
@@ -1763,13 +1767,15 @@ impl Reader {
                 select_field: None,
                 refresh_combat,
                 reveal_canvas_editor: false,
+                close_canvas_editor: false,
+                target_editor_location: None,
                 mark_unsaved: committed_draft,
                 target_page: None,
             }
         });
     }
 
-    fn commit_choice(&mut self, value: &str) {
+    fn commit_choice(&mut self, value: &str, close_on_ok: bool) {
         let field = self.editor.name.clone();
         let val = value.to_owned();
         self.rt.start_action(move |rt| {
@@ -1781,13 +1787,15 @@ impl Reader {
                 select_field: None,
                 refresh_combat: false,
                 reveal_canvas_editor: false,
+                close_canvas_editor: close_on_ok,
+                target_editor_location: None,
                 mark_unsaved: false,
                 target_page: None,
             }
         });
     }
 
-    fn commit_editor(&mut self) -> bool {
+    fn commit_editor(&mut self, close_on_ok: bool) {
         let field = self.editor.name.clone();
         let val = self.editor.value.clone();
         self.rt.start_action(move |rt| {
@@ -1799,10 +1807,12 @@ impl Reader {
                 select_field: None,
                 refresh_combat: false,
                 reveal_canvas_editor: false,
+                close_canvas_editor: close_on_ok,
+                target_editor_location: None,
                 mark_unsaved: ok,
                 target_page: None,
             }
-        })
+        });
     }
 
     fn discard_editor(&mut self) -> Result<()> {
@@ -2197,6 +2207,8 @@ impl Reader {
                             select_field: None,
                             refresh_combat: false,
                             reveal_canvas_editor: false,
+                            close_canvas_editor: false,
+                            target_editor_location: None,
                             mark_unsaved: false,
                             target_page: None,
                         };
@@ -2210,6 +2222,8 @@ impl Reader {
                     select_field: None,
                     refresh_combat: false,
                     reveal_canvas_editor: false,
+                    close_canvas_editor: false,
+                    target_editor_location: None,
                     mark_unsaved: committed_draft,
                     target_page: Some(next),
                 }
@@ -2261,6 +2275,8 @@ impl Reader {
                 select_field,
                 refresh_combat,
                 reveal_canvas_editor,
+                close_canvas_editor,
+                target_editor_location,
                 mark_unsaved,
                 target_page,
             } => {
@@ -2283,20 +2299,29 @@ impl Reader {
                 if refresh_combat {
                     self.combat_snapshot_rev = None;
                 }
-                if !self.status_is_error
+                if !self.status_is_error && close_canvas_editor {
+                    self.active_field_editor_open = false;
+                    self.active_widget_index = None;
+                    self.active_editor_page = None;
+                } else if !self.status_is_error
                     && reveal_canvas_editor
                     && self.editor.can_edit()
                     && matches!(self.editor.kind.as_str(), "text" | "combobox" | "listbox")
                 {
+                    if let Some((widget_idx, editor_page)) = target_editor_location {
+                        self.active_widget_index = widget_idx;
+                        self.active_editor_page = editor_page;
+                    }
                     self.active_field_editor_open = true;
                     self.reveal_editor = true;
-                } else if reveal_canvas_editor {
+                } else if reveal_canvas_editor && !self.editor.dirty {
                     self.active_field_editor_open = false;
                     self.active_widget_index = None;
                     self.active_editor_page = None;
                 }
             }
             ActionCompletion::WorkerStopped => {
+                self.pending_save_in_place = false;
                 self.save_modal_open = false;
                 self.save_error = None;
                 self.status = "Document worker stopped. Reopen the sheet to continue.".into();
@@ -2753,7 +2778,6 @@ impl Reader {
         };
 
         let changed_page = target_page != self.page;
-        self.active_editor_page = Some(target_page);
         let draft = self.pending_draft();
         self.rt.start_action(move |rt| {
             let mut committed_draft = false;
@@ -2765,6 +2789,8 @@ impl Reader {
                         select_field: None,
                         refresh_combat: false,
                         reveal_canvas_editor: false,
+                        close_canvas_editor: false,
+                        target_editor_location: None,
                         mark_unsaved: false,
                         target_page: None,
                     };
@@ -2780,6 +2806,8 @@ impl Reader {
                 select_field: Some(field_name),
                 refresh_combat: false,
                 reveal_canvas_editor: true,
+                close_canvas_editor: false,
+                target_editor_location: Some((None, Some(target_page))),
                 mark_unsaved: committed_draft,
                 target_page: if changed_page {
                     Some(target_page)
@@ -2854,7 +2882,7 @@ impl Reader {
         }) {
             self.open_save_modal();
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.start_save_in_place(false);
+            self.pending_save_in_place = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
@@ -2884,10 +2912,8 @@ impl Reader {
         if !self.combat_open && !self.menu_nav.open {
             if self.active_field_editor_open {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
-                    self.active_widget_index = None;
                     self.step_editable_field(false, page_count);
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-                    self.active_widget_index = None;
                     self.step_editable_field(true, page_count);
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
@@ -3721,7 +3747,7 @@ impl Reader {
                     hide_menu = true;
                 }
                 MenuAction::Save => {
-                    self.start_save_in_place(false);
+                    self.pending_save_in_place = true;
                     hide_menu = true;
                 }
                 MenuAction::SaveCopy => {
@@ -4116,7 +4142,7 @@ impl Reader {
                                 .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
                                 .clicked()
                             {
-                                self.start_save_in_place(false);
+                                self.pending_save_in_place = true;
                             }
                             if self.unsaved || self.editor.dirty {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
@@ -5347,14 +5373,12 @@ impl Reader {
                 if let Some(action) = in_place_action {
                     match action {
                         InPlaceAction::SelectChoice(exp) => {
-                            self.commit_choice(&exp);
-                            self.active_field_editor_open = false;
-                            self.active_widget_index = None;
-                            self.active_editor_page = None;
+                            self.commit_choice(&exp, true);
                         }
                         InPlaceAction::CommitText { close } => {
-                            let ok = !self.editor.dirty || self.commit_editor();
-                            if close && ok {
+                            if self.editor.dirty {
+                                self.commit_editor(close);
+                            } else if close {
                                 self.active_field_editor_open = false;
                                 self.active_widget_index = None;
                                 self.active_editor_page = None;
@@ -5377,8 +5401,7 @@ impl Reader {
                     self.page = clicked_page;
                     self.last_js_page = clicked_page;
                     self.page_jump_buf = (clicked_page + 1).to_string();
-                    self.active_widget_index = widget_index.as_u64().map(|i| i as usize);
-                    self.active_editor_page = Some(clicked_page);
+                    let target_widget_idx = widget_index.as_u64().map(|i| i as usize);
                     let draft = self.pending_draft();
                     self.rt.start_action(move |rt| {
                         let mut committed_draft = false;
@@ -5390,6 +5413,8 @@ impl Reader {
                                     select_field: None,
                                     refresh_combat: false,
                                     reveal_canvas_editor: false,
+                                    close_canvas_editor: false,
+                                    target_editor_location: None,
                                     mark_unsaved: false,
                                     target_page: None,
                                 };
@@ -5409,6 +5434,8 @@ impl Reader {
                             select_field: Some(target_name),
                             refresh_combat: false,
                             reveal_canvas_editor: true,
+                            close_canvas_editor: false,
+                            target_editor_location: Some((target_widget_idx, Some(clicked_page))),
                             mark_unsaved: committed_draft,
                             target_page: None,
                         }
@@ -5427,11 +5454,14 @@ impl Reader {
                                                 .is_some_and(|r| r.contains(pos))
                                     })
                             })))
-                    && (!self.editor.dirty || self.commit_editor())
                 {
-                    self.active_field_editor_open = false;
-                    self.active_widget_index = None;
-                    self.active_editor_page = None;
+                    if self.editor.dirty {
+                        self.commit_editor(true);
+                    } else {
+                        self.active_field_editor_open = false;
+                        self.active_widget_index = None;
+                        self.active_editor_page = None;
+                    }
                 }
             });
     }
@@ -5930,6 +5960,12 @@ impl eframe::App for Reader {
         self.draw_save_modal(ctx, &palette);
         self.draw_console(ctx);
         self.draw_active_dialog(ctx, &palette);
+        // Dispatch queued Save after canvas input so a Ctrl+S / toolbar Save in
+        // the same frame as the final typed character includes that character.
+        if self.pending_save_in_place && !self.rt.is_busy() {
+            self.pending_save_in_place = false;
+            self.start_save_in_place(false);
+        }
         // Process this after text input so a close request in the same frame
         // as the final typed character cannot discard an uncommitted edit.
         if self.smoke.is_none()
@@ -6502,6 +6538,7 @@ impl Dialog {
                         {
                             self.menu_search.clear();
                             self.menu_highlight = 0;
+                            self.menu_search_focused = false;
                         }
                     }
                     ui.horizontal(|ui| {
@@ -8885,6 +8922,8 @@ mod dialog_tests {
                 select_field: None,
                 refresh_combat: false,
                 reveal_canvas_editor: false,
+                close_canvas_editor: false,
+                target_editor_location: None,
                 mark_unsaved: false,
                 target_page: None,
             }

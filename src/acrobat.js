@@ -101,7 +101,7 @@ var __host = (function () {
     const xKind=x.kind,xFlags=x.flags,xTextFont=x.text_font||'Helvetica',xCaption=x.caption||'',xIconKey=x.icon_key;
     const f={name:n,value:x.value,defaultValue:x.default_value,userName:x.user_name,submitName:x.submit_name,_exportFlags:xFlags,
       type:({Tx:'text',Ch:xFlags&131072?'combobox':'listbox',Btn:xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox'})[xKind],
-      readonly:!!(xFlags&1),display:x.display,textSize:x.text_size,textFont:xTextFont,multiline:!!(xFlags&4096),
+      readonly:!!(xFlags&1),display:x.display,textSize:x.text_size,textFont:xTextFont,multiline:!!(xFlags&4096),password:!!(xFlags&8192),
       richText:xKind==='Tx'&&!!(xFlags&33554432),richValue:x.rich_value||[],textColor:copyData(x.text_color)||['G',0],fillColor:copyData(x.fill_color)||['T'],strokeColor:copyData(x.stroke_color)||['T'],
       alignment:['left','center','right'][x.alignment||0],lineWidth:x.line_width===undefined?1:x.line_width,borderStyle:x.border_style||'solid',buttonPosition:0,buttonAlignX:50,buttonAlignY:50,
       calcOrderIndex:data.order.indexOf(n),items:x.items,exportValues:x.export_values||['Yes'],currentValueIndices:-1,
