@@ -5800,9 +5800,14 @@ impl Dialog {
                     })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(r) =
-                            self.element_inner(ui, &description, !hoisted.is_empty(), wrap_budget)
-                        {
+                        if let Some(r) = self.element_inner(
+                            ui,
+                            &description,
+                            !hoisted.is_empty(),
+                            wrap_budget,
+                            0.0,
+                            None,
+                        ) {
                             // An edit losing focus must not replace a footer click.
                             reply.get_or_insert(r);
                         }
@@ -5832,7 +5837,7 @@ impl Dialog {
 
     #[cfg(test)]
     fn element(&mut self, ui: &mut egui::Ui, e: &Value) -> Option<Value> {
-        self.element_inner(ui, e, false, 640.0)
+        self.element_inner(ui, e, false, 640.0, 0.0, None)
     }
 
     fn element_inner(
@@ -5841,6 +5846,8 @@ impl Dialog {
         e: &Value,
         skip_primary_actions: bool,
         wrap_budget: f32,
+        parent_col_w: f32,
+        parent_align: Option<&str>,
     ) -> Option<Value> {
         let id = e["item_id"].as_str().unwrap_or("");
         let kind = e["type"].as_str().unwrap_or("view");
@@ -5874,18 +5881,36 @@ impl Dialog {
                         .corner_radius(egui::CornerRadius::same(theme::units::CORNER_RADIUS))
                         .inner_margin(egui::Margin::same(8));
                     group_frame.show(ui, |ui| {
-                        if !cluster_title.trim().is_empty() {
-                            ui.label(egui::RichText::new(cluster_title.as_str()).strong());
-                            ui.add_space(4.0);
-                        }
-                        for (i, c) in children.iter().enumerate() {
-                            ui.push_id(i, |ui| {
-                                if let Some(r) =
-                                    self.element_inner(ui, c, skip_primary_actions, wrap_budget)
-                                {
-                                    reply = Some(r)
-                                }
-                            });
+                        let col_id = ui.id().with("adm-col-w");
+                        let prev_w = ui.ctx().data(|d| d.get_temp::<f32>(col_id).unwrap_or(0.0));
+                        let child_align = match e["align_children"].as_str() {
+                            Some(a @ ("align_center" | "align_right")) => Some(a),
+                            _ => None,
+                        };
+                        let inner = ui.vertical(|ui| {
+                            if !cluster_title.trim().is_empty() {
+                                ui.label(egui::RichText::new(cluster_title.as_str()).strong());
+                                ui.add_space(4.0);
+                            }
+                            for (i, c) in children.iter().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    if let Some(r) = self.element_inner(
+                                        ui,
+                                        c,
+                                        skip_primary_actions,
+                                        wrap_budget,
+                                        prev_w,
+                                        child_align,
+                                    ) {
+                                        reply = Some(r)
+                                    }
+                                });
+                            }
+                        });
+                        let measured_w = inner.response.rect.width();
+                        if (measured_w - prev_w).abs() > 0.5 {
+                            ui.ctx().data_mut(|d| d.insert_temp(col_id, measured_w));
+                            ui.ctx().request_repaint();
                         }
                     });
                 } else if matches!(
@@ -5897,9 +5922,14 @@ impl Dialog {
                         for (i, c) in children.iter().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.vertical(|ui| {
-                                    if let Some(r) =
-                                        self.element_inner(ui, c, skip_primary_actions, wrap_budget)
-                                    {
+                                    if let Some(r) = self.element_inner(
+                                        ui,
+                                        c,
+                                        skip_primary_actions,
+                                        wrap_budget,
+                                        0.0,
+                                        None,
+                                    ) {
                                         reply = Some(r)
                                     }
                                 });
@@ -5907,14 +5937,32 @@ impl Dialog {
                         }
                     });
                 } else {
-                    for (i, c) in children.iter().enumerate() {
-                        ui.push_id(i, |ui| {
-                            if let Some(r) =
-                                self.element_inner(ui, c, skip_primary_actions, wrap_budget)
-                            {
-                                reply = Some(r)
-                            }
-                        });
+                    let col_id = ui.id().with("adm-col-w");
+                    let prev_w = ui.ctx().data(|d| d.get_temp::<f32>(col_id).unwrap_or(0.0));
+                    let child_align = match e["align_children"].as_str() {
+                        Some(a @ ("align_center" | "align_right")) => Some(a),
+                        _ => None,
+                    };
+                    let inner = ui.vertical(|ui| {
+                        for (i, c) in children.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                if let Some(r) = self.element_inner(
+                                    ui,
+                                    c,
+                                    skip_primary_actions,
+                                    wrap_budget,
+                                    prev_w,
+                                    child_align,
+                                ) {
+                                    reply = Some(r)
+                                }
+                            });
+                        }
+                    });
+                    let measured_w = inner.response.rect.width();
+                    if (measured_w - prev_w).abs() > 0.5 {
+                        ui.ctx().data_mut(|d| d.insert_temp(col_id, measured_w));
+                        ui.ctx().request_repaint();
                     }
                 }
                 return;
@@ -5953,8 +6001,8 @@ impl Dialog {
                 "static_text" => {
                     let s = value.as_str().filter(|s| !s.is_empty()).unwrap_or(name);
                     let display = dialog_display_text(s);
-                    let alignment = e["alignment"].as_str();
-                    let col_w = ui.min_rect().width();
+                    let alignment = e["alignment"].as_str().or(parent_align);
+                    let col_w = parent_col_w;
                     let draw_label = |ui: &mut egui::Ui| {
                         if let Some(max_w) = static_text_wrap_width(e, &display, wrap_budget) {
                             ui.scope(|ui| {
@@ -5965,8 +6013,8 @@ impl Dialog {
                             ui.label(styled_text(s));
                         }
                     };
-                    // Only align within the column width already established by sibling controls
-                    // above this label; never claim unbounded available_width() inside a row.
+                    // Align within the enclosing vertical container's measured natural width
+                    // (matching Acrobat ADM column alignment without claiming unbounded row width).
                     match (alignment, col_w > 1.0) {
                         (Some("align_right"), true) => {
                             ui.allocate_ui_with_layout(
@@ -8220,26 +8268,101 @@ mod dialog_tests {
         let ctx = egui::Context::default();
         let desc = dialog.description.clone();
         let mut content_max_x = 0.0_f32;
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(960.0, 720.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let resp = ui.scope(|ui| {
-                        let _ = dialog.element(ui, &desc);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(960.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let resp = ui.scope(|ui| {
+                            let _ = dialog.element(ui, &desc);
+                        });
+                        content_max_x = resp.response.rect.right();
                     });
-                    content_max_x = resp.response.rect.right();
-                });
-            },
-        );
+                },
+            );
+        }
         assert!(
             content_max_x <= 960.0,
             "multi-column dialog with centered headers must fit within 960px (got {content_max_x})"
+        );
+    }
+
+    #[test]
+    fn static_text_centers_and_right_aligns_within_measured_column() {
+        let mut dialog = Dialog::from_request(
+            &json!({
+                "description": {
+                    "name": "ALIGNMENT TEST",
+                    "elements": [{
+                        "type": "view",
+                        "align_children": "align_row",
+                        "elements": [
+                            {
+                                "type": "view",
+                                "elements": [
+                                    { "type": "static_text", "name": "Wide Left Column Header" },
+                                    { "type": "static_text", "name": "Right:", "alignment": "align_right" }
+                                ]
+                            },
+                            {
+                                "type": "view",
+                                "elements": [
+                                    { "type": "static_text", "name": "Point Buy Header" },
+                                    { "type": "static_text", "name": "0", "alignment": "align_center" }
+                                ]
+                            }
+                        ]
+                    }]
+                },
+                "values": {},
+                "enabled": {},
+                "visible": {},
+                "red": {}
+            }),
+            ThemeMode::Dark,
+        );
+        let ctx = egui::Context::default();
+        let desc = dialog.description.clone();
+        let mut last_output = None;
+        for _ in 0..2 {
+            last_output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(640.0, 240.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = dialog.element(ui, &desc);
+                    });
+                },
+            ));
+        }
+        let mut rects: BTreeMap<String, egui::Rect> = BTreeMap::new();
+        for clipped in &last_output.unwrap().shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                rects.insert(text.galley.text().to_owned(), text.visual_bounding_rect());
+            }
+        }
+        let left_hdr = rects["Wide Left Column Header"];
+        let right_lbl = rects["Right:"];
+        let pb_hdr = rects["Point Buy Header"];
+        let pb_val = rects["0"];
+        assert!(
+            (right_lbl.right() - left_hdr.right()).abs() < 4.0,
+            "align_right should align to column right edge: {right_lbl:?} vs {left_hdr:?}"
+        );
+        assert!(
+            (pb_val.center().x - pb_hdr.center().x).abs() < 4.0,
+            "align_center should center under column header: {pb_val:?} vs {pb_hdr:?}"
         );
     }
 
