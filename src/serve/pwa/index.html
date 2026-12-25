@@ -71,13 +71,22 @@
           <button class="btn" id="btn-spell-sheet" type="button">Spells…</button>
         </div>
 
-        <!-- Vitals & HP Card -->
-        <div class="card">
+        <!-- Vitals, Inspiration & HP Card -->
+        <div class="card play-vitals-card">
           <div class="vitals-grid">
             <div class="vital-box"><span class="vital-label">AC</span><span class="vital-val" id="v-ac">—</span></div>
-            <div class="vital-box"><span class="vital-label">Init</span><span class="vital-val" id="v-init">—</span></div>
+            <button type="button" class="vital-box vital-tap" id="btn-roll-init" aria-label="Roll initiative">
+              <span class="vital-label">Init 🎲</span><span class="vital-val" id="v-init">—</span>
+            </button>
             <div class="vital-box"><span class="vital-label">Speed</span><span class="vital-val" id="v-speed">—</span></div>
             <div class="vital-box"><span class="vital-label">Prof</span><span class="vital-val" id="v-prof">—</span></div>
+          </div>
+
+          <div class="play-status-pills">
+            <button type="button" class="status-pill-btn" id="btn-inspiration" aria-pressed="false">
+              <span aria-hidden="true">★</span> Inspiration
+            </button>
+            <span class="status-pill-stat hidden" id="play-spell-dc"></span>
           </div>
 
           <div class="hp-panel">
@@ -91,54 +100,107 @@
                   <span class="hp-temp-badge hidden" id="v-hp-temp-wrap">+<span id="v-hp-temp">0</span> temp</span>
                 </div>
               </div>
-              <button class="btn small" id="btn-hp-temp" type="button">Temp HP</button>
+              <div class="hp-header-actions">
+                <button class="btn small" id="btn-hp-temp" type="button">Temp HP</button>
+                <button class="btn small" id="btn-hp-full" type="button">Full</button>
+              </div>
             </div>
             <div class="hp-bar-track"><div class="hp-bar-fill" id="hp-bar-fill"></div></div>
-            <div class="hp-steppers">
-              <button class="btn danger small" data-hp-delta="-5" type="button">−5</button>
-              <button class="btn danger small" data-hp-delta="-1" type="button">−1</button>
-              <button class="btn success small" data-hp-delta="1" type="button">+1</button>
-              <button class="btn success small" data-hp-delta="5" type="button">+5</button>
-              <button class="btn small" id="btn-hp-full" type="button">Full</button>
+            <div class="hp-custom-row">
+              <input type="number" id="hp-custom-amount" class="hp-custom-input" inputmode="numeric" min="1" max="999" placeholder="Amount (1)" aria-label="Hit point damage or heal amount" />
+              <button class="btn danger small" id="btn-hp-dmg" type="button">Damage</button>
+              <button class="btn success small" id="btn-hp-heal" type="button">Heal</button>
             </div>
+          </div>
+
+          <!-- Active Conditions Strip -->
+          <div class="conditions-wrap">
+            <div id="conditions-active" class="conditions-active"></div>
+            <details class="conditions-picker" id="conditions-picker">
+              <summary>Conditions</summary>
+              <div id="conditions-grid" class="conditions-grid"></div>
+            </details>
           </div>
         </div>
 
-        <!-- Abilities & Saves -->
-        <div class="card">
-          <div class="card-title">Abilities &amp; Saves</div>
-          <div class="abilities-grid" id="abilities-grid"></div>
+        <!-- D&D Beyond-style Play Sub-Tabs & Panels -->
+        <div class="play-sub-column">
+          <div class="play-subtabs" id="play-subtabs" role="tablist" aria-label="Character sections">
+            <button type="button" class="play-subtab active" id="play-tab-actions" role="tab" aria-selected="true" aria-controls="play-sub-actions" tabindex="0" data-play-sub="actions">Actions</button>
+            <button type="button" class="play-subtab" id="play-tab-abilities" role="tab" aria-selected="false" aria-controls="play-sub-abilities" tabindex="-1" data-play-sub="abilities">Abilities</button>
+            <button type="button" class="play-subtab" id="play-tab-skills" role="tab" aria-selected="false" aria-controls="play-sub-skills" tabindex="-1" data-play-sub="skills">Skills</button>
+            <button type="button" class="play-subtab" id="play-tab-spells" role="tab" aria-selected="false" aria-controls="play-sub-spells" tabindex="-1" data-play-sub="spells">Spells</button>
+          </div>
+
+          <!-- SUB-TAB: ACTIONS (Attacks + Resources) -->
+          <div class="play-subpanel" id="play-sub-actions" role="tabpanel" aria-labelledby="play-tab-actions">
+            <div class="card" id="attacks-card">
+              <div class="card-header-row">
+                <div class="card-title">Attacks &amp; Cantrips</div>
+                <span class="muted small-text">Tap to roll</span>
+              </div>
+              <div id="attacks-list" class="stack-list"></div>
+            </div>
+
+            <div class="card hidden" id="resources-card">
+              <div class="card-title">Limited Features &amp; Resources</div>
+              <div id="resources-list" class="stack-list"></div>
+            </div>
+
+            <div class="card empty-subcard hidden" id="actions-empty-hint">
+              <div class="muted small-text">No attacks or limited resources found on this sheet yet. Use <strong>Classes…</strong> or the <strong>Sheet</strong> tab to set up your character.</div>
+            </div>
+          </div>
+
+          <!-- SUB-TAB: ABILITIES & PASSIVE SENSES -->
+          <div class="play-subpanel hidden" id="play-sub-abilities" role="tabpanel" aria-labelledby="play-tab-abilities">
+            <div class="card">
+              <div class="card-header-row">
+                <div class="card-title">Abilities &amp; Saves</div>
+                <span class="muted small-text">Tap mod/save to roll</span>
+              </div>
+              <div class="abilities-grid" id="abilities-grid"></div>
+            </div>
+
+            <div class="card" id="passives-card">
+              <div class="card-title">Passive Senses</div>
+              <div class="passives-grid" id="passives-grid"></div>
+            </div>
+          </div>
+
+          <!-- SUB-TAB: SKILLS -->
+          <div class="play-subpanel hidden" id="play-sub-skills" role="tabpanel" aria-labelledby="play-tab-skills">
+            <div class="card">
+              <div class="card-header-row">
+                <div class="card-title">Skills</div>
+                <div class="skill-filter-pills">
+                  <button type="button" class="btn small skill-filter-btn active" aria-pressed="true" data-skill-filter="all">All</button>
+                  <button type="button" class="btn small skill-filter-btn" aria-pressed="false" data-skill-filter="prof">Proficient</button>
+                </div>
+              </div>
+              <input type="search" id="skill-search" class="ac-search-input skill-search-input" placeholder="Search skills…" aria-label="Search skills" />
+              <div id="skills-list" class="skills-grid"></div>
+            </div>
+          </div>
+
+          <!-- SUB-TAB: SPELLS, CURRENCY & NOTES -->
+          <div class="play-subpanel hidden" id="play-sub-spells" role="tabpanel" aria-labelledby="play-tab-spells">
+            <div class="card hidden" id="slots-card">
+              <div class="card-title">Spell Slots</div>
+              <div id="slots-list" class="stack-list"></div>
+            </div>
+
+            <div class="card" id="currency-card">
+              <div class="card-title">Currency</div>
+              <div class="currency-grid" id="currency-grid"></div>
+            </div>
+
+            <div class="card" id="notes-card">
+              <div class="card-title">Class Features &amp; Notes</div>
+              <div id="notes-list" class="notes-block"></div>
+            </div>
+          </div>
         </div>
-
-        <!-- Attacks -->
-        <div class="card" id="attacks-card">
-          <div class="card-title">Attacks &amp; Cantrips</div>
-          <div id="attacks-list" class="stack-list"></div>
-        </div>
-
-        <!-- Spell Slots -->
-        <div class="card hidden" id="slots-card">
-          <div class="card-title">Spell Slots</div>
-          <div id="slots-list" class="stack-list"></div>
-        </div>
-
-        <!-- Limited Features / Resources -->
-        <div class="card hidden" id="resources-card">
-          <div class="card-title">Limited Features &amp; Resources</div>
-          <div id="resources-list" class="stack-list"></div>
-        </div>
-
-        <!-- Skills -->
-        <details class="card accordion">
-          <summary class="card-title">Skills</summary>
-          <div id="skills-list" class="skills-grid"></div>
-        </details>
-
-        <!-- Features / Notes -->
-        <details class="card accordion">
-          <summary class="card-title">Class Features &amp; Notes</summary>
-          <div id="notes-list" class="notes-block"></div>
-        </details>
       </div>
     </section>
 
@@ -411,6 +473,23 @@
       </details>
     </section>
   </main>
+
+  <!-- Floating Liquid Glass Dice Roll Toast -->
+  <div id="roll-toast" class="roll-toast hidden" role="status" aria-live="polite">
+    <div class="roll-toast-main">
+      <div class="roll-toast-hdr">
+        <span class="roll-toast-title" id="roll-toast-title">Roll</span>
+        <span class="roll-toast-tag hidden" id="roll-toast-tag"></span>
+      </div>
+      <div class="roll-toast-detail" id="roll-toast-detail"></div>
+    </div>
+    <div class="roll-toast-total" id="roll-toast-total">—</div>
+    <div class="roll-toast-actions">
+      <button type="button" class="roll-toast-btn" id="roll-toast-adv" aria-label="Reroll with Advantage" title="Reroll with Advantage">Adv</button>
+      <button type="button" class="roll-toast-btn" id="roll-toast-dis" aria-label="Reroll with Disadvantage" title="Reroll with Disadvantage">Dis</button>
+      <button type="button" class="roll-toast-close" id="roll-toast-close" aria-label="Dismiss roll">✕</button>
+    </div>
+  </div>
 
   <nav class="tabbar" aria-label="Main navigation">
     <button class="tab-btn active" data-tab="play" type="button" aria-pressed="true" aria-controls="tab-play"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 21 7v5q0 6-9 10-9-4-9-10V7Z M12 8v8 M8 12h8"/></svg>Play</button>

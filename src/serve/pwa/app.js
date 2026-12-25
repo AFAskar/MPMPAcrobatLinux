@@ -44,6 +44,12 @@
     modalPopupOptions: {},
     pdfGestureSuppressUntil: 0,
     dualMoveInFlight: false,
+    playSubTab: 'actions',
+    skillFilter: 'all',
+    skillSearch: '',
+    lastRollSpec: null,
+    rollToastTimer: null,
+    conditionsByPath: new Map(),
     dialogUi: { key: '', operationId: null, openSections: new Set(), sourceTab: 'incl', search: '', scrollTop: 0 },
   };
 
@@ -693,6 +699,7 @@
       appState.pendingSessionRefreshAttempts = 0;
       clearPendingSessionRefreshRetryTimer();
       closeFieldModal();
+      clearPlayTransientUi();
       appState.sheet = null;
       clearPdfView();
       if (state.git) appState.git = state.git;
@@ -747,6 +754,7 @@
     const sessionChanged = prevPath !== state.path || prevSessionId !== nextSessionId;
     if (sessionChanged) {
       closeFieldModal();
+      clearPlayTransientUi();
     }
     appState.sheet = state;
     if (state.git) appState.git = state.git;
@@ -826,6 +834,344 @@
   }
 
   // --- PLAY / TABLE VIEW ---
+  const DND_CONDITIONS = [
+    'Concentrating', 'Blinded', 'Charmed', 'Deafened', 'Exhaustion',
+    'Frightened', 'Grappled', 'Incapacitated', 'Invisible', 'Paralyzed',
+    'Petrified', 'Poisoned', 'Prone', 'Restrained', 'Stunned', 'Unconscious',
+  ];
+
+  function parseSignedInt(raw) {
+    if (raw === undefined || raw === null) return null;
+    const cleaned = String(raw).trim().replace(/\u2212/g, '-').replace(/\s+/g, '');
+    return /^[+-]?\d+$/.test(cleaned) ? parseInt(cleaned, 10) : null;
+  }
+
+  function clearPlayTransientUi() {
+    dismissRollToast();
+    appState.lastRollSpec = null;
+    const hpInp = $('hp-custom-amount');
+    if (hpInp) hpInp.value = '';
+    appState.skillSearch = '';
+    const skInp = $('skill-search');
+    if (skInp) skInp.value = '';
+  }
+
+  function rollDie(sides) {
+    const s = Math.max(2, Math.floor(sides));
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const limit = Math.floor(0x100000000 / s) * s;
+      const buf = new Uint32Array(1);
+      let v = 0;
+      do {
+        crypto.getRandomValues(buf);
+        v = buf[0];
+      } while (v >= limit);
+      return (v % s) + 1;
+    }
+    return Math.floor(Math.random() * s) + 1;
+  }
+
+  const STRICT_FORMULA_RE = /^\s*[+-]?\s*(?:\d*d\d+|\d+)(?:\s*[+-]\s*(?:\d*d\d+|\d+))*\s*$/i;
+  const NORMALIZE_DASH_RE = /[\u2212\u2013\u2014]/g;
+
+  function isValidSingleDamageFormula(s) {
+    const t = String(s || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!t) return false;
+    const m = /^(\d+)\s*[×x]\s*(.+)$/i.exec(t);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      return Number.isFinite(n) && n >= 1 && STRICT_FORMULA_RE.test(m[2].trim());
+    }
+    return STRICT_FORMULA_RE.test(t);
+  }
+
+  function rollAdditiveFormula(rawExpr, isCrit = false, { clampMinZero = false } = {}) {
+    const cleaned = String(rawExpr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!cleaned || !STRICT_FORMULA_RE.test(cleaned)) return null;
+    const tokenRe = /([+-]?)\s*(?:(\d*)d(\d+)|(\d+))/gi;
+    let total = 0;
+    const parts = [];
+    let m;
+    while ((m = tokenRe.exec(cleaned)) !== null) {
+      const sign = m[1] === '-' ? -1 : 1;
+      if (m[3]) {
+        const baseCount = m[2] ? parseInt(m[2], 10) : 1;
+        const rawSides = parseInt(m[3], 10);
+        if (!Number.isFinite(baseCount) || baseCount < 1 || !Number.isFinite(rawSides) || rawSides < 2) {
+          return null;
+        }
+        const count = Math.min(20, baseCount) * (isCrit && sign > 0 ? 2 : 1);
+        const sides = Math.min(100, rawSides);
+        const rolls = [];
+        let sum = 0;
+        for (let i = 0; i < count; i++) {
+          const r = rollDie(sides);
+          rolls.push(r);
+          sum += r;
+        }
+        total += sign * sum;
+        const prefix = parts.length === 0 ? (sign < 0 ? '−' : '') : (sign < 0 ? ' − ' : ' + ');
+        parts.push(`${prefix}${count}d${sides}[${rolls.join(',')}]`);
+      } else if (m[4]) {
+        const flat = parseInt(m[4], 10);
+        total += sign * flat;
+        const prefix = parts.length === 0 ? (sign < 0 ? '−' : '') : (sign < 0 ? ' − ' : ' + ');
+        parts.push(`${prefix}${flat}`);
+      }
+    }
+    const finalTotal = clampMinZero ? Math.max(0, total) : total;
+    return { total: finalTotal, partsText: parts.join(''), text: `${finalTotal} (${parts.join('')})` };
+  }
+
+  function rollDamageExpr(expr, isCrit = false) {
+    let cleaned = String(expr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (!cleaned) return null;
+    // Anchored inline die-only versatile notation ("1d8/1d10 + 4" or "2×1d8/1d10 + 4"):
+    // only match at start (before any +/-) so full pairs like "1d8 + 1d6 / 1d10 + 1d6" stay intact.
+    cleaned = cleaned.replace(/^((?:\d+\s*[×x]\s*)?)(\d*d\d+)\s*\/\s*\d*d\d+(?=\s*[+-]|\s*$)/i, '$1$2');
+    // Full versatile pair ("1d8 + 4 / 1d10 + 4"): require exactly two valid formulas, pick primary.
+    if (cleaned.includes('/')) {
+      const branches = cleaned.split('/');
+      if (branches.length !== 2) return null;
+      const lhs = branches[0].trim();
+      const rhs = branches[1].trim();
+      if (
+        !isValidSingleDamageFormula(lhs) ||
+        !isValidSingleDamageFormula(rhs) ||
+        !/\d*d\d+/i.test(lhs) ||
+        !/\d*d\d+/i.test(rhs)
+      ) {
+        return null;
+      }
+      cleaned = lhs;
+    }
+    // Multi-hit notation ("2×1d10+4" or "3x1d4+1"): roll each hit explicitly.
+    const multiMatch = /^(\d+)\s*[×x]\s*(.+)$/i.exec(cleaned);
+    if (multiMatch) {
+      const parsedHits = parseInt(multiMatch[1], 10);
+      if (!Number.isFinite(parsedHits) || parsedHits < 1) return null;
+      const hits = Math.min(10, parsedHits);
+      const inner = multiMatch[2].trim();
+      if (!STRICT_FORMULA_RE.test(inner)) return null;
+      let sum = 0;
+      const perHit = [];
+      for (let i = 0; i < hits; i++) {
+        const h = rollAdditiveFormula(inner, isCrit, { clampMinZero: true });
+        if (!h) return null;
+        sum += h.total;
+        perHit.push(h.total);
+      }
+      return { total: sum, text: `${sum} (${hits}×[${perHit.join(', ')}])` };
+    }
+    return rollAdditiveFormula(cleaned, isCrit, { clampMinZero: true });
+  }
+
+  function dismissRollToast() {
+    if (appState.rollToastTimer) {
+      clearTimeout(appState.rollToastTimer);
+      appState.rollToastTimer = null;
+    }
+    const toast = $('roll-toast');
+    if (toast) toast.classList.add('hidden');
+  }
+
+  function presentRollToast({ title, detail, total, tagText = '', tagClass = 'hidden', isCrit = false, isFumble = false, canAdvDis = true }) {
+    const toast = $('roll-toast');
+    if (!toast) return;
+    $('roll-toast-title').textContent = title;
+    $('roll-toast-detail').textContent = detail;
+    $('roll-toast-total').textContent = String(total);
+    const tag = $('roll-toast-tag');
+    if (tag) {
+      tag.textContent = tagText;
+      tag.className = tagText ? `roll-toast-tag ${tagClass}` : 'roll-toast-tag hidden';
+    }
+    const advBtn = $('roll-toast-adv');
+    const disBtn = $('roll-toast-dis');
+    if (advBtn) advBtn.classList.toggle('hidden', !canAdvDis);
+    if (disBtn) disBtn.classList.toggle('hidden', !canAdvDis);
+    toast.classList.remove('hidden', 'is-crit', 'is-fumble');
+    if (isCrit) toast.classList.add('is-crit');
+    if (isFumble) toast.classList.add('is-fumble');
+    if (appState.rollToastTimer) clearTimeout(appState.rollToastTimer);
+    appState.rollToastTimer = setTimeout(dismissRollToast, 7000);
+  }
+
+  function rollAttackEntry(a) {
+    const hitRaw = String(a.toHit || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    if (hitRaw && STRICT_FORMULA_RE.test(hitRaw)) {
+      return rollD20Check(`${a.name} Attack`, hitRaw, 'normal', { expr: a.damage, type: a.damageType });
+    }
+    appState.lastRollSpec = null;
+    const dmg = rollDamageExpr(a.damage, false);
+    const hitLabel = String(a.toHit || '').trim();
+    const typeSuffix = a.damageType ? ` ${a.damageType}` : '';
+    const detail = dmg
+      ? `${hitLabel ? `${hitLabel} · ` : ''}Dmg ${dmg.text}${typeSuffix}`
+      : hitLabel || 'No rollable formula';
+    presentRollToast({
+      title: a.name || 'Attack',
+      detail,
+      total: dmg ? dmg.total : (hitLabel || '—'),
+      tagText: hitLabel && /^dc\b/i.test(hitLabel) ? 'SAVE' : '',
+      tagClass: 'adv',
+      canAdvDis: false,
+    });
+    return { total: dmg ? dmg.total : null, detail };
+  }
+
+  function rollD20Check(label, modStr, mode = 'normal', extraDamage = null) {
+    const modRaw = String(modStr || '').trim().replace(NORMALIZE_DASH_RE, '-');
+    const modInt = parseSignedInt(modRaw);
+    const modFormula = modInt === null && modRaw && STRICT_FORMULA_RE.test(modRaw)
+      ? rollAdditiveFormula(modRaw, false)
+      : null;
+    const modVal = modInt !== null ? modInt : (modFormula ? modFormula.total : 0);
+    appState.lastRollSpec = { label, modStr, extraDamage };
+    const d1 = rollDie(20);
+    const d2 = mode === 'adv' || mode === 'dis' ? rollDie(20) : null;
+    const chosen = d2 === null ? d1 : mode === 'adv' ? Math.max(d1, d2) : Math.min(d1, d2);
+    const total = chosen + modVal;
+    const isCrit = chosen === 20;
+    const isFumble = chosen === 1;
+
+    const d20Txt = d2 === null ? `d20(${d1})` : `${mode === 'adv' ? 'Adv' : 'Dis'}(${d1},${d2} → ${chosen})`;
+    let modTxt = '';
+    if (modInt !== null) {
+      modTxt = ` ${modVal >= 0 ? '+' : '−'} ${Math.abs(modVal)}`;
+    } else if (modFormula) {
+      modTxt = ` + (${modFormula.partsText})`;
+    }
+    let detail = `${d20Txt}${modTxt}`;
+    if (extraDamage && extraDamage.expr) {
+      const dmg = rollDamageExpr(extraDamage.expr, isCrit);
+      if (dmg) {
+        const typeSuffix = extraDamage.type ? ` ${extraDamage.type}` : '';
+        detail += ` · Dmg ${dmg.text}${typeSuffix}`;
+      }
+    }
+
+    const tagText = isCrit ? 'NAT 20' : isFumble ? 'NAT 1' : mode === 'adv' ? 'ADV' : mode === 'dis' ? 'DIS' : '';
+    const tagClass = isCrit ? 'crit' : isFumble ? 'fumble' : mode === 'adv' ? 'adv' : mode === 'dis' ? 'dis' : 'hidden';
+    presentRollToast({ title: label, detail, total, tagText, tagClass, isCrit, isFumble, canAdvDis: true });
+    return { total, chosen, detail };
+  }
+
+  function conditionsStorageKey() {
+    const p = appState.sheet?.path || '';
+    return p ? `mpmb_conditions:${p}` : '';
+  }
+
+  function loadActiveConditions() {
+    const key = conditionsStorageKey();
+    if (!key) return [];
+    if (appState.conditionsByPath.has(key)) {
+      return appState.conditionsByPath.get(key);
+    }
+    try {
+      const raw = localStorage.getItem(key);
+      const arr = raw ? JSON.parse(raw) : [];
+      const deduped = Array.isArray(arr)
+        ? Array.from(new Set(arr.filter((c) => DND_CONDITIONS.includes(c))))
+        : [];
+      appState.conditionsByPath.set(key, deduped);
+      return deduped;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveActiveConditions(list) {
+    const key = conditionsStorageKey();
+    if (!key) return;
+    const deduped = Array.from(new Set(list.filter((c) => DND_CONDITIONS.includes(c))));
+    appState.conditionsByPath.set(key, deduped);
+    try {
+      localStorage.setItem(key, JSON.stringify(deduped));
+    } catch (_) {}
+  }
+
+  function renderConditions() {
+    const activeWrap = $('conditions-active');
+    const gridWrap = $('conditions-grid');
+    if (!activeWrap || !gridWrap) return;
+    const active = loadActiveConditions();
+    const activeSet = new Set(active);
+    activeWrap.innerHTML = '';
+    active.forEach((cond) => {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `cond-active-pill${cond === 'Concentrating' ? ' is-conc' : ''}`;
+      pill.textContent = `${cond} ×`;
+      pill.setAttribute('aria-label', `Remove ${cond}`);
+      pill.title = `Remove ${cond}`;
+      pill.addEventListener('click', () => {
+        saveActiveConditions(active.filter((c) => c !== cond));
+        renderConditions();
+      });
+      activeWrap.appendChild(pill);
+    });
+
+    gridWrap.innerHTML = '';
+    DND_CONDITIONS.forEach((cond) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isOn = activeSet.has(cond);
+      btn.className = `cond-opt-btn${isOn ? ' active' : ''}${cond === 'Concentrating' ? ' is-conc' : ''}`;
+      btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+      btn.textContent = cond;
+      btn.addEventListener('click', () => {
+        const next = isOn ? active.filter((c) => c !== cond) : active.concat([cond]);
+        saveActiveConditions(next);
+        renderConditions();
+      });
+      gridWrap.appendChild(btn);
+    });
+  }
+
+  function switchPlaySubTab(sub) {
+    const valid = ['actions', 'abilities', 'skills', 'spells'];
+    appState.playSubTab = valid.includes(sub) ? sub : 'actions';
+    valid.forEach((key) => {
+      const panel = $(`play-sub-${key}`);
+      if (panel) panel.classList.toggle('hidden', key !== appState.playSubTab);
+    });
+    document.querySelectorAll('[data-play-sub]').forEach((btn) => {
+      const active = btn.dataset.playSub === appState.playSubTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.setAttribute('tabindex', active ? '0' : '-1');
+    });
+  }
+
+  function renderSkillsList() {
+    const skList = $('skills-list');
+    if (!skList) return;
+    skList.innerHTML = '';
+    const skills = appState.sheet?.skills || [];
+    const q = (appState.skillSearch || '').trim().toLowerCase();
+    const profOnly = appState.skillFilter === 'prof';
+    let shown = 0;
+    skills.forEach((sk) => {
+      if (profOnly && !sk.proficient && !sk.expertise) return;
+      if (q && !String(sk.label || '').toLowerCase().includes(q)) return;
+      shown += 1;
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `skill-row${sk.expertise ? ' is-exp' : sk.proficient ? ' is-prof' : ''}`;
+      const mark = sk.expertise ? '◆ ' : sk.proficient ? '● ' : '○ ';
+      item.innerHTML = `<span class="skill-name"><span class="skill-dot" aria-hidden="true">${mark}</span>${esc(sk.label)}</span><span class="skill-mod">${esc(sk.mod || '—')}</span>`;
+      item.addEventListener('click', () => rollD20Check(`${sk.label} Check`, sk.mod));
+      skList.appendChild(item);
+    });
+    if (shown === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'muted small-text skill-empty';
+      empty.textContent = profOnly ? 'No matching proficient skills.' : 'No matching skills.';
+      skList.appendChild(empty);
+    }
+  }
+
   function safeRenderCombat() {
     try {
       window.CombatDashboard?.render(appState.sheet);
@@ -844,12 +1190,35 @@
     }
     $('play-empty').classList.add('hidden');
     $('play-content').classList.remove('hidden');
+    switchPlaySubTab(appState.playSubTab);
 
     const v = s.vitals || {};
     $('v-ac').textContent = v.ac || '—';
     $('v-init').textContent = v.init || '—';
     $('v-speed').textContent = v.speed || '—';
     $('v-prof').textContent = v.proficiency || '—';
+
+    // Heroic Inspiration + Spellcasting DC/Atk pills
+    const inspBtn = $('btn-inspiration');
+    if (inspBtn) {
+      const isInsp = Boolean(v.inspiration);
+      inspBtn.classList.toggle('active', isInsp);
+      inspBtn.setAttribute('aria-pressed', isInsp ? 'true' : 'false');
+    }
+    const sc = s.spellcasting || {};
+    const dcPill = $('play-spell-dc');
+    if (dcPill) {
+      const dcVal = String(sc.dc1 || '').trim();
+      const modRaw = String(sc.mod1 || '').trim();
+      const abMatch = /^(Str|Dex|Con|Int|Wis|Cha)\b/i.exec(modRaw);
+      const abSuffix = abMatch ? ` (${abMatch[1].toUpperCase()})` : '';
+      if (dcVal) {
+        dcPill.textContent = `Spell DC ${dcVal}${abSuffix}`;
+        dcPill.classList.remove('hidden');
+      } else {
+        dcPill.classList.add('hidden');
+      }
+    }
 
     const cur = parseInt(v.hpCurrent, 10);
     const max = parseInt(v.hpMax, 10);
@@ -869,31 +1238,78 @@
       $('v-hp-temp-wrap').classList.add('hidden');
     }
 
-    // Abilities
+    renderConditions();
+
+    // Abilities (tap mod = check roll, tap save = save roll, tap score = edit field)
     const abGrid = $('abilities-grid');
     abGrid.innerHTML = '';
     (s.abilities || []).forEach((ab) => {
-      const div = document.createElement('button');
-      div.type = 'button';
-      div.className = 'ability-card';
-      div.innerHTML = `
+      const card = document.createElement('div');
+      card.className = 'ability-card';
+
+      const checkBtn = document.createElement('button');
+      checkBtn.type = 'button';
+      checkBtn.className = 'ability-check-btn';
+      checkBtn.innerHTML = `
         <div class="vital-label">${esc(ab.label)}</div>
         <div class="ability-mod">${esc(ab.modifier || '—')}</div>
-        <div class="ability-score">${esc(ab.score || '—')}</div>
-        <div class="ability-save">Save ${ab.saveProf ? '● ' : ''}${esc(ab.saveMod || '—')}</div>
       `;
-      div.addEventListener('click', () => openFieldEditorByName(ab.scoreField));
-      abGrid.appendChild(div);
+      checkBtn.addEventListener('click', () => rollD20Check(`${ab.label} Check`, ab.modifier));
+      card.appendChild(checkBtn);
+
+      const foot = document.createElement('div');
+      foot.className = 'ability-card-foot';
+
+      const scoreBtn = document.createElement('button');
+      scoreBtn.type = 'button';
+      scoreBtn.className = 'ability-score-btn';
+      scoreBtn.setAttribute('aria-label', `Edit ${ab.label} score (${ab.score || 'blank'})`);
+      scoreBtn.title = `Edit ${ab.label} score`;
+      scoreBtn.textContent = ab.score || '—';
+      scoreBtn.addEventListener('click', () => openFieldEditorByName(ab.scoreField));
+      foot.appendChild(scoreBtn);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = `ability-save-btn${ab.saveProf ? ' is-prof' : ''}`;
+      saveBtn.innerHTML = `Save ${ab.saveProf ? '<span aria-hidden="true">● </span>' : ''}${esc(ab.saveMod || '—')}`;
+      saveBtn.addEventListener('click', () => rollD20Check(`${ab.label} Save`, ab.saveMod));
+      foot.appendChild(saveBtn);
+
+      card.appendChild(foot);
+      abGrid.appendChild(card);
     });
 
-    // Attacks
+    // Passive Senses (prefer sheet Passive Perception when present, else 10 + skill mod)
+    const passGrid = $('passives-grid');
+    if (passGrid) {
+      passGrid.innerHTML = '';
+      const skills = s.skills || [];
+      const sheetPP = String(v.passivePerception || '').trim();
+      [
+        { label: 'Perception', re: /^perception/i, override: sheetPP },
+        { label: 'Investigation', re: /^investigation/i, override: '' },
+        { label: 'Insight', re: /^insight/i, override: '' },
+      ].forEach(({ label, re, override }) => {
+        const sk = skills.find((x) => re.test(String(x.label || '')));
+        const mod = sk ? parseSignedInt(sk.mod) : null;
+        const val = override || (mod !== null ? String(10 + mod) : '—');
+        const box = document.createElement('div');
+        box.className = 'passive-box';
+        box.innerHTML = `<span class="vital-label">${esc(label)}</span><span class="passive-val">${esc(val)}</span>`;
+        passGrid.appendChild(box);
+      });
+    }
+
+    // Attacks (tap to roll Attack + Damage, or Damage-only for Save DC / Auto attacks)
     const atkList = $('attacks-list');
     atkList.innerHTML = '';
     const attacks = s.attacks || [];
     $('attacks-card').classList.toggle('hidden', attacks.length === 0);
     attacks.forEach((a) => {
-      const row = document.createElement('div');
-      row.className = 'row-card';
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'row-card row-card-tap';
       row.innerHTML = `
         <div class="row-main">
           <div class="row-title">${esc(a.name)}</div>
@@ -901,6 +1317,7 @@
         </div>
         <span class="status-badge ok">${esc(a.toHit || '—')}</span>
       `;
+      row.addEventListener('click', () => rollAttackEntry(a));
       atkList.appendChild(row);
     });
 
@@ -938,10 +1355,11 @@
     const resList = $('resources-list');
     resList.innerHTML = '';
     resCard.classList.toggle('hidden', resources.length === 0);
+    const emptyHint = $('actions-empty-hint');
+    if (emptyHint) emptyHint.classList.toggle('hidden', attacks.length > 0 || resources.length > 0);
     resources.forEach((r) => {
       const row = document.createElement('div');
       row.className = 'row-card';
-      const usedNum = parseInt(r.used || '0', 10) || 0;
       const maxLabel = r.max ? `/ ${r.max}` : '';
       row.innerHTML = `
         <div class="row-main">
@@ -980,27 +1398,44 @@
       resList.appendChild(row);
     });
 
-    // Skills
-    const skList = $('skills-list');
-    skList.innerHTML = '';
-    (s.skills || []).forEach((sk) => {
-      const item = document.createElement('div');
-      item.className = 'skill-row';
-      const mark = sk.expertise ? '◆ ' : sk.proficient ? '● ' : '';
-      item.innerHTML = `<span>${mark}${esc(sk.label)}</span><span class="skill-mod">${esc(sk.mod || '—')}</span>`;
-      skList.appendChild(item);
-    });
+    // Skills (searchable & filterable)
+    renderSkillsList();
+
+    // Currency strip
+    const curGrid = $('currency-grid');
+    if (curGrid) {
+      curGrid.innerHTML = '';
+      const cur = s.currency || {};
+      [
+        { key: 'pp', label: 'PP', field: 'Platinum Pieces' },
+        { key: 'gp', label: 'GP', field: 'Gold Pieces' },
+        { key: 'ep', label: 'EP', field: 'Electrum Pieces' },
+        { key: 'sp', label: 'SP', field: 'Silver Pieces' },
+        { key: 'cp', label: 'CP', field: 'Copper Pieces' },
+      ].forEach(({ key, label, field }) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'currency-pill';
+        btn.setAttribute('aria-label', `Edit ${field} (${cur[key] || '0'})`);
+        btn.innerHTML = `<span class="vital-label">${label}</span><span class="currency-val">${esc(cur[key] || '0')}</span>`;
+        btn.addEventListener('click', () => openFieldEditorByName(field));
+        curGrid.appendChild(btn);
+      });
+    }
 
     // Notes
     const notesList = $('notes-list');
     notesList.innerHTML = '';
-    (s.notes || []).forEach((n) => {
-      if (!n.value) return;
+    const notes = (s.notes || []).filter((n) => n && n.value);
+    notes.forEach((n) => {
       const block = document.createElement('div');
       block.className = 'note-item';
       block.innerHTML = `<div class="vital-label">${esc(n.label)}</div><pre>${esc(n.value)}</pre>`;
       notesList.appendChild(block);
     });
+    if (notes.length === 0) {
+      notesList.innerHTML = '<div class="muted small-text">No notes recorded on this sheet yet.</div>';
+    }
     safeRenderCombat();
   }
 
@@ -1015,21 +1450,7 @@
     return appState.stepChain;
   }
 
-  // HP Quick Steppers & Quick Actions
-  document.querySelectorAll('[data-hp-delta]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const delta = parseInt(btn.dataset.hpDelta, 10);
-      const target = currentSessionRef();
-      if (!target) return;
-      enqueueStep(target, (ref) => adjustField({
-        field: 'HP Current',
-        delta,
-        min: 0,
-        maxField: 'HP Max',
-        blankDefaultFromField: 'HP Max',
-      }, ref));
-    });
-  });
+  // HP Quick Actions
   $('btn-hp-full').addEventListener('click', () => {
     const target = currentSessionRef();
     if (!target) return;
@@ -1040,6 +1461,86 @@
   });
   $('btn-hp-edit').addEventListener('click', () => openFieldEditorByName('HP Current'));
   $('btn-hp-temp').addEventListener('click', () => openFieldEditorByName('HP Temp'));
+  function applyCustomHp(sign) {
+    const inp = $('hp-custom-amount');
+    if (inp && inp.validity && inp.validity.badInput) return;
+    const txt = inp ? String(inp.value || '').trim() : '';
+    let raw = 1;
+    if (txt !== '') {
+      if (!/^\d+$/.test(txt)) return;
+      raw = parseInt(txt, 10);
+      if (Number.isNaN(raw) || raw < 1 || raw > 999) return;
+    }
+    if (inp) inp.value = '';
+    const target = currentSessionRef();
+    if (!target) return;
+    enqueueStep(target, (ref) => adjustField({
+      field: 'HP Current',
+      delta: sign * raw,
+      min: 0,
+      maxField: 'HP Max',
+      blankDefaultFromField: 'HP Max',
+    }, ref));
+  }
+  if ($('btn-hp-dmg')) $('btn-hp-dmg').addEventListener('click', () => applyCustomHp(-1));
+  if ($('btn-hp-heal')) $('btn-hp-heal').addEventListener('click', () => applyCustomHp(1));
+  if ($('btn-inspiration')) {
+    $('btn-inspiration').addEventListener('click', () => {
+      const target = currentSessionRef();
+      if (!target) return;
+      enqueueStep(target, (ref) => activateField('Inspiration', 0, false, false, ref));
+    });
+  }
+  if ($('btn-roll-init')) {
+    $('btn-roll-init').addEventListener('click', () => rollD20Check('Initiative', appState.sheet?.vitals?.init));
+  }
+  const playSubTabs = Array.from(document.querySelectorAll('[data-play-sub]'));
+  playSubTabs.forEach((btn, idx) => {
+    btn.addEventListener('click', () => switchPlaySubTab(btn.dataset.playSub));
+    btn.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+      ev.preventDefault();
+      const next = playSubTabs[(idx + (ev.key === 'ArrowRight' ? 1 : -1) + playSubTabs.length) % playSubTabs.length];
+      if (next) {
+        switchPlaySubTab(next.dataset.playSub);
+        next.focus();
+      }
+    });
+  });
+  document.querySelectorAll('[data-skill-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      appState.skillFilter = btn.dataset.skillFilter === 'prof' ? 'prof' : 'all';
+      document.querySelectorAll('[data-skill-filter]').forEach((b) => {
+        const isActive = b.dataset.skillFilter === appState.skillFilter;
+        b.classList.toggle('active', isActive);
+        b.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      });
+      renderSkillsList();
+    });
+  });
+  if ($('skill-search')) {
+    $('skill-search').addEventListener('input', () => {
+      appState.skillSearch = $('skill-search').value || '';
+      renderSkillsList();
+    });
+  }
+  if ($('roll-toast-adv')) {
+    $('roll-toast-adv').addEventListener('click', () => {
+      if (appState.lastRollSpec) {
+        rollD20Check(appState.lastRollSpec.label, appState.lastRollSpec.modStr, 'adv', appState.lastRollSpec.extraDamage);
+      }
+    });
+  }
+  if ($('roll-toast-dis')) {
+    $('roll-toast-dis').addEventListener('click', () => {
+      if (appState.lastRollSpec) {
+        rollD20Check(appState.lastRollSpec.label, appState.lastRollSpec.modStr, 'dis', appState.lastRollSpec.extraDamage);
+      }
+    });
+  }
+  if ($('roll-toast-close')) {
+    $('roll-toast-close').addEventListener('click', dismissRollToast);
+  }
   $('btn-classes').addEventListener('click', () => invokeMenu('ClassesButton'));
   $('btn-short-rest').addEventListener('click', () => runCommand('short_rest'));
   $('btn-long-rest').addEventListener('click', () => runCommand('long_rest'));
