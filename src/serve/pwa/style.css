@@ -46,7 +46,6 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
-  --topbar-h: calc(56px + var(--safe-top));
   --tabbar-clearance: calc(92px + var(--safe-bottom));
 }
 
@@ -275,7 +274,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   gap: 6px;
   transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 120ms ease, background-color 140ms ease;
 }
-.btn:active, .pill-btn:active, .icon-btn:active {
+.btn:not(:disabled):active, .pill-btn:not(:disabled):active, .icon-btn:not(:disabled):active {
   opacity: 0.76;
   transform: scale(0.97);
 }
@@ -586,7 +585,7 @@ textarea { min-height: 110px; resize: vertical; }
   gap: 6px;
   flex-wrap: wrap;
   padding: 7px 10px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius);
   background: var(--glass-bg-elevated);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
@@ -911,8 +910,10 @@ textarea { min-height: 110px; resize: vertical; }
   gap: 8px;
   min-width: 0;
 }
-.ac-align-center { text-align: center; align-self: center; }
-.ac-align-right { text-align: right; align-self: flex-end; }
+.ac-align-center { text-align: center; }
+.ac-align-right { text-align: right; }
+.ac-col > .ac-align-center { align-self: center; }
+.ac-col > .ac-align-right { align-self: flex-end; }
 .ac-static { font-size: 14px; white-space: pre-wrap; line-height: 1.35; }
 .ac-static.ac-row-slot {
   min-height: 36px;
@@ -965,14 +966,14 @@ textarea { min-height: 110px; resize: vertical; }
   min-height: 36px;
 }
 .ac-spin input {
-  width: 42px;
+  width: 44px;
   min-height: 34px;
   padding: 4px 2px;
   border: none;
   border-radius: 0;
   background: transparent;
   text-align: center;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -993,7 +994,8 @@ textarea { min-height: 110px; resize: vertical; }
 }
 .ac-spin .ac-spin-btn:first-child { border-right: 0.5px solid var(--separator); }
 .ac-spin .ac-spin-btn:last-child { border-left: 0.5px solid var(--separator); }
-.ac-spin .ac-spin-btn:active { background: var(--surface-3); }
+.ac-spin .ac-spin-btn:not(:disabled):active { background: var(--surface-3); }
+.ac-spin .ac-spin-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
 .ac-compact-input {
   width: 52px !important;
@@ -1005,7 +1007,7 @@ textarea { min-height: 110px; resize: vertical; }
 .ac-popup {
   min-height: 36px !important;
   padding: 6px 10px !important;
-  font-size: 14px !important;
+  font-size: 16px !important;
 }
 .ac-listbox {
   border: 0.5px solid var(--border);
@@ -1299,7 +1301,7 @@ textarea { min-height: 110px; resize: vertical; }
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   border-left: 0.5px solid var(--glass-border);
-  padding: calc(14px + var(--safe-top)) 16px calc(16px + var(--safe-bottom));
+  padding: calc(14px + var(--safe-top)) calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom)) 16px;
   overflow-y: auto;
   box-shadow: -10px 0 32px rgba(0, 0, 0, 0.4);
 }
@@ -1327,7 +1329,7 @@ a.btn { text-decoration: none; }
    iPad / Tablet Responsive Refinement (Mobile First -> Tablet Second)
    ========================================================================== */
 @media (min-width: 700px) {
-  .main-scroll { padding: 18px 24px var(--tabbar-clearance); }
+  .main-scroll { padding: 18px calc(24px + var(--safe-right)) var(--tabbar-clearance) calc(24px + var(--safe-left)); }
   .welcome { padding: 32px; }
   .welcome-art { display: block; }
   .welcome .btn { flex: 0 1 auto; }
@@ -1342,7 +1344,7 @@ a.btn { text-decoration: none; }
   .collection .stack-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
 
   /* iPad centered modal sheet */
-  .modal-backdrop { align-items: center; padding: 20px; }
+  .modal-backdrop { align-items: center; padding: calc(20px + var(--safe-top)) calc(20px + var(--safe-right)) calc(20px + var(--safe-bottom)) calc(20px + var(--safe-left)); }
   .modal-sheet {
     border-radius: 26px;
     border: 0.5px solid var(--glass-border);

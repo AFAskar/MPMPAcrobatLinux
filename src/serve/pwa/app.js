@@ -1482,26 +1482,31 @@
 
   function normalizeDisplayText(text, unescapeAmp = false) {
     if (typeof text !== 'string' || !text) return '';
-    // Normalize Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) used
-    // by MPMB alerts/dialogs for fake bold/italic into clean SF Pro text.
-    let out = text.replace(/[\u{1D400}-\u{1D7FF}]/gu, (ch) => {
-      const cp = ch.codePointAt(0);
-      const ranges = [
-        [0x1d400, 26, 65], [0x1d41a, 26, 97], // Bold A-Z, a-z
-        [0x1d434, 26, 65], [0x1d44e, 26, 97], // Italic A-Z, a-z
-        [0x1d468, 26, 65], [0x1d482, 26, 97], // Bold Italic A-Z, a-z
-        [0x1d5a0, 26, 65], [0x1d5ba, 26, 97], // Sans A-Z, a-z
-        [0x1d5d4, 26, 65], [0x1d5ee, 26, 97], // Sans Bold A-Z, a-z
-        [0x1d608, 26, 65], [0x1d622, 26, 97], // Sans Italic A-Z, a-z
-        [0x1d63c, 26, 65], [0x1d656, 26, 97], // Sans Bold Italic A-Z, a-z
-        [0x1d670, 26, 65], [0x1d68a, 26, 97], // Monospace A-Z, a-z
-        [0x1d7ce, 10, 48], [0x1d7d8, 10, 48], [0x1d7e2, 10, 48], [0x1d7ec, 10, 48], [0x1d7f6, 10, 48], // Digits
-      ];
-      for (const [start, len, base] of ranges) {
-        if (cp >= start && cp < start + len) return String.fromCharCode(base + (cp - start));
-      }
-      return ch;
-    });
+    // Normalize Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) and
+    // Planck italic h (U+210E) used by MPMB alerts/dialogs into clean SF Pro text,
+    // strip zero-width sort markers, and normalize en/em/narrow spaces.
+    let out = text
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/[\u2000-\u200A\u202F\u205F]/g, ' ')
+      .replace(/\u210E/g, 'h')
+      .replace(/[\u{1D400}-\u{1D7FF}]/gu, (ch) => {
+        const cp = ch.codePointAt(0);
+        const ranges = [
+          [0x1d400, 26, 65], [0x1d41a, 26, 97], // Bold A-Z, a-z
+          [0x1d434, 26, 65], [0x1d44e, 26, 97], // Italic A-Z, a-z
+          [0x1d468, 26, 65], [0x1d482, 26, 97], // Bold Italic A-Z, a-z
+          [0x1d5a0, 26, 65], [0x1d5ba, 26, 97], // Sans A-Z, a-z
+          [0x1d5d4, 26, 65], [0x1d5ee, 26, 97], // Sans Bold A-Z, a-z
+          [0x1d608, 26, 65], [0x1d622, 26, 97], // Sans Italic A-Z, a-z
+          [0x1d63c, 26, 65], [0x1d656, 26, 97], // Sans Bold Italic A-Z, a-z
+          [0x1d670, 26, 65], [0x1d68a, 26, 97], // Monospace A-Z, a-z
+          [0x1d7ce, 10, 48], [0x1d7d8, 10, 48], [0x1d7e2, 10, 48], [0x1d7ec, 10, 48], [0x1d7f6, 10, 48], // Digits
+        ];
+        for (const [start, len, base] of ranges) {
+          if (cp >= start && cp < start + len) return String.fromCharCode(base + (cp - start));
+        }
+        return ch;
+      });
     if (unescapeAmp && out.includes('&&')) out = out.replace(/&&/g, '&');
     return out;
   }
@@ -1509,8 +1514,9 @@
   function optionLeaves(obj, prefix = [], out = []) {
     if (!obj || typeof obj !== 'object') return out;
     const entries = Object.entries(obj).sort(([ka, va], [kb, vb]) => {
-      const d = optionMinOrder(va) - optionMinOrder(vb);
-      return d !== 0 ? d : ka.localeCompare(kb);
+      const oa = optionMinOrder(va);
+      const ob = optionMinOrder(vb);
+      return oa !== ob ? (oa < ob ? -1 : 1) : ka.localeCompare(kb);
     });
     for (const [k, v] of entries) {
       const next = prefix.concat([k]);
@@ -1723,12 +1729,29 @@
     const red = req.red || {};
     const hoistedActions = [];
 
+    function hasNestedCluster(node) {
+      if (!node || typeof node !== 'object') return false;
+      if (node.type === 'cluster') return true;
+      return Array.isArray(node.elements) && node.elements.some(hasNestedCluster);
+    }
+
     function renderNode(el, parentDisabled = false, parentAlign = null) {
       if (!el) return null;
       const id = el.item_id || '';
       const kind = el.type || 'view';
       if (visible[id] === false || (typeof el.height === 'number' && el.height < 0)) {
-        if (visible[id] === false && !Array.isArray(el.elements) && typeof el.height === 'number' && el.height >= 18) {
+        const isSingleRowLeaf =
+          !Array.isArray(el.elements) &&
+          typeof el.height === 'number' &&
+          el.height >= 18 &&
+          el.height <= 80 &&
+          (kind === 'static_text' ||
+            kind === 'popup' ||
+            kind === 'button' ||
+            kind === 'check_box' ||
+            kind === 'radio' ||
+            (kind === 'edit_text' && !el.multiline && !(Number(el.char_height) > 1)));
+        if (visible[id] === false && isSingleRowLeaf) {
           const slot = document.createElement('div');
           slot.className = 'ac-hidden-slot';
           return slot;
@@ -1751,7 +1774,7 @@
         const isMultiColumnTable =
           isRow &&
           el.elements.length >= 2 &&
-          !el.elements.some((c) => c && c.type === 'cluster') &&
+          !el.elements.some(hasNestedCluster) &&
           el.elements.filter((c) => c && Array.isArray(c.elements)).length >= 2;
         const layoutClass = isMultiColumnTable ? 'ac-row-scroll' : isRow ? 'ac-row' : 'ac-col';
 
@@ -1798,15 +1821,20 @@
             : ' ac-row-slot'
           : '';
       const headingClass = el.font === 'heading' ? ' ac-heading' : '';
-      const textClass = `ac-static${headingClass}${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}${alignClass}${slotClass}`;
+      const labelTextClass = `ac-static${headingClass}${el.bold ? ' ac-bold' : ''}${red[id] ? ' ac-red' : ''}`;
+      const textClass = `${labelTextClass}${alignClass}${slotClass}`;
 
       if (kind === 'static_text') {
         const div = document.createElement('div');
         div.className = textClass;
         const txt = (typeof rawVal === 'string' && rawVal.length > 0) ? rawVal : (el.name || '');
         div.textContent = normalizeDisplayText(txt, true);
-        if (el.wrap_name && typeof el.char_width === 'number' && el.char_width > 0) {
-          div.style.maxWidth = `${Math.max(56, Math.round(el.char_width * 8.5))}px`;
+        if (el.wrap_name) {
+          if (typeof el.char_width === 'number' && el.char_width > 0) {
+            div.style.maxWidth = `${Math.max(56, Math.round(el.char_width * 8.5))}px`;
+          } else if (typeof el.width === 'number' && el.width > 0) {
+            div.style.maxWidth = `${Math.max(120, Math.min(640, Math.round(el.width)))}px`;
+          }
         }
         return div;
       }
@@ -1832,7 +1860,7 @@
       }
       if (kind === 'check_box') {
         const lbl = document.createElement('label');
-        lbl.className = 'ac-check';
+        lbl.className = `ac-check${alignClass}`;
         const inp = document.createElement('input');
         inp.type = 'checkbox';
         inp.checked = !!rawVal;
@@ -1843,14 +1871,14 @@
         });
         lbl.appendChild(inp);
         const span = document.createElement('span');
-        span.className = textClass;
-        span.textContent = el.name || id;
+        span.className = labelTextClass;
+        span.textContent = normalizeDisplayText(el.name || id, true);
         lbl.appendChild(span);
         return lbl;
       }
       if (kind === 'radio') {
         const lbl = document.createElement('label');
-        lbl.className = 'ac-check';
+        lbl.className = `ac-check${alignClass}`;
         const inp = document.createElement('input');
         inp.type = 'radio';
         inp.name = el.group_id || 'radio';
@@ -1862,8 +1890,8 @@
         });
         lbl.appendChild(inp);
         const span = document.createElement('span');
-        span.className = textClass;
-        span.textContent = el.name || id;
+        span.className = labelTextClass;
+        span.textContent = normalizeDisplayText(el.name || id, true);
         lbl.appendChild(span);
         return lbl;
       }
@@ -1889,7 +1917,7 @@
           leaves.forEach((l, idx) => {
             const opt = document.createElement('option');
             opt.value = String(idx);
-            opt.textContent = l.path.join(' › ');
+            opt.textContent = normalizeDisplayText(l.path.join(' › '));
             if (l.value > 0) opt.selected = true;
             sel.appendChild(opt);
           });
@@ -1916,7 +1944,7 @@
             item.type = 'button';
             item.className = `ac-list-opt${l.value > 0 ? ' selected' : ''}`;
             item.disabled = disabled;
-            item.textContent = l.path.join(' › ');
+            item.textContent = normalizeDisplayText(l.path.join(' › '));
             item.addEventListener('click', (ev) => {
               const copy = JSON.parse(JSON.stringify(appState.modalValues[id]));
               selectOption(copy, l.path, ev.ctrlKey || ev.metaKey);
