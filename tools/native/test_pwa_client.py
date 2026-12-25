@@ -208,23 +208,35 @@ PWA_HARNESS = textwrap.dedent(
         }
       }
       appState.git = initialGit;
-      element('btn-zoom-out').listeners.click();
-      assert.equal(element('btn-zoom-out').disabled, true);
-      for (let i = 0; i < 7; i++) element('btn-zoom-in').listeners.click();
-      assert.equal(element('btn-zoom-in').disabled, true);
-      assert.match(element('zoom-label').ariaLabel, /250%$/);
-      element('pdf-viewport').scrollLeft = 80;
+      // Mobile sheet gesture controls: pinch-to-zoom, tap zoom-label to fit width, swipe to turn pages.
+      appState.sheet = { open: true, pageCount: 4, path: 'Gesture.pdf', revision: 1 };
+      const vp = element('pdf-viewport');
+      vp.listeners.touchstart({ touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }] });
+      vp.listeners.touchmove({ touches: [{ clientX: 50, clientY: 200 }, { clientX: 250, clientY: 200 }], preventDefault() {} });
+      vp.listeners.touchend({ touches: [] });
+      assert.equal(element('pdf-stage').style.width, '200%');
+      assert.match(element('zoom-label').ariaLabel, /200%$/);
+      assert.equal(element('zoom-label').classList.contains('is-zoomed'), true);
+      vp.scrollLeft = 80;
       element('zoom-label').listeners.click();
       assert.equal(element('pdf-stage').style.width, '100%');
       assert.match(element('zoom-label').ariaLabel, /100%$/);
-      assert.equal(element('pdf-viewport').scrollLeft, 0);
-      assert.equal(element('btn-zoom-in').disabled, false);
-      element('pdf-viewport').scrollTop = 210;
+      assert.equal(element('zoom-label').classList.contains('is-zoomed'), false);
+      assert.equal(vp.scrollLeft, 0);
+      // Horizontal swipe right turns to previous page and resets scrollTop.
+      vp.scrollTop = 210;
       appState.page = 2;
-      element('btn-prev-page').listeners.click();
+      vp.listeners.touchstart({ touches: [{ clientX: 60, clientY: 300 }] });
+      vp.listeners.touchmove({ touches: [{ clientX: 160, clientY: 305 }], preventDefault() {} });
+      vp.listeners.touchend({ touches: [] });
       assert.equal(appState.page, 1);
-      assert.equal(element('pdf-viewport').scrollTop, 0);
+      assert.equal(vp.scrollTop, 0);
+      // Page-select jump works too.
+      element('page-select').value = '3';
+      element('page-select').listeners.change();
+      assert.equal(appState.page, 3);
       appState.page = 0;
+      appState.sheet = null;
       const alpha1 = {
         open: true,
         path: 'Alpha.pdf',
@@ -553,6 +565,118 @@ PWA_HARNESS = textwrap.dedent(
       assert.strictEqual(submittedPopupPayloads[1].values.ab7[rawNewKey], true);
       assert.equal(Object.prototype.hasOwnProperty.call(submittedPopupPayloads[1].values.ab7, 'NEW honor'), false);
       closeAcrobatModal('int-78-popup', 'srv-3');
+      assert.equal(appState.activeInteraction, null);
+
+      // Mobile-native Source Selection dual-listbox dialog:
+      // 1) 1-tap Exclude advances interaction IDs (IncL -> BTL1) with raw key intact,
+      // 2) WS interaction_cleared mid-flight preserves dialogUi (sourceTab, search, scrollTop),
+      // 3) Step 1 failure aborts Step 2, and
+      // 4) Spell List Generation dialog preserves BTNU/BTND reorder buttons and extra checkboxes.
+      const rawSrcKey = '\u200BPrimary Sources';
+      const makeSrcDialog = (id) => ({
+        id,
+        serverInstanceId: 'srv-3',
+        operationId: 'op-src',
+        kind: 'dialog',
+        request: {
+          description: {
+            name: 'SOURCE SELECTION DIALOG',
+            elements: [
+              { type: 'hier_list_box', item_id: 'IncL' },
+              { type: 'hier_list_box', item_id: 'ExcL' },
+              { type: 'button', item_id: 'BTL1', name: '< Exclude' },
+              { type: 'button', item_id: 'BTR1', name: 'Include >' },
+              { type: 'button', item_id: 'bMor', name: 'Get more' },
+              { type: 'ok_cancel', ok_name: 'Apply' },
+            ],
+          },
+          values: {
+            IncL: { [rawSrcKey]: { "Player's Handbook (PHB'24)": -1 } },
+            ExcL: {},
+          },
+        },
+      });
+      const sourceEvents = [];
+      let failStep1 = false;
+      let srcStep = 1;
+      fetchHandler = async (path, opts) => {
+        if (path.startsWith('/api/session/interaction/int-78-src-')) {
+          sourceEvents.push({ path, body: JSON.parse(opts.body) });
+          if (failStep1) {
+            throw Object.assign(new Error('gateway error'), { status: 502 });
+          }
+          // Simulate server broadcasting WS interaction_cleared before HTTP 202 arrives.
+          const curId = path.split('/').pop();
+          wsNew.onmessage({ data: JSON.stringify({ type: 'interaction_cleared', id: curId, serverInstanceId: 'srv-3' }) });
+          srcStep += 1;
+          return jsonResp({ status: 'interaction_required', interaction: makeSrcDialog(`int-78-src-${srcStep}`) }, 202);
+        }
+        throw new Error('Unexpected dual-list test fetch ' + path);
+      };
+      assert.equal(openAcrobatInteraction(makeSrcDialog('int-78-src-1')), true);
+      appState.dialogUi.search = 'PHB';
+      element('am-body').scrollTop = 140;
+      const findByClass = (node, cls) => {
+        if (!node || typeof node !== 'object') return null;
+        if (String(node.className || '').split(/\s+/).includes(cls)) return node;
+        for (const c of node.children || []) {
+          const hit = findByClass(c, cls);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const exclPill = findByClass(element('am-body'), 'ac-dual-pill');
+      assert.ok(exclPill, 'expected 1-tap Exclude pill button in mobile dual-list dialog');
+      exclPill.listeners.click({ stopPropagation() {} });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(sourceEvents.length, 2);
+      assert.equal(sourceEvents[0].body.event, 'IncL');
+      assert.strictEqual(sourceEvents[0].body.values.IncL[rawSrcKey]["Player's Handbook (PHB'24)"], 1);
+      assert.equal(sourceEvents[1].body.event, 'BTL1');
+      assert.equal(appState.dialogUi.search, 'PHB', 'WS interaction_cleared mid-flight must preserve search');
+      assert.equal(element('am-body').scrollTop, 140, 'WS interaction_cleared mid-flight must preserve scrollTop');
+
+      // Step 1 error must abort Step 2.
+      failStep1 = true;
+      const exclPill2 = findByClass(element('am-body'), 'ac-dual-pill');
+      exclPill2.listeners.click({ stopPropagation() {} });
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      assert.equal(sourceEvents.length, 3, 'Step 1 failure must not trigger Step 2 BTL1');
+      closeAcrobatModal('int-78-src-3', 'srv-3');
+      assert.equal(appState.activeInteraction, null);
+
+      // Spell List Generation dialog (ExcL + IncL + BTNU/BTND + checkboxes) must keep reorder buttons and options.
+      const dialogSpells = {
+        id: 'int-78-spells',
+        serverInstanceId: 'srv-3',
+        kind: 'dialog',
+        request: {
+          description: {
+            name: 'SPELL LIST GENERATION DIALOG',
+            elements: [
+              { type: 'list_box', item_id: 'IncL' },
+              { type: 'list_box', item_id: 'ExcL' },
+              { type: 'button', item_id: 'BTL1', name: '<' },
+              { type: 'button', item_id: 'BTR1', name: '>' },
+              { type: 'button', item_id: 'BTNU', name: 'Up' },
+              { type: 'button', item_id: 'BTND', name: 'Down' },
+              { type: 'check_box', item_id: 'Amnd', name: 'Amend existing spell sheets' },
+              { type: 'ok_cancel', ok_name: 'Generate' },
+            ],
+          },
+          values: {
+            IncL: { Wizard: -1 },
+            ExcL: {},
+            Amnd: true,
+          },
+        },
+      };
+      assert.equal(openAcrobatInteraction(dialogSpells), true);
+      assert.ok(findByClass(element('am-body'), 'ac-dual-icon-btn'), 'expected BTNU/BTND reorder buttons');
+      assert.ok(findByClass(element('am-body'), 'ac-switch'), 'expected Spell Sheet checkbox rendered as switch');
+      closeAcrobatModal('int-78-spells', 'srv-3');
       assert.equal(appState.activeInteraction, null);
 
       // New server generation (srv-4) can cleanly reuse id 'int-77' without false collision,
@@ -2827,7 +2951,7 @@ PWA_HARNESS = textwrap.dedent(
       const mpCreate = createCharacterFromTemplate('templates/MPMB-2024-Blank.pdf', 'MultiPage');
       await flushMicrotasks();
       assert.equal(element('page-label').textContent, '3 / 5');
-      assert.equal(element('btn-prev-page').disabled, false);
+      assert.equal(element('page-select').value, '2');
       ws17d.onmessage({
         data: JSON.stringify({
           type: 'interaction_requested',
@@ -2839,7 +2963,7 @@ PWA_HARNESS = textwrap.dedent(
       assert.equal(element('tab-sheet').classList.contains('active'), true);
       assert.equal(appState.page, 2);
       assert.equal(element('page-label').textContent, '3 / 5');
-      assert.equal(element('btn-prev-page').disabled, false);
+      assert.equal(element('page-select').value, '2');
       closeAcrobatModal('srv-17d-mp-p', 'srv-17d-cancel');
 
       // 35: Tab / Shift+Tab stays trapped inside New Character modal and preserves opener focus restoration.

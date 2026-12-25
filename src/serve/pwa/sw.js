@@ -1,4 +1,4 @@
-const CACHE_SHELL = 'mpmb-pwa-shell-v7';
+const CACHE_SHELL = 'mpmb-pwa-shell-v8';
 const CACHE_API_PREFIX = 'mpmb-pwa-api-v5-';
 const MAX_CACHED_PAGE_ENTRIES = 30;
 const SHELL_ASSETS = ['/', '/style.css', '/app.js', '/combat.js', '/manifest.webmanifest', '/icon.svg'];

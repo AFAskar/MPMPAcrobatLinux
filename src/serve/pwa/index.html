@@ -298,20 +298,17 @@
         <button class="btn accent" type="button" data-open-library>Open library</button>
       </div>
       <div class="sheet-toolbar">
-        <div class="seg-group">
-          <button class="btn small" id="btn-prev-page" aria-label="Previous page" type="button">◀</button>
+        <label class="sheet-page-pill" title="Swipe left/right to turn pages, or tap to jump">
           <span class="page-label" id="page-label">1 / 1</span>
-          <button class="btn small" id="btn-next-page" aria-label="Next page" type="button">▶</button>
-        </div>
-        <div class="seg-group">
-          <button class="btn small" id="btn-zoom-out" aria-label="Zoom out" type="button">−</button>
-          <button type="button" class="btn small zoom-label" id="zoom-label" aria-label="Fit page width" title="Fit page width">100%</button>
-          <button class="btn small" id="btn-zoom-in" aria-label="Zoom in" type="button">+</button>
-        </div>
-        <label class="toggle-chip" title="Simulate Shift+Click for alternate MPMB button actions">
-          <input type="checkbox" id="chk-shift" aria-label="Shift-click mode" />
-          <span>Shift</span>
+          <select id="page-select" class="sheet-page-select" aria-label="Jump to page"></select>
         </label>
+        <div class="sheet-hud-right">
+          <button type="button" class="btn small zoom-label" id="zoom-label" aria-label="Fit page width" title="Tap to fit page width">100%</button>
+          <label class="toggle-chip" title="Simulate Shift+Click for alternate MPMB button actions">
+            <input type="checkbox" id="chk-shift" aria-label="Shift-click mode" />
+            <span>Shift</span>
+          </label>
+        </div>
       </div>
       <div class="pdf-viewport" id="pdf-viewport">
         <div class="pdf-stage" id="pdf-stage">
