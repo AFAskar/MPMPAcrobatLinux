@@ -4467,7 +4467,7 @@ impl Reader {
             visuals.override_text_color = Some(ink);
             visuals.extreme_bg_color = paper_bg;
             visuals.selection.bg_fill = p.widget_selected_stroke.linear_multiply(0.28);
-            visuals.selection.stroke = egui::Stroke::new(1.0, ink);
+            visuals.selection.stroke = egui::Stroke::new(1.0_f32, ink);
             visuals.widgets.inactive.bg_fill = paper_bg;
             visuals.widgets.hovered.bg_fill = paper_bg;
             visuals.widgets.active.bg_fill = paper_bg;
