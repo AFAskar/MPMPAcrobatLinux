@@ -432,6 +432,8 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         sidebar_open: true,
         reveal_editor: false,
         active_field_editor_open: false,
+        active_widget_index: None,
+        active_editor_page: None,
         layout: load_layout_prefs(),
         alt_was_down: false,
         alt_other_key: false,
@@ -446,6 +448,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         page_jump_buf: "1".into(),
         save_modal_open: false,
         save_modal_focus: false,
+        save_modal_close_after: false,
         save_error: None,
         unsaved: false,
         confirm_close: false,
@@ -1023,23 +1026,152 @@ fn browse_save_path(current: &str) -> Option<String> {
         Some(trimmed)
     }
 }
+fn pdf_text_to_editor_text(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn keyword_match_rank(haystack: &str, query: &str) -> Option<u8> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let lower = readable_display_text(haystack).to_ascii_lowercase();
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    for token in &tokens {
+        if !lower.contains(token) {
+            return None;
+        }
+    }
+    if lower == q {
+        return Some(0);
+    }
+    if lower.starts_with(&q) {
+        return Some(1);
+    }
+    let all_word_prefix = tokens.iter().all(|token| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.starts_with(token))
+    });
+    if all_word_prefix {
+        return Some(2);
+    }
+    if lower.contains(&q) {
+        return Some(3);
+    }
+    Some(4)
+}
+
+fn filter_choice_items<'a>(
+    items: &'a [(String, String)],
+    query: &str,
+) -> Vec<(usize, &'a str, &'a str)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(idx, (exp, label))| (idx, exp.as_str(), label.as_str()))
+            .collect();
+    }
+    let mut matched: Vec<(u8, usize, &'a str, &'a str)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (exp, label))| {
+            let label_rank = keyword_match_rank(label, trimmed);
+            let exp_rank = if exp != label {
+                keyword_match_rank(exp, trimmed)
+            } else {
+                None
+            };
+            let rank = match (label_rank, exp_rank) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            Some((rank, idx, exp.as_str(), label.as_str()))
+        })
+        .collect();
+    matched.sort_by_key(|&(rank, idx, _, _)| (rank, idx));
+    matched
+        .into_iter()
+        .map(|(_, idx, exp, label)| (idx, exp, label))
+        .collect()
+}
+
+fn in_place_font_px(text_size_pt: f32, scale: f32, rect_height: f32, multiline: bool) -> f32 {
+    let safe_scale = if scale.is_finite() && scale > 0.05 {
+        scale
+    } else {
+        1.0
+    };
+    if text_size_pt.is_finite() && text_size_pt > 0.5 {
+        (text_size_pt * safe_scale).clamp(9.0, 48.0)
+    } else if multiline {
+        (10.0 * safe_scale).clamp(10.0, 22.0)
+    } else {
+        (rect_height * 0.68).clamp(9.0, 36.0)
+    }
+}
+
+fn in_place_alignment(alignment: &str) -> egui::Align {
+    match alignment {
+        "center" => egui::Align::Center,
+        "right" => egui::Align::RIGHT,
+        _ => egui::Align::LEFT,
+    }
+}
+
 struct SidebarEditor {
     name: String,
     value: String,
     kind: String,
     editable: bool,
     readonly: bool,
+    multiline: bool,
+    text_size: f32,
+    alignment: String,
+    password: bool,
     items: Vec<(String, String)>,
+    choice_search: String,
+    choice_filter_active: bool,
+    choice_highlight: Option<usize>,
     dirty: bool,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum DraftAction {
     Apply,
     Discard,
 }
 
+enum InPlaceAction {
+    CommitText { close: bool },
+    SelectChoice(String),
+}
+
 impl SidebarEditor {
+    #[cfg(test)]
     fn draw_text(&mut self, ui: &mut egui::Ui, reveal: bool) -> Option<DraftAction> {
         // TextEdit stores its cursor and undo stack under the widget ID.
         let response = ui.add(
@@ -1076,24 +1208,39 @@ impl SidebarEditor {
             kind: "text".into(),
             editable: true,
             readonly: false,
+            multiline: false,
+            text_size: 0.0,
+            alignment: "left".into(),
+            password: false,
             items: Vec::new(),
+            choice_search: String::new(),
+            choice_filter_active: false,
+            choice_highlight: None,
             dirty: false,
         }
     }
 
     fn can_edit(&self) -> bool {
-        !self.readonly && self.kind != "button"
+        !self.readonly && matches!(self.kind.as_str(), "text" | "combobox" | "listbox")
+    }
+
+    fn is_choice(&self) -> bool {
+        matches!(self.kind.as_str(), "combobox" | "listbox")
     }
 
     fn refresh(&mut self, rt: &Runtime) -> Result<()> {
         let info = rt.eval(&format!(
-            "(function(){{var f=getField({});if(!f)return null;return {{value:f.valueAsString,type:f.type,editable:!!f.editable,readonly:!!f.readonly,items:(f.items||[]).map(function(it){{return Array.isArray(it)?[String(it[0]),String(it.length>1?it[1]:it[0])]:[String(it),String(it)]}})}}}})()",
+            "(function(){{var f=getField({});if(!f)return null;return {{value:f.valueAsString,type:f.type,editable:!!f.editable,readonly:!!f.readonly,multiline:!!f.multiline,textSize:Number(f.textSize)||0,alignment:String(f.alignment||'left'),password:!!f.password,items:(f.items||[]).map(function(it){{return Array.isArray(it)?[String(it[0]),String(it.length>1?it[1]:it[0])]:[String(it),String(it)]}})}}}})()",
             serde_json::to_string(&self.name)?
         ))?;
-        self.value = info["value"].as_str().unwrap_or("").to_owned();
+        self.value = pdf_text_to_editor_text(info["value"].as_str().unwrap_or(""));
         self.kind = info["type"].as_str().unwrap_or("text").to_owned();
         self.editable = info["editable"].as_bool().unwrap_or(true);
         self.readonly = info["readonly"].as_bool().unwrap_or(false);
+        self.multiline = info["multiline"].as_bool().unwrap_or(false);
+        self.text_size = info["textSize"].as_f64().unwrap_or(0.0) as f32;
+        self.alignment = info["alignment"].as_str().unwrap_or("left").to_owned();
+        self.password = info["password"].as_bool().unwrap_or(false);
         self.items = info["items"]
             .as_array()
             .map(|items| {
@@ -1109,6 +1256,9 @@ impl SidebarEditor {
                     .collect()
             })
             .unwrap_or_default();
+        self.choice_search.clear();
+        self.choice_filter_active = false;
+        self.choice_highlight = None;
         Ok(())
     }
 
@@ -1372,6 +1522,8 @@ struct Reader {
     sidebar_open: bool,
     reveal_editor: bool,
     active_field_editor_open: bool,
+    active_widget_index: Option<usize>,
+    active_editor_page: Option<i32>,
     layout: LayoutPrefs,
     alt_was_down: bool,
     alt_other_key: bool,
@@ -1386,6 +1538,7 @@ struct Reader {
     page_jump_buf: String,
     save_modal_open: bool,
     save_modal_focus: bool,
+    save_modal_close_after: bool,
     save_error: Option<String>,
     unsaved: bool,
     confirm_close: bool,
@@ -1634,7 +1787,7 @@ impl Reader {
         });
     }
 
-    fn commit_editor(&mut self) {
+    fn commit_editor(&mut self) -> bool {
         let field = self.editor.name.clone();
         let val = self.editor.value.clone();
         self.rt.start_action(move |rt| {
@@ -1649,7 +1802,7 @@ impl Reader {
                 mark_unsaved: ok,
                 target_page: None,
             }
-        });
+        })
     }
 
     fn discard_editor(&mut self) -> Result<()> {
@@ -1661,6 +1814,43 @@ impl Reader {
         self.status_is_error = false;
         self.page_textures.clear();
         Ok(())
+    }
+
+    fn start_save_in_place(&mut self, close_after: bool) {
+        let target = self.pdf.path.clone();
+        let draft = self.pending_draft();
+        let pdf = Arc::clone(&self.pdf);
+        if !self.rt.start_action(move |rt| {
+            let mut committed_draft = false;
+            if let Some((field, val)) = draft {
+                if let Err(err) = rt.user_edit(&field, &json!(val)) {
+                    return ActionCompletion::SaveCopy {
+                        target,
+                        result: Err(err),
+                        committed_draft: false,
+                        close_after,
+                        in_place: true,
+                    };
+                }
+                committed_draft = true;
+            }
+            let result = (|| -> Result<()> {
+                rt.ready()?;
+                pdf.save_overwrite(&rt.snapshot()?, &target)
+            })();
+            ActionCompletion::SaveCopy {
+                target,
+                result,
+                committed_draft,
+                close_after,
+                in_place: true,
+            }
+        }) {
+            let msg = "Could not start saving. The document worker is unavailable.".to_owned();
+            self.save_error = Some(msg.clone());
+            self.status = msg;
+            self.status_is_error = true;
+        }
     }
 
     fn start_save_copy(&mut self, close_after: bool) {
@@ -1685,6 +1875,7 @@ impl Reader {
                         result: Err(err),
                         committed_draft: false,
                         close_after,
+                        in_place: false,
                     };
                 }
                 committed_draft = true;
@@ -1699,6 +1890,7 @@ impl Reader {
                 result,
                 committed_draft,
                 close_after,
+                in_place: false,
             }
         }) {
             self.save_error =
@@ -1723,6 +1915,7 @@ impl Reader {
     fn open_save_modal(&mut self) {
         self.ensure_fresh_save_path();
         self.clear_save_error();
+        self.save_modal_close_after = false;
         self.save_modal_open = true;
         self.save_modal_focus = true;
     }
@@ -2097,6 +2290,10 @@ impl Reader {
                 {
                     self.active_field_editor_open = true;
                     self.reveal_editor = true;
+                } else if reveal_canvas_editor {
+                    self.active_field_editor_open = false;
+                    self.active_widget_index = None;
+                    self.active_editor_page = None;
                 }
             }
             ActionCompletion::WorkerStopped => {
@@ -2119,6 +2316,7 @@ impl Reader {
                 result,
                 committed_draft,
                 close_after,
+                in_place,
             } => {
                 if committed_draft {
                     self.editor.dirty = false;
@@ -2134,11 +2332,20 @@ impl Reader {
                         let saved_display = target.to_string_lossy().into_owned();
                         record_recent_file(&target);
                         self.recent_files = load_recent_files();
-                        self.save_path =
-                            next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
-                        self.status = format!("Saved copy to {saved_display}");
+                        if in_place {
+                            let file_name = target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&saved_display);
+                            self.status = format!("Saved {file_name}");
+                        } else {
+                            self.save_path =
+                                next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
+                            self.status = format!("Saved copy to {saved_display}");
+                        }
                         self.status_is_error = false;
                         self.save_modal_open = false;
+                        self.save_modal_close_after = false;
                         if let Some(next_pdf) = self.pending_open_path.take() {
                             self.confirm_close = false;
                             self.switch_to_pdf(ctx, next_pdf);
@@ -2197,7 +2404,7 @@ impl Reader {
         let interactive = slot.reply_tx.is_some();
         let mut reply: Option<Value> = None;
 
-        if interactive && !egui::Popup::is_any_open(ctx) {
+        if interactive && !egui::Popup::is_any_open(ctx) && !slot.dialog.has_active_menu_search() {
             let allow_escape = match slot.dialog.alert_type {
                 None => true,
                 Some(1 | 3) => true,
@@ -2411,6 +2618,8 @@ impl Reader {
         self.page_widgets_cache.clear();
         self.editor = editor;
         self.active_field_editor_open = false;
+        self.active_widget_index = None;
+        self.active_editor_page = None;
         self.reveal_editor = false;
         self.save_modal_open = false;
         self.save_error = None;
@@ -2544,6 +2753,7 @@ impl Reader {
         };
 
         let changed_page = target_page != self.page;
+        self.active_editor_page = Some(target_page);
         let draft = self.pending_draft();
         self.rt.start_action(move |rt| {
             let mut committed_draft = false;
@@ -2636,8 +2846,15 @@ impl Reader {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.browse_and_open_pdf(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::S,
+            )
+        }) {
             self.open_save_modal();
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            self.start_save_in_place(false);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
             self.sidebar_open = !self.sidebar_open;
@@ -2667,17 +2884,26 @@ impl Reader {
         if !self.combat_open && !self.menu_nav.open {
             if self.active_field_editor_open {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+                    self.active_widget_index = None;
                     self.step_editable_field(false, page_count);
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                    self.active_widget_index = None;
                     self.step_editable_field(true, page_count);
-                } else if !self.editor.dirty
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
+                    if self.editor.dirty {
+                        if let Err(error) = self.discard_editor() {
+                            self.result(Err(error));
+                        }
+                    }
                     self.active_field_editor_open = false;
+                    self.active_widget_index = None;
+                    self.active_editor_page = None;
                 }
             } else if !typing
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
             {
+                self.active_widget_index = None;
                 self.step_editable_field(true, page_count);
             }
         }
@@ -2726,6 +2952,7 @@ impl Reader {
             OpenRecentSubmenu,
             OpenRecentFile(PathBuf),
             ClearRecent,
+            Save,
             SaveCopy,
             CloseWindow,
             ToggleSidebar,
@@ -2786,11 +3013,20 @@ impl Reader {
                         action: MenuAction::OpenRecentSubmenu,
                     },
                     MenuEntry {
-                        label: "Save Copy…".into(),
+                        label: "Save".into(),
                         shortcut: "Ctrl+S",
                         checked: None,
                         has_submenu: false,
                         separator_before: true,
+                        hover_path: None,
+                        action: MenuAction::Save,
+                    },
+                    MenuEntry {
+                        label: "Save As…".into(),
+                        shortcut: "Ctrl+Shift+S",
+                        checked: None,
+                        has_submenu: false,
+                        separator_before: false,
                         hover_path: None,
                         action: MenuAction::SaveCopy,
                     },
@@ -3484,6 +3720,10 @@ impl Reader {
                     self.recent_files.clear();
                     hide_menu = true;
                 }
+                MenuAction::Save => {
+                    self.start_save_in_place(false);
+                    hide_menu = true;
+                }
                 MenuAction::SaveCopy => {
                     self.open_save_modal();
                     hide_menu = true;
@@ -3838,7 +4078,11 @@ impl Reader {
                                     .horizontal_align(egui::Align::Center),
                             )
                             .on_hover_text("Type a page number and press Enter");
-                        if page_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if page_edit.lost_focus()
+                            && ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            })
+                        {
                             if let Ok(num) = self.page_jump_buf.trim().parse::<i32>() {
                                 self.go_to_page(num - 1, page_count);
                             }
@@ -3859,11 +4103,20 @@ impl Reader {
                     egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
                     |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
-                            if theme::accent_button(ui, p, "Save copy…")
-                                .on_hover_text("Save character sheet to a new PDF file (Ctrl+S)")
+                            if ui
+                                .button("Save As…")
+                                .on_hover_text(
+                                    "Save character sheet to a new PDF file (Ctrl+Shift+S)",
+                                )
                                 .clicked()
                             {
                                 self.open_save_modal();
+                            }
+                            if theme::accent_button(ui, p, "Save")
+                                .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
+                                .clicked()
+                            {
+                                self.start_save_in_place(false);
                             }
                             if self.unsaved || self.editor.dirty {
                                 theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
@@ -3915,12 +4168,14 @@ impl Reader {
                         }
                         if ui.button("Cancel").clicked() {
                             self.save_modal_open = false;
+                            self.save_modal_close_after = false;
+                            self.pending_open_path = None;
                             self.clear_save_error();
                         }
                     });
                 });
                 if submit && !busy {
-                    self.start_save_copy(false);
+                    self.start_save_copy(self.save_modal_close_after);
                 }
                 if let Some(error) = &self.save_error {
                     ui.add_space(6.0);
@@ -3935,6 +4190,8 @@ impl Reader {
             });
         if modal.should_close() && !self.rt.is_busy() {
             self.save_modal_open = false;
+            self.save_modal_close_after = false;
+            self.pending_open_path = None;
             self.clear_save_error();
         }
     }
@@ -4126,118 +4383,368 @@ impl Reader {
         }
     }
 
-    fn draw_field_editor_bar(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.active_field_editor_open || self.combat_open {
-            return;
+    fn draw_in_place_field_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        p_idx: i32,
+        widget_rect: egui::Rect,
+        scale: f32,
+    ) -> (egui::Rect, Option<egui::Rect>, Option<InPlaceAction>) {
+        let font_px = in_place_font_px(
+            self.editor.text_size,
+            scale,
+            widget_rect.height(),
+            self.editor.multiline,
+        );
+        let edit_rect = if self.editor.multiline {
+            let min_h = (font_px * 2.5).max(36.0);
+            if widget_rect.height() < min_h {
+                egui::Rect::from_min_size(widget_rect.min, egui::vec2(widget_rect.width(), min_h))
+            } else {
+                widget_rect
+            }
+        } else {
+            let min_h = (font_px + 6.0).max(18.0);
+            if widget_rect.height() < min_h {
+                egui::Rect::from_center_size(
+                    widget_rect.center(),
+                    egui::vec2(widget_rect.width(), min_h),
+                )
+            } else {
+                widget_rect
+            }
+        };
+
+        let viewport_clip = ui.clip_rect();
+        if !viewport_clip.intersects(edit_rect) {
+            return (edit_rect, None, None);
         }
-        let bar_frame = egui::Frame::new()
-            .fill(p.panel_bg)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+
+        let paper_bg = egui::Color32::from_rgb(252, 253, 255);
+        let ink = egui::Color32::from_rgb(20, 24, 31);
+        let align = in_place_alignment(&self.editor.alignment);
+        let reveal = std::mem::take(&mut self.reveal_editor);
+        let modal_open = ui.memory(|m| m.top_modal_layer().is_some());
         let busy = !self.rt.is_available();
-        let mut chosen = None;
-        let mut commit_clicked = false;
-        let mut discard_clicked = false;
-        let mut close_clicked = false;
-        egui::TopBottomPanel::bottom("field-editor-bar")
-            .frame(bar_frame)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&self.editor.name).strong());
-                        if self.editor.readonly {
-                            theme::badge(ui, "Read-only", p.warn, p.warn_bg);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Close field editor")
-                                .clicked()
-                            {
-                                close_clicked = true;
-                            }
-                            if self.editor.dirty
-                                && ui
-                                    .button("Discard")
-                                    .on_hover_text("Revert uncommitted draft (Esc)")
-                                    .clicked()
-                            {
-                                discard_clicked = true;
-                            }
-                            if self.editor.can_edit()
-                                && theme::accent_button(ui, p, "Apply")
-                                    .on_hover_text("Commit edit (Ctrl+Enter)")
-                                    .clicked()
-                            {
-                                commit_clicked = true;
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let editable_here = self.editor.can_edit();
-                    let is_choice = matches!(self.editor.kind.as_str(), "combobox" | "listbox");
-                    ui.add_enabled_ui(editable_here, |ui| {
-                        if is_choice && !self.editor.items.is_empty() {
-                            let selected_label = self
-                                .editor
-                                .items
-                                .iter()
-                                .find(|(exp, _)| *exp == self.editor.value)
-                                .map(|(_, label)| label.clone())
-                                .unwrap_or_else(|| self.editor.value.clone());
-                            egui::ComboBox::from_id_salt((
-                                "active-field-choice",
-                                &self.editor.name,
-                            ))
-                            .width(ui.available_width().min(420.0))
-                            .selected_text(readable_display_text(&selected_label).as_ref())
-                            .show_ui(ui, |ui| {
-                                for (exp, label) in &self.editor.items {
-                                    let display = if label.is_empty() {
-                                        std::borrow::Cow::Borrowed("(blank)")
-                                    } else {
-                                        readable_display_text(label)
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            self.editor.value == *exp,
-                                            display.as_ref(),
-                                        )
-                                        .clicked()
-                                    {
-                                        chosen = Some(exp.clone());
-                                    }
+        let is_choice = self.editor.is_choice() && !self.editor.items.is_empty();
+
+        ui.painter().rect(
+            edit_rect,
+            egui::CornerRadius::same(2),
+            paper_bg,
+            egui::Stroke::new(2.0_f32, p.widget_selected_stroke),
+            egui::StrokeKind::Outside,
+        );
+
+        let inner_rect = if edit_rect.width() > 8.0 && edit_rect.height() > 4.0 {
+            edit_rect.shrink2(egui::vec2(3.0, 1.0))
+        } else {
+            edit_rect
+        };
+
+        let mut action: Option<InPlaceAction> = None;
+        let mut dropdown_rect: Option<egui::Rect> = None;
+        let mut nav_down = false;
+        let mut nav_up = false;
+        let mut choice_enter = false;
+        let field_edit_id = ui.make_persistent_id(("field-value", &self.editor.name));
+        let search_id = ui.make_persistent_id(("choice-search", &self.editor.name));
+        let owns_key_focus = ui.ctx().memory(|m| {
+            let f = m.focused();
+            reveal || f.is_none() || f == Some(field_edit_id) || f == Some(search_id)
+        });
+
+        if is_choice && !modal_open && !busy && owns_key_focus {
+            nav_down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+            nav_up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+            choice_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+            ui.shrink_clip_rect(edit_rect);
+            let visuals = ui.visuals_mut();
+            visuals.override_text_color = Some(ink);
+            visuals.extreme_bg_color = paper_bg;
+            visuals.selection.bg_fill = p.widget_selected_stroke.linear_multiply(0.28);
+            visuals.selection.stroke = egui::Stroke::new(1.0, ink);
+            visuals.widgets.inactive.bg_fill = paper_bg;
+            visuals.widgets.hovered.bg_fill = paper_bg;
+            visuals.widgets.active.bg_fill = paper_bg;
+
+            ui.add_enabled_ui(!busy, |ui| {
+                if !is_choice {
+                    if self.editor.multiline {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("in-place-multiline", p_idx, &self.editor.name))
+                            .max_height(inner_rect.height())
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::multiline(&mut self.editor.value)
+                                        .id(field_edit_id)
+                                        .frame(false)
+                                        .font(egui::FontId::proportional(font_px))
+                                        .text_color(ink)
+                                        .horizontal_align(align)
+                                        .desired_width(inner_rect.width())
+                                        .min_size(inner_rect.size()),
+                                );
+                                if reveal {
+                                    response.request_focus();
+                                }
+                                self.editor.dirty |= response.changed();
+                                if !modal_open
+                                    && response.has_focus()
+                                    && ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                    })
+                                {
+                                    action = Some(InPlaceAction::CommitText { close: true });
                                 }
                             });
-                        }
-                        if !is_choice || self.editor.editable || self.editor.items.is_empty() {
-                            let reveal = std::mem::take(&mut self.reveal_editor);
-                            match self.editor.draw_text(ui, reveal && editable_here) {
-                                Some(DraftAction::Apply) => commit_clicked = true,
-                                Some(DraftAction::Discard) => discard_clicked = true,
-                                None => {}
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.editor.value)
+                                    .id(field_edit_id)
+                                    .frame(false)
+                                    .font(egui::FontId::proportional(font_px))
+                                    .text_color(ink)
+                                    .horizontal_align(align)
+                                    .password(self.editor.password)
+                                    .desired_width(inner_rect.width()),
+                            );
+                            if reveal {
+                                response.request_focus();
                             }
+                            self.editor.dirty |= response.changed();
+                            if !modal_open
+                                && response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                action = Some(InPlaceAction::CommitText { close: true });
+                            }
+                        });
+                    }
+                } else if self.editor.editable {
+                    ui.centered_and_justified(|ui| {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.editor.value)
+                                .id(field_edit_id)
+                                .frame(false)
+                                .font(egui::FontId::proportional(font_px))
+                                .text_color(ink)
+                                .horizontal_align(align)
+                                .hint_text("Type to search or enter custom value...")
+                                .desired_width(inner_rect.width()),
+                        );
+                        if reveal {
+                            response.request_focus();
+                        }
+                        if response.changed() {
+                            self.editor.dirty = true;
+                            self.editor.choice_filter_active = true;
+                            self.editor.choice_highlight = Some(0);
+                        }
+                    });
+                } else {
+                    let selected_label = self
+                        .editor
+                        .items
+                        .iter()
+                        .find(|(exp, _)| *exp == self.editor.value)
+                        .map(|(_, label)| label.as_str())
+                        .unwrap_or(self.editor.value.as_str());
+                    let display = readable_display_text(selected_label);
+                    ui.centered_and_justified(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(display.as_ref())
+                                    .font(egui::FontId::proportional(font_px))
+                                    .color(ink),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+            });
+        });
+
+        if is_choice {
+            let screen = ui.ctx().content_rect();
+            let dropdown_w = edit_rect.width().clamp(240.0, 460.0);
+            let est_h = 280.0_f32;
+            let place_above = edit_rect.bottom() + est_h > screen.bottom()
+                && edit_rect.top() - screen.top() > est_h;
+            let dropdown_x = edit_rect
+                .left()
+                .min((screen.right() - dropdown_w - 8.0).max(screen.left() + 8.0));
+            let (pivot, anchor_pos) = if place_above {
+                (
+                    egui::Align2::LEFT_BOTTOM,
+                    egui::pos2(dropdown_x, edit_rect.top() - 4.0),
+                )
+            } else {
+                (
+                    egui::Align2::LEFT_TOP,
+                    egui::pos2(dropdown_x, edit_rect.bottom() + 2.0),
+                )
+            };
+
+            let popup_frame = egui::Frame::new()
+                .fill(p.panel_bg)
+                .stroke(egui::Stroke::new(1.0_f32, p.dialog_stroke))
+                .corner_radius(egui::CornerRadius::same(theme::units::CORNER_RADIUS))
+                .inner_margin(egui::Margin::same(6))
+                .shadow(ui.ctx().style().visuals.popup_shadow);
+
+            let area_resp = egui::Area::new(egui::Id::new((
+                "in-place-choice-dropdown",
+                &self.editor.name,
+            )))
+            .order(egui::Order::Foreground)
+            .pivot(pivot)
+            .fixed_pos(anchor_pos)
+            .show(ui.ctx(), |ui| {
+                popup_frame.show(ui, |ui| {
+                    ui.set_width(dropdown_w);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if !self.editor.editable {
+                            let search_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.editor.choice_search)
+                                    .id(search_id)
+                                    .hint_text("Search options...")
+                                    .desired_width(dropdown_w),
+                            );
+                            if reveal {
+                                search_resp.request_focus();
+                            }
+                            if search_resp.changed() {
+                                self.editor.choice_highlight = Some(0);
+                            }
+                            ui.add_space(4.0);
+                        }
+
+                        let query = if self.editor.editable {
+                            if self.editor.choice_filter_active {
+                                self.editor.value.as_str()
+                            } else {
+                                ""
+                            }
+                        } else {
+                            self.editor.choice_search.as_str()
+                        };
+                        let filtered = filter_choice_items(&self.editor.items, query);
+                        let total = self.editor.items.len();
+
+                        if filtered.is_empty() {
+                            self.editor.choice_highlight = None;
+                        } else if let Some(h) = self.editor.choice_highlight {
+                            if h >= filtered.len() {
+                                self.editor.choice_highlight = Some(filtered.len() - 1);
+                            }
+                        }
+
+                        let mut scroll_to_highlight = false;
+                        if nav_down && !filtered.is_empty() {
+                            let next = match self.editor.choice_highlight {
+                                Some(h) => (h + 1).min(filtered.len() - 1),
+                                None => 0,
+                            };
+                            self.editor.choice_highlight = Some(next);
+                            scroll_to_highlight = true;
+                        } else if nav_up && !filtered.is_empty() {
+                            let prev = match self.editor.choice_highlight {
+                                Some(h) => h.saturating_sub(1),
+                                None => filtered.len() - 1,
+                            };
+                            self.editor.choice_highlight = Some(prev);
+                            scroll_to_highlight = true;
+                        }
+
+                        if choice_enter {
+                            if let Some(h) = self.editor.choice_highlight {
+                                if let Some(&(_, exp, _)) = filtered.get(h) {
+                                    action = Some(InPlaceAction::SelectChoice(exp.to_owned()));
+                                }
+                            } else if !self.editor.editable {
+                                if let Some(&(_, exp, _)) = filtered.first() {
+                                    action = Some(InPlaceAction::SelectChoice(exp.to_owned()));
+                                }
+                            } else {
+                                action = Some(InPlaceAction::CommitText { close: true });
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            let status_text = if filtered.is_empty() {
+                                if self.editor.editable {
+                                    "No matches — Enter to keep custom text".to_owned()
+                                } else {
+                                    "No matching options".to_owned()
+                                }
+                            } else if !query.trim().is_empty() {
+                                format!("{} of {} matches", filtered.len(), total)
+                            } else {
+                                format!("{total} options — type to filter")
+                            };
+                            ui.label(egui::RichText::new(status_text).small().color(p.text_muted));
+                        });
+                        ui.add_space(2.0);
+
+                        if !filtered.is_empty() {
+                            let row_h = 22.0_f32;
+                            egui::ScrollArea::vertical()
+                                .id_salt(("in-place-choice-list", &self.editor.name))
+                                .max_height(220.0)
+                                .auto_shrink([false, true])
+                                .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+                                    if scroll_to_highlight {
+                                        if let Some(h) = self.editor.choice_highlight {
+                                            let stride = row_h + ui.spacing().item_spacing.y;
+                                            let target_y = ui.min_rect().top()
+                                                + (h as f32 - row_range.start as f32) * stride;
+                                            ui.scroll_to_rect(
+                                                egui::Rect::from_min_size(
+                                                    egui::pos2(ui.min_rect().left(), target_y),
+                                                    egui::vec2(dropdown_w - 16.0, row_h),
+                                                ),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    for row_idx in row_range {
+                                        let (_, exp, label) = filtered[row_idx];
+                                        let is_highlighted =
+                                            self.editor.choice_highlight == Some(row_idx);
+                                        let is_current = self.editor.value == exp;
+                                        let display = if label.is_empty() {
+                                            std::borrow::Cow::Borrowed("(blank)")
+                                        } else {
+                                            readable_display_text(label)
+                                        };
+                                        let btn = egui::Button::selectable(
+                                            is_highlighted || is_current,
+                                            display.as_ref(),
+                                        )
+                                        .truncate()
+                                        .min_size(egui::vec2(dropdown_w - 16.0, row_h));
+                                        let row_resp = ui.add(btn);
+                                        if row_resp.clicked() {
+                                            action =
+                                                Some(InPlaceAction::SelectChoice(exp.to_owned()));
+                                        }
+                                    }
+                                });
                         }
                     });
                 });
             });
-        if let Some(exp) = chosen {
-            self.commit_choice(&exp);
+            dropdown_rect = Some(area_resp.response.rect);
         }
-        if commit_clicked {
-            self.commit_editor();
-        }
-        if discard_clicked {
-            if let Err(error) = self.discard_editor() {
-                self.result(Err(error));
-            }
-        }
-        if close_clicked {
-            if self.editor.dirty {
-                self.commit_editor();
-            }
-            self.active_field_editor_open = false;
-        }
+
+        (edit_rect, dropdown_rect, action)
     }
 
     fn draw_combat_panel(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -4449,6 +4956,10 @@ impl Reader {
                 let mut most_visible_page = self.page.clamp(0, page_count - 1);
                 let mut best_overlap: f32 = 0.0;
                 let mut clicked_activation: Option<(String, Value, i32, Value)> = None;
+                let mut clicked_outside_editor = false;
+                let mut active_editor_rect: Option<egui::Rect> = None;
+                let mut active_dropdown_rect: Option<egui::Rect> = None;
+                let mut in_place_action: Option<InPlaceAction> = None;
                 let jumped_this_frame = self.scroll_to_page.is_some();
 
                 egui::ScrollArea::both()
@@ -4606,10 +5117,9 @@ impl Reader {
                                                 },
                                             )
                                             .inner;
-                                        let painter = ui.painter();
-
                                         // Acrobat runtimeHighlightColor tint over editable form fields
                                         if let Some(hl_fill) = runtime_highlight_fill {
+                                            let painter = ui.painter();
                                             for w in widgets.iter() {
                                                 let readonly =
                                                     w["readonly"].as_bool().unwrap_or(false);
@@ -4644,31 +5154,50 @@ impl Reader {
                                             }
                                         }
 
-                                        // Highlight currently selected field on this page (only while actively editing)
-                                        if self.active_field_editor_open {
-                                            for w in widgets.iter() {
-                                                if w["name"].as_str()
-                                                    == Some(self.editor.name.as_str())
+                                        // In-place WYSIWYG field editor over the active widget rect
+                                        let mut page_editor_rect: Option<egui::Rect> = None;
+                                        if self.active_field_editor_open
+                                            && self.editor.can_edit()
+                                            && active_editor_rect.is_none()
+                                            && self.active_editor_page.is_none_or(|ep| ep == p_idx)
+                                        {
+                                            let active_widget = match self.active_widget_index {
+                                                Some(idx) => widgets.iter().find(|w| {
+                                                    w["name"].as_str()
+                                                        == Some(self.editor.name.as_str())
+                                                        && w["index"].as_u64() == Some(idx as u64)
+                                                }),
+                                                None => widgets.iter().find(|w| {
+                                                    w["name"].as_str()
+                                                        == Some(self.editor.name.as_str())
+                                                }),
+                                            };
+                                            if let Some(w) = active_widget {
+                                                if let Some(rect) =
+                                                    w["rect"].as_array().and_then(|r| {
+                                                        pdf_rect_to_screen(
+                                                            r,
+                                                            page_size,
+                                                            response.rect,
+                                                        )
+                                                    })
                                                 {
-                                                    if let Some(rect) =
-                                                        w["rect"].as_array().and_then(|r| {
-                                                            pdf_rect_to_screen(
-                                                                r,
-                                                                page_size,
-                                                                response.rect,
-                                                            )
-                                                        })
-                                                    {
-                                                        painter.rect(
-                                                            rect,
-                                                            egui::CornerRadius::same(2),
-                                                            p.widget_selected_fill,
-                                                            egui::Stroke::new(
-                                                                1.5_f32,
-                                                                p.widget_selected_stroke,
-                                                            ),
-                                                            egui::StrokeKind::Outside,
+                                                    let scale = if page_size.0 > 0.0 {
+                                                        response.rect.width() / page_size.0
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    let (ed_rect, dd_rect, act) = self
+                                                        .draw_in_place_field_editor(
+                                                            ui, p, p_idx, rect, scale,
                                                         );
+                                                    page_editor_rect = Some(ed_rect);
+                                                    active_editor_rect = Some(ed_rect);
+                                                    if dd_rect.is_some() {
+                                                        active_dropdown_rect = dd_rect;
+                                                    }
+                                                    if act.is_some() {
+                                                        in_place_action = act;
                                                     }
                                                 }
                                             }
@@ -4676,8 +5205,12 @@ impl Reader {
 
                                         // Hover readout + subtle highlight
                                         if let Some(hover_pos) = response.hover_pos() {
+                                            let over_active_editor = page_editor_rect
+                                                .is_some_and(|r| r.contains(hover_pos))
+                                                || active_dropdown_rect
+                                                    .is_some_and(|r| r.contains(hover_pos));
                                             let (pw, ph) = page_size;
-                                            if pw > 0.0 && ph > 0.0 {
+                                            if !over_active_editor && pw > 0.0 && ph > 0.0 {
                                                 let x = (hover_pos.x - response.rect.left())
                                                     / response.rect.width()
                                                     * pw;
@@ -4701,7 +5234,7 @@ impl Reader {
                                                             )
                                                         })
                                                     {
-                                                        painter.rect(
+                                                        ui.painter().rect(
                                                             rect,
                                                             egui::CornerRadius::same(2),
                                                             p.widget_hover_fill,
@@ -4727,23 +5260,34 @@ impl Reader {
                                             if let Some((pos, modifiers)) = ctx.input(|input| {
                                                 activation_input(&input.events, response.rect)
                                             }) {
-                                                let (width, height) = page_size;
-                                                let x = (pos.x - response.rect.left())
-                                                    / response.rect.width()
-                                                    * width;
-                                                let y = height
-                                                    - (pos.y - response.rect.top())
-                                                        / response.rect.height()
-                                                        * height;
-                                                if let Some(w) = page_widget_hit(&widgets, x, y) {
-                                                    let target_name =
-                                                        w["name"].as_str().unwrap_or("").to_owned();
-                                                    clicked_activation = Some((
-                                                        target_name,
-                                                        w["index"].clone(),
-                                                        p_idx,
-                                                        modifiers,
-                                                    ));
+                                                let inside_editor = page_editor_rect
+                                                    .is_some_and(|r| r.contains(pos))
+                                                    || active_dropdown_rect
+                                                        .is_some_and(|r| r.contains(pos));
+                                                if !inside_editor {
+                                                    let (width, height) = page_size;
+                                                    let x = (pos.x - response.rect.left())
+                                                        / response.rect.width()
+                                                        * width;
+                                                    let y = height
+                                                        - (pos.y - response.rect.top())
+                                                            / response.rect.height()
+                                                            * height;
+                                                    if let Some(w) = page_widget_hit(&widgets, x, y)
+                                                    {
+                                                        let target_name = w["name"]
+                                                            .as_str()
+                                                            .unwrap_or("")
+                                                            .to_owned();
+                                                        clicked_activation = Some((
+                                                            target_name,
+                                                            w["index"].clone(),
+                                                            p_idx,
+                                                            modifiers,
+                                                        ));
+                                                    } else if self.active_field_editor_open {
+                                                        clicked_outside_editor = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4800,7 +5344,24 @@ impl Reader {
                     }
                 }
 
-                if let Some((target_name, widget_index, clicked_page, modifiers)) =
+                if let Some(action) = in_place_action {
+                    match action {
+                        InPlaceAction::SelectChoice(exp) => {
+                            self.commit_choice(&exp);
+                            self.active_field_editor_open = false;
+                            self.active_widget_index = None;
+                            self.active_editor_page = None;
+                        }
+                        InPlaceAction::CommitText { close } => {
+                            let ok = !self.editor.dirty || self.commit_editor();
+                            if close && ok {
+                                self.active_field_editor_open = false;
+                                self.active_widget_index = None;
+                                self.active_editor_page = None;
+                            }
+                        }
+                    }
+                } else if let Some((target_name, widget_index, clicked_page, modifiers)) =
                     clicked_activation
                 {
                     // Clicking the PDF's "Show extra features" button toggles the floating
@@ -4816,6 +5377,8 @@ impl Reader {
                     self.page = clicked_page;
                     self.last_js_page = clicked_page;
                     self.page_jump_buf = (clicked_page + 1).to_string();
+                    self.active_widget_index = widget_index.as_u64().map(|i| i as usize);
+                    self.active_editor_page = Some(clicked_page);
                     let draft = self.pending_draft();
                     self.rt.start_action(move |rt| {
                         let mut committed_draft = false;
@@ -4850,6 +5413,25 @@ impl Reader {
                             target_page: None,
                         }
                     });
+                } else if self.rt.is_available()
+                    && !self.menu_nav.open
+                    && (clicked_outside_editor
+                        || (self.active_field_editor_open
+                            && !modal_open
+                            && ui.rect_contains_pointer(ui.max_rect())
+                            && ctx.input(|i| {
+                                i.pointer.primary_clicked()
+                                    && i.pointer.interact_pos().is_some_and(|pos| {
+                                        !active_editor_rect.is_some_and(|r| r.contains(pos))
+                                            && !active_dropdown_rect
+                                                .is_some_and(|r| r.contains(pos))
+                                    })
+                            })))
+                    && (!self.editor.dirty || self.commit_editor())
+                {
+                    self.active_field_editor_open = false;
+                    self.active_widget_index = None;
+                    self.active_editor_page = None;
                 }
             });
     }
@@ -5201,27 +5783,21 @@ impl eframe::App for Reader {
                     return;
                 }
                 ui.heading("Save your changes?");
+                let current_name = self
+                    .pdf
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("the current PDF");
                 ui.label(if opening_next {
-                    "The current document has changes. Save a new copy before opening another PDF."
+                    format!("Save changes to {current_name} before opening another PDF?")
                 } else {
-                    "The current document has changes. Save a new copy before closing."
+                    format!("Save changes to {current_name} before closing?")
                 });
-                ui.add_space(6.0);
-                let mut submit = false;
+                ui.add_space(10.0);
+                let mut save_in_place_clicked = false;
+                let mut open_save_as = false;
                 ui.add_enabled_ui(!busy, |ui| {
-                    let had_error = self.save_error.is_some();
-                    submit = save_path_input_row(
-                        ui,
-                        &mut self.save_path,
-                        &mut self.save_error,
-                        &mut self.save_modal_focus,
-                        320.0,
-                    );
-                    if had_error && self.save_error.is_none() && self.status_is_error {
-                        self.status = "Ready".into();
-                        self.status_is_error = false;
-                    }
-                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let primary_label = if busy {
                             "Saving…"
@@ -5231,7 +5807,10 @@ impl eframe::App for Reader {
                             "Save and close"
                         };
                         if theme::accent_button(ui, &palette, primary_label).clicked() {
-                            submit = true;
+                            save_in_place_clicked = true;
+                        }
+                        if ui.button("Save As…").clicked() {
+                            open_save_as = true;
                         }
                         if theme::destructive_button(ui, &palette, "Discard changes").clicked() {
                             if let Some(next_pdf) = self.pending_open_path.take() {
@@ -5248,8 +5827,13 @@ impl eframe::App for Reader {
                         }
                     });
                 });
-                if submit && !busy {
-                    self.start_save_copy(!opening_next);
+                if save_in_place_clicked && !busy {
+                    self.start_save_in_place(!opening_next);
+                }
+                if open_save_as && !busy {
+                    self.confirm_close = false;
+                    self.open_save_modal();
+                    self.save_modal_close_after = !opening_next;
                 }
                 if let Some(error) = &self.save_error {
                     ui.add_space(4.0);
@@ -5337,7 +5921,6 @@ impl eframe::App for Reader {
         self.draw_toolbar(ctx, &palette, page_count);
         self.draw_status_bar(ctx, &palette, page_count);
         self.draw_mpmb_tools_bar(ctx, &palette);
-        self.draw_field_editor_bar(ctx, &palette);
         self.draw_sidebar(ctx, &palette);
         if self.combat_open {
             self.draw_combat_panel(ctx, &palette);
@@ -5437,6 +6020,10 @@ impl Dialog {
             alert_type: data["alert_type"].as_i64(),
             theme_mode,
             theme_applied: false,
+            menu_search: String::new(),
+            menu_search_focused: false,
+            menu_highlight: 0,
+            list_filters: BTreeMap::new(),
         }
     }
 
@@ -5471,6 +6058,11 @@ impl Dialog {
         self.edited_controls.clear();
         *self.result.lock().unwrap() = json!({"result":"cancel"});
     }
+
+    fn has_active_menu_search(&self) -> bool {
+        self.description["name"].as_str() == Some("MPMB menu")
+            && !self.menu_search.trim().is_empty()
+    }
 }
 struct Dialog {
     description: Value,
@@ -5488,6 +6080,88 @@ struct Dialog {
     alert_type: Option<i64>,
     theme_mode: ThemeMode,
     theme_applied: bool,
+    menu_search: String,
+    menu_search_focused: bool,
+    menu_highlight: usize,
+    list_filters: BTreeMap<String, String>,
+}
+
+struct MenuLeafItem {
+    id: String,
+    label: String,
+    breadcrumb: String,
+    enabled: bool,
+}
+
+fn collect_menu_leaf_items(
+    e: &Value,
+    enabled_map: &Value,
+    parent_enabled: bool,
+    path: &mut Vec<String>,
+    out: &mut Vec<MenuLeafItem>,
+) {
+    let id = e["item_id"].as_str().unwrap_or("");
+    let kind = e["type"].as_str().unwrap_or("view");
+    let is_enabled = parent_enabled && (id.is_empty() || enabled_map[id] != false);
+    if kind == "button" && !id.is_empty() {
+        let label = e["name"].as_str().unwrap_or("").to_owned();
+        let breadcrumb = path.join(" › ");
+        out.push(MenuLeafItem {
+            id: id.to_owned(),
+            label,
+            breadcrumb,
+            enabled: is_enabled,
+        });
+        return;
+    }
+    if let Some(children) = e["elements"].as_array() {
+        let pushed = if kind == "cluster" {
+            let name = e["name"].as_str().unwrap_or("").trim();
+            if !name.is_empty() {
+                path.push(name.to_owned());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        for child in children {
+            collect_menu_leaf_items(child, enabled_map, is_enabled, path, out);
+        }
+        if pushed {
+            path.pop();
+        }
+    }
+}
+
+fn filter_menu_leaf_items<'a>(items: &'a [MenuLeafItem], query: &str) -> Vec<&'a MenuLeafItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items.iter().collect();
+    }
+    let mut ranked: Vec<(u8, usize, &'a MenuLeafItem)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let full = if item.breadcrumb.is_empty() {
+                item.label.clone()
+            } else {
+                format!("{} {}", item.breadcrumb, item.label)
+            };
+            let label_rank = keyword_match_rank(&item.label, trimmed);
+            let full_rank = keyword_match_rank(&full, trimmed).map(|r| r.saturating_add(1));
+            let rank = match (label_rank, full_rank) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            Some((rank, idx, item))
+        })
+        .collect();
+    ranked.sort_by_key(|&(rank, idx, _)| (rank, idx));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 fn argb_image(value: &Value) -> Option<ColorImage> {
     let argb = value["argb"].as_str()?;
@@ -5789,9 +6463,141 @@ impl Dialog {
         let body_frame = egui::Frame::new()
             .fill(p.panel_bg)
             .inner_margin(egui::Margin::same(12));
+        let is_popup_menu = description["name"].as_str() == Some("MPMB menu");
+        let menu_leaves = if is_popup_menu {
+            let mut leaves = Vec::new();
+            collect_menu_leaf_items(
+                &description,
+                &self.enabled,
+                true,
+                &mut Vec::new(),
+                &mut leaves,
+            );
+            leaves
+        } else {
+            Vec::new()
+        };
+        let show_menu_search = is_popup_menu && menu_leaves.len() > 8;
+        let mut menu_nav_down = false;
+        let mut menu_nav_up = false;
+        let mut menu_enter = false;
+        if show_menu_search {
+            let search_frame = egui::Frame::new()
+                .fill(p.toolbar_bg)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .stroke(egui::Stroke::new(1.0_f32, p.card_stroke));
+            egui::TopBottomPanel::top(egui::Id::new(("dialog-menu-search", scroll_salt)))
+                .frame(search_frame)
+                .show_inside(ui, |ui| {
+                    if !self.menu_search.trim().is_empty() {
+                        menu_nav_down = ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                        });
+                        menu_nav_up = ui.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                        });
+                        menu_enter = ui
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        {
+                            self.menu_search.clear();
+                            self.menu_highlight = 0;
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.menu_search)
+                                .id_salt(("mpmb-menu-search-input", scroll_salt))
+                                .hint_text(format!(
+                                    "Search {} items by keyword...",
+                                    menu_leaves.len()
+                                ))
+                                .desired_width((ui.available_width() - 28.0).max(160.0)),
+                        );
+                        if !self.menu_search_focused {
+                            resp.request_focus();
+                            self.menu_search_focused = true;
+                        }
+                        if resp.changed() {
+                            self.menu_highlight = 0;
+                        }
+                        if !self.menu_search.is_empty()
+                            && ui.small_button("×").on_hover_text("Clear search").clicked()
+                        {
+                            self.menu_search.clear();
+                            self.menu_highlight = 0;
+                        }
+                    });
+                });
+        }
         egui::CentralPanel::default()
             .frame(body_frame)
             .show_inside(ui, |ui| {
+                if show_menu_search && !self.menu_search.trim().is_empty() {
+                    let filtered = filter_menu_leaf_items(&menu_leaves, &self.menu_search);
+                    if filtered.is_empty() {
+                        self.menu_highlight = 0;
+                        ui.label(egui::RichText::new("No matching items.").color(p.text_muted));
+                    } else {
+                        if self.menu_highlight >= filtered.len() {
+                            self.menu_highlight = filtered.len() - 1;
+                        }
+                        let mut scroll_to_hl = false;
+                        if menu_nav_down {
+                            self.menu_highlight = (self.menu_highlight + 1).min(filtered.len() - 1);
+                            scroll_to_hl = true;
+                        } else if menu_nav_up {
+                            self.menu_highlight = self.menu_highlight.saturating_sub(1);
+                            scroll_to_hl = true;
+                        }
+                        if menu_enter {
+                            if let Some(item) = filtered.get(self.menu_highlight) {
+                                if item.enabled {
+                                    reply = Some(json!({"event": item.id}));
+                                }
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} of {} items",
+                                filtered.len(),
+                                menu_leaves.len()
+                            ))
+                            .small()
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        let avail_w = ui.available_width();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("dialog-menu-filtered", scroll_salt))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (idx, item) in filtered.iter().enumerate() {
+                                    let is_hl = idx == self.menu_highlight;
+                                    let label = readable_display_text(&item.label);
+                                    let crumb = readable_display_text(&item.breadcrumb);
+                                    let text = if crumb.is_empty() {
+                                        label.into_owned()
+                                    } else {
+                                        format!("{label}  —  {crumb}")
+                                    };
+                                    ui.add_enabled_ui(item.enabled, |ui| {
+                                        let resp = ui.add(
+                                            egui::Button::selectable(is_hl, text)
+                                                .min_size(egui::vec2(avail_w - 8.0, 24.0)),
+                                        );
+                                        if scroll_to_hl && is_hl {
+                                            resp.scroll_to_me(None);
+                                        }
+                                        if resp.clicked() {
+                                            reply = Some(json!({"event": item.id}));
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    return;
+                }
                 let wrap_budget = (ui.available_width() - 24.0).clamp(220.0, 680.0);
                 egui::ScrollArea::both()
                     .id_salt(("dialog-body", scroll_salt))
@@ -6127,24 +6933,50 @@ impl Dialog {
                             reply = Some(json!({"event":id}));
                         }
                         if !leaves.is_empty() {
-                            egui::ComboBox::from_id_salt(("popup-edit", id))
+                            let filter_key = format!("popup-edit:{id}");
+                            let show_filter = leaves.len() > 12;
+                            let mut cb = egui::ComboBox::from_id_salt(("popup-edit", id))
                                 .width(24.)
-                                .selected_text("")
-                                .show_ui(ui, |ui| {
-                                    for (path, selection) in &leaves {
-                                        let joined = path.join(" › ");
-                                        let label = readable_display_text(&joined);
-                                        if ui
-                                            .selectable_label(*selection > 0, label.as_ref())
-                                            .clicked()
-                                        {
-                                            select_option(&mut opts, path, false);
-                                            self.popup_options.insert(id.to_owned(), opts.clone());
-                                            *value = opts.clone();
-                                            reply = Some(json!({"event":id}));
+                                .selected_text("");
+                            if show_filter {
+                                cb = cb
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                            }
+                            cb.show_ui(ui, |ui| {
+                                let query = if show_filter {
+                                    let q = self.list_filters.entry(filter_key).or_default();
+                                    ui.add(
+                                        egui::TextEdit::singleline(q)
+                                            .hint_text("Filter...")
+                                            .desired_width(220.0),
+                                    );
+                                    ui.separator();
+                                    q.clone()
+                                } else {
+                                    String::new()
+                                };
+                                for (path, selection) in &leaves {
+                                    let joined = path.join(" › ");
+                                    if !query.trim().is_empty()
+                                        && keyword_match_rank(&joined, &query).is_none()
+                                    {
+                                        continue;
+                                    }
+                                    let label = readable_display_text(&joined);
+                                    if ui
+                                        .selectable_label(*selection > 0, label.as_ref())
+                                        .clicked()
+                                    {
+                                        select_option(&mut opts, path, false);
+                                        self.popup_options.insert(id.to_owned(), opts.clone());
+                                        *value = opts.clone();
+                                        reply = Some(json!({"event":id}));
+                                        if show_filter {
+                                            ui.close();
                                         }
                                     }
-                                });
+                                }
+                            });
                         }
                     });
                 }
@@ -6163,87 +6995,136 @@ impl Dialog {
                         let list_id = ui.make_persistent_id(("dialog-listbox", id));
                         let list_focused = ui.ctx().memory(|m| m.has_focus(list_id));
                         let mut nav_target: Option<usize> = None;
-                        if list_focused && ui.is_enabled() && !leaves.is_empty() {
-                            let cur_idx = leaves.iter().position(|(_, s)| *s > 0);
-                            if ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                            }) {
-                                nav_target = Some(
-                                    cur_idx.map(|i| (i + 1).min(leaves.len() - 1)).unwrap_or(0),
-                                );
-                            } else if ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
-                            }) {
-                                nav_target = Some(
-                                    cur_idx
-                                        .map(|i| i.saturating_sub(1))
-                                        .unwrap_or(leaves.len() - 1),
-                                );
-                            } else if ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Home)
-                            }) {
-                                nav_target = Some(0);
-                            } else if ui
-                                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
-                            {
-                                nav_target = Some(leaves.len() - 1);
-                            }
-                            if let Some(target_idx) = nav_target {
-                                select_option(value, &leaves[target_idx].0, false);
-                                reply = Some(json!({"event":id}));
-                            }
-                        }
-                        let list_frame = egui::Frame::new()
-                            .fill(ui.visuals().extreme_bg_color)
-                            .stroke(if list_focused {
-                                egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color)
-                            } else {
-                                egui::Stroke::new(
-                                    1.0_f32,
-                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
-                                )
-                            })
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::same(6));
-                        let frame_resp = list_frame.show(ui, |ui| {
-                            ui.set_width(list_w);
-                            egui::ScrollArea::vertical()
-                                .id_salt(id)
-                                .scroll_source(egui::scroll_area::ScrollSource {
-                                    scroll_bar: true,
-                                    drag: false,
-                                    mouse_wheel: true,
-                                })
-                                .min_scrolled_height(list_h)
-                                .max_height(list_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for (idx, (path, selection)) in leaves.iter().enumerate() {
-                                        let is_selected =
-                                            nav_target.map(|t| t == idx).unwrap_or(*selection > 0);
-                                        let joined = path.join(" › ");
-                                        let label = readable_display_text(&joined);
-                                        // Rows use Sense::CLICK (not FOCUSABLE) so the list box
-                                        // acts as a single Tab stop and Up/Down arrows navigate rows.
-                                        let row_resp = ui.add(
-                                            egui::Button::selectable(is_selected, label.as_ref())
-                                                .sense(egui::Sense::CLICK),
-                                        );
-                                        if nav_target == Some(idx) {
-                                            row_resp.scroll_to_me(None);
-                                        }
-                                        if row_resp.clicked() {
-                                            ui.ctx().memory_mut(|m| m.request_focus(list_id));
-                                            select_option(
-                                                value,
-                                                path,
-                                                ui.input(|i| i.modifiers.ctrl),
-                                            );
-                                            reply = Some(json!({"event":id}));
-                                        }
+                        let frame_resp = ui
+                            .vertical(|ui| {
+                                let filter_query = if leaves.len() > 12 {
+                                    let q = self.list_filters.entry(id.to_owned()).or_default();
+                                    ui.add(
+                                        egui::TextEdit::singleline(q)
+                                            .id_salt(("dialog-listbox-filter", id))
+                                            .hint_text(format!("Filter {} items...", leaves.len()))
+                                            .desired_width(list_w),
+                                    );
+                                    ui.add_space(4.0);
+                                    q.clone()
+                                } else {
+                                    String::new()
+                                };
+                                let visible_indices: Vec<usize> = if filter_query.trim().is_empty()
+                                {
+                                    (0..leaves.len()).collect()
+                                } else {
+                                    let mut ranked: Vec<(u8, usize)> = leaves
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, (path, _))| {
+                                            let joined = path.join(" › ");
+                                            keyword_match_rank(&joined, &filter_query)
+                                                .map(|rank| (rank, idx))
+                                        })
+                                        .collect();
+                                    ranked.sort_by_key(|&(rank, idx)| (rank, idx));
+                                    ranked.into_iter().map(|(_, idx)| idx).collect()
+                                };
+                                if list_focused && ui.is_enabled() && !visible_indices.is_empty() {
+                                    let cur_pos =
+                                        visible_indices.iter().position(|&idx| leaves[idx].1 > 0);
+                                    let next_pos = if ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                                    }) {
+                                        Some(
+                                            cur_pos
+                                                .map(|p| (p + 1).min(visible_indices.len() - 1))
+                                                .unwrap_or(0),
+                                        )
+                                    } else if ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                                    }) {
+                                        Some(
+                                            cur_pos
+                                                .map(|p| p.saturating_sub(1))
+                                                .unwrap_or(visible_indices.len() - 1),
+                                        )
+                                    } else if ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Home)
+                                    }) {
+                                        Some(0)
+                                    } else if ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::End)
+                                    }) {
+                                        Some(visible_indices.len() - 1)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(pos) = next_pos {
+                                        let target_idx = visible_indices[pos];
+                                        nav_target = Some(target_idx);
+                                        select_option(value, &leaves[target_idx].0, false);
+                                        reply = Some(json!({"event":id}));
                                     }
-                                });
-                        });
+                                }
+                                let list_frame = egui::Frame::new()
+                                    .fill(ui.visuals().extreme_bg_color)
+                                    .stroke(if list_focused {
+                                        egui::Stroke::new(
+                                            2.0_f32,
+                                            ui.visuals().selection.stroke.color,
+                                        )
+                                    } else {
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                        )
+                                    })
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::same(6));
+                                list_frame.show(ui, |ui| {
+                                    ui.set_width(list_w);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(id)
+                                        .scroll_source(egui::scroll_area::ScrollSource {
+                                            scroll_bar: true,
+                                            drag: false,
+                                            mouse_wheel: true,
+                                        })
+                                        .min_scrolled_height(list_h)
+                                        .max_height(list_h)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for &idx in &visible_indices {
+                                                let (path, selection) = &leaves[idx];
+                                                let is_selected = nav_target
+                                                    .map(|t| t == idx)
+                                                    .unwrap_or(*selection > 0);
+                                                let joined = path.join(" › ");
+                                                let label = readable_display_text(&joined);
+                                                // Rows use Sense::CLICK (not FOCUSABLE) so the list box
+                                                // acts as a single Tab stop and Up/Down arrows navigate rows.
+                                                let row_resp = ui.add(
+                                                    egui::Button::selectable(
+                                                        is_selected,
+                                                        label.as_ref(),
+                                                    )
+                                                    .sense(egui::Sense::CLICK),
+                                                );
+                                                if nav_target == Some(idx) {
+                                                    row_resp.scroll_to_me(None);
+                                                }
+                                                if row_resp.clicked() {
+                                                    ui.ctx()
+                                                        .memory_mut(|m| m.request_focus(list_id));
+                                                    select_option(
+                                                        value,
+                                                        path,
+                                                        ui.input(|i| i.modifiers.ctrl),
+                                                    );
+                                                    reply = Some(json!({"event":id}));
+                                                }
+                                            }
+                                        });
+                                })
+                            })
+                            .inner;
                         let list_focus_resp = ui.interact(
                             frame_resp.response.rect,
                             list_id,
@@ -6275,22 +7156,48 @@ impl Dialog {
                             .find(|(_, v)| *v > 0)
                             .map(|(p, _)| p.last().cloned().unwrap_or_default())
                             .unwrap_or_default();
-                        egui::ComboBox::from_id_salt(id)
-                            .width((e["char_width"].as_f64().unwrap_or(18.) as f32 * 7.).max(100.))
-                            .selected_text(readable_display_text(&selected).as_ref())
-                            .show_ui(ui, |ui| {
-                                for (path, selection) in &leaves {
-                                    let joined = path.join(" › ");
-                                    let label = readable_display_text(&joined);
-                                    if ui
-                                        .selectable_label(*selection > 0, label.as_ref())
-                                        .clicked()
-                                    {
-                                        select_option(value, path, false);
-                                        reply = Some(json!({"event":id}));
+                        let show_filter = leaves.len() > 12;
+                        let popup_w =
+                            (e["char_width"].as_f64().unwrap_or(18.) as f32 * 7.).max(100.);
+                        let mut cb = egui::ComboBox::from_id_salt(id)
+                            .width(popup_w)
+                            .selected_text(readable_display_text(&selected).as_ref());
+                        if show_filter {
+                            cb = cb.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                        }
+                        cb.show_ui(ui, |ui| {
+                            let query = if show_filter {
+                                let q = self.list_filters.entry(id.to_owned()).or_default();
+                                ui.add(
+                                    egui::TextEdit::singleline(q)
+                                        .hint_text("Filter...")
+                                        .desired_width(popup_w.max(180.0)),
+                                );
+                                ui.separator();
+                                q.clone()
+                            } else {
+                                String::new()
+                            };
+                            for (path, selection) in &leaves {
+                                let joined = path.join(" › ");
+                                if !query.trim().is_empty()
+                                    && keyword_match_rank(&joined, &query).is_none()
+                                {
+                                    continue;
+                                }
+                                let label = readable_display_text(&joined);
+                                if ui
+                                    .selectable_label(*selection > 0, label.as_ref())
+                                    .clicked()
+                                {
+                                    select_option(value, path, false);
+                                    reply = Some(json!({"event":id}));
+                                    if show_filter {
+                                        ui.close();
                                     }
                                 }
-                            });
+                            }
+                        });
                     }
                 }
                 "edit_text" => {
@@ -6503,6 +7410,7 @@ impl eframe::App for Dialog {
             return;
         }
         if self.alert_type.is_none()
+            && !self.has_active_menu_search()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             *self.result.lock().unwrap() = json!({"result":"cancel","values":self.values});
@@ -6663,6 +7571,10 @@ mod dialog_tests {
             alert_type: kind,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
+            menu_search: String::new(),
+            menu_search_focused: false,
+            menu_highlight: 0,
+            list_filters: BTreeMap::new(),
         }
     }
 
@@ -6821,6 +7733,10 @@ mod dialog_tests {
             alert_type: None,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
+            menu_search: String::new(),
+            menu_search_focused: false,
+            menu_highlight: 0,
+            list_filters: BTreeMap::new(),
         };
         for events in [vec![], vec![egui::Event::Text("changed".into())]] {
             let _ = ctx.run(
@@ -6930,6 +7846,10 @@ mod dialog_tests {
             alert_type: None,
             theme_mode: ThemeMode::Dark,
             theme_applied: true,
+            menu_search: String::new(),
+            menu_search_focused: false,
+            menu_highlight: 0,
+            list_filters: BTreeMap::new(),
         };
         let control = json!({"type":"edit_text","item_id":"text"});
         let mut frame = |events: Vec<egui::Event>| {
@@ -8098,6 +9018,10 @@ mod dialog_tests {
             focus_requested: false,
             edited_controls: BTreeSet::new(),
             alert_type: None,
+            menu_search: String::new(),
+            menu_search_focused: false,
+            menu_highlight: 0,
+            list_filters: BTreeMap::new(),
         };
         let mut rendered = Vec::new();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
@@ -8510,5 +9434,121 @@ mod dialog_tests {
             assert_eq!(dialog.values["ExcL"]["Book B"], json!(expected_b));
             assert_eq!(dialog.values["ExcL"]["Book C"], json!(expected_c));
         }
+    }
+
+    #[test]
+    fn pdf_cr_newlines_normalize_for_multiline_editing_and_boolean_fields_never_open_text_editor() {
+        assert_eq!(
+            pdf_text_to_editor_text("Line 1\rLine 2\r\nLine 3\nLine 4"),
+            "Line 1\nLine 2\nLine 3\nLine 4"
+        );
+
+        let mut editor = SidebarEditor::new("Proficient");
+        editor.kind = "checkbox".into();
+        assert!(!editor.can_edit());
+        editor.kind = "radiobutton".into();
+        assert!(!editor.can_edit());
+        editor.kind = "button".into();
+        assert!(!editor.can_edit());
+        editor.kind = "text".into();
+        assert!(editor.can_edit());
+        editor.kind = "combobox".into();
+        assert!(editor.can_edit());
+        editor.readonly = true;
+        assert!(!editor.can_edit());
+
+        // Fixed PDF point size scales proportionally; auto-size (0.0) adapts to rect height / multiline.
+        assert!((in_place_font_px(10.0, 1.5, 24.0, false) - 15.0).abs() < 1e-3);
+        assert!(in_place_font_px(0.0, 1.0, 20.0, false) >= 12.0);
+        assert!(in_place_font_px(0.0, 1.5, 200.0, true) >= 14.0);
+    }
+
+    #[test]
+    fn keyword_search_filters_and_ranks_feats_magic_items_and_popup_menus() {
+        let items = vec![
+            ("".into(), "".into()),
+            ("Bag of Devouring".into(), "Bag of Devouring".into()),
+            ("Bag of Holding".into(), "Bag of Holding".into()),
+            ("Cloak of Protection".into(), "Cloak of Protection".into()),
+            ("Ring of Protection".into(), "Ring of Protection".into()),
+            ("Great Weapon Master".into(), "Great Weapon Master".into()),
+        ];
+        let bag_hits = filter_choice_items(&items, "bag hold");
+        assert_eq!(bag_hits.len(), 1);
+        assert_eq!(bag_hits[0].1, "Bag of Holding");
+
+        let prot_hits = filter_choice_items(&items, "cloak prot");
+        assert_eq!(prot_hits.len(), 1);
+        assert_eq!(prot_hits[0].1, "Cloak of Protection");
+
+        let feat_hits = filter_choice_items(&items, "weapon master");
+        assert_eq!(feat_hits.len(), 1);
+        assert_eq!(feat_hits[0].1, "Great Weapon Master");
+
+        // Nested MPMB popup menu (> 8 items) exposes searchable leaf items with breadcrumbs.
+        let mut elements = Vec::new();
+        for i in 0..10 {
+            elements.push(json!({
+                "type": "button",
+                "item_id": format!("menu{i}"),
+                "name": if i == 7 { "Cloak of Protection" } else { "Other Item" }
+            }));
+        }
+        let mut dialog = Dialog::from_request(
+            &json!({
+                "description": {
+                    "name": "MPMB menu",
+                    "elements": [
+                        {
+                            "type": "cluster",
+                            "item_id": "cat0",
+                            "name": "Wondrous Item",
+                            "elements": elements
+                        }
+                    ]
+                },
+                "values": {},
+                "enabled": {},
+                "visible": {},
+                "red": {}
+            }),
+            ThemeMode::Dark,
+        );
+        dialog.menu_search = "wondrous cloak".into();
+        assert!(dialog.has_active_menu_search());
+        let ctx = egui::Context::default();
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let mut reply = None;
+        let mut esc_input = egui::RawInput::default();
+        esc_input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(esc_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reply = dialog.render_dialog_body_and_footer(ui, &palette, 1);
+            });
+        });
+        assert!(reply.is_none());
+        assert!(!dialog.has_active_menu_search());
+
+        dialog.menu_search = "wondrous cloak".into();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                reply = dialog.render_dialog_body_and_footer(ui, &palette, 1);
+            });
+        });
+        assert_eq!(reply, Some(json!({"event": "menu7"})));
     }
 }

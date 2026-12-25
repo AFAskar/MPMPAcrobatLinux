@@ -150,7 +150,6 @@ pub struct Palette {
     pub ro_badge_bg: Color32,
     pub widget_hover_fill: Color32,
     pub widget_hover_stroke: Color32,
-    pub widget_selected_fill: Color32,
     pub widget_selected_stroke: Color32,
     pub page_shadow: Shadow,
 }
@@ -213,12 +212,6 @@ impl Palette {
                         accent.g(),
                         accent.b(),
                         220,
-                    ),
-                    widget_selected_fill: Color32::from_rgba_unmultiplied(
-                        accent.r(),
-                        accent.g(),
-                        accent.b(),
-                        52,
                     ),
                     widget_selected_stroke: Color32::from_rgba_unmultiplied(
                         accent.r(),
@@ -283,12 +276,6 @@ impl Palette {
                         accent.g(),
                         accent.b(),
                         220,
-                    ),
-                    widget_selected_fill: Color32::from_rgba_unmultiplied(
-                        accent_fill.r(),
-                        accent_fill.g(),
-                        accent_fill.b(),
-                        32,
                     ),
                     widget_selected_stroke: Color32::from_rgba_unmultiplied(
                         accent_fill.r(),

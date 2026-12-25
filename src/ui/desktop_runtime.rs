@@ -171,6 +171,7 @@ pub(super) enum ActionCompletion {
         result: Result<()>,
         committed_draft: bool,
         close_after: bool,
+        in_place: bool,
     },
     Smoke {
         result: Result<()>,

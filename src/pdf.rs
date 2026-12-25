@@ -1626,6 +1626,63 @@ impl Pdf {
             Ok(())
         })
     }
+
+    pub fn save_overwrite(&self, state: &Value, path: &Path) -> Result<()> {
+        let bytes = self.project(state)?;
+        write_bytes_atomic_overwrite(&bytes, path)
+    }
+}
+
+fn write_bytes_atomic_overwrite(bytes: &[u8], path: &Path) -> Result<()> {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.pdf");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{stem}.mpmb-tmp-{pid}-{nanos}"));
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    if existing_perms.as_ref().is_some_and(|p| p.readonly()) {
+        bail!(
+            "{} is read-only; use Save As… to save a copy.",
+            target.display()
+        );
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("failed to create staging file {}", tmp.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).context("failed to write staged PDF");
+    }
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to replace {}", target.display()));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn write_bytes_atomic_new<F>(bytes: &[u8], path: &Path, writer: F) -> Result<()>
@@ -2468,6 +2525,22 @@ mod action_tests {
             write_bytes_atomic_new(b"clobber", &target, |file, data| file.write_all(data));
         assert!(overwrite.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\nfull");
+
+        // In-place atomic overwrite replaces existing target cleanly with zero leftover temp files.
+        write_bytes_atomic_overwrite(b"%PDF-1.7\nupdated", &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\nupdated");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Read-only target is rejected up front without leaving staging files.
+        let orig_perms = std::fs::metadata(&target).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&target, ro_perms).unwrap();
+        let ro_err = write_bytes_atomic_overwrite(b"%PDF-1.7\nclobber", &target);
+        assert!(ro_err.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\nupdated");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::set_permissions(&target, orig_perms);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
