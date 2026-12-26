@@ -8431,6 +8431,79 @@ mod dialog_tests {
     }
 
     #[test]
+    fn toolbar_identity_follows_save_as() {
+        if !crate::render::resolve_pdfium_path().is_file()
+            && std::env::var_os("MPMB_PDFIUM").is_none()
+        {
+            return;
+        }
+        // Save As writes recent files. Isolate that history without changing other tests' environment.
+        let Some(dir) = std::env::var_os("MPMB_TEST_TOOLBAR_DIR") else {
+            let dir = std::env::temp_dir().join(format!("mpmb-toolbar-{}", now_millis()));
+            std::fs::create_dir(&dir).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MPMB_TEST_TOOLBAR_DIR", &dir)
+                .env("XDG_STATE_HOME", &dir)
+                .env("LOCALAPPDATA", &dir)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let pdf = single_field_pdf("PC Name", "Initial");
+        let source = PathBuf::from(dir).join("Original.pdf");
+        pdf.doc
+            .clone()
+            .save_to(&mut std::fs::File::create_new(&source).unwrap())
+            .unwrap();
+        let source = source.canonicalize().unwrap();
+        let pdf = Arc::new(Pdf::open(&source).unwrap());
+        let mut reader = build_reader(pdf, ThemeMode::Dark, None).unwrap();
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| {
+            s.interaction.tooltip_delay = 0.;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let check = |reader: &mut Reader, path: &std::path::Path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let mut input = egui::RawInput::default();
+            // Hover the painted label and allow the tooltip a sizing frame.
+            for _ in 0..4 {
+                let out = ctx.run(input.clone(), |ctx| reader.draw_toolbar(ctx, &palette, 1));
+                let text_at = |expected: &str| {
+                    out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == expected => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                };
+                let label = text_at(name).expect("missing toolbar filename");
+                if text_at(&path.to_string_lossy()).is_some() {
+                    return;
+                }
+                input.events = vec![egui::Event::PointerMoved(label)];
+            }
+            panic!("missing tooltip for {}", path.display());
+        };
+        check(&mut reader, &source);
+        let copy = source.with_file_name("Copy.pdf");
+        reader.save_path = copy.to_string_lossy().into_owned();
+        reader.start_save_copy(false, false);
+        let start = std::time::Instant::now();
+        while reader.rt.is_busy() {
+            reader.finish_pending_action(&ctx);
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        }
+        assert!(copy.is_file(), "{:?}", reader.save_error);
+        check(&mut reader, &copy);
+    }
+
+    #[test]
     fn deferred_close_after_failed_action_protects_only_completed_edits() {
         if !crate::render::resolve_pdfium_path().is_file()
             && std::env::var("MPMB_PDFIUM")
