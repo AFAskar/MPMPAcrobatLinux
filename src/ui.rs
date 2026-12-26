@@ -455,8 +455,10 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         allow_close: false,
         pending_close: false,
         pending_save_in_place: false,
+        pending_save_as: None,
         smoke,
         smoke_phase: 0,
+        current_path: pdf.path.clone(),
         pdf,
         rt,
         bridge,
@@ -1508,8 +1510,10 @@ struct Reader {
     allow_close: bool,
     pending_close: bool,
     pending_save_in_place: bool,
+    pending_save_as: Option<bool>,
     smoke: Option<PathBuf>,
     smoke_phase: u8,
+    current_path: PathBuf,
     pdf: Arc<Pdf>,
     rt: DesktopRuntime,
     bridge: Arc<DesktopBridge>,
@@ -1789,7 +1793,7 @@ impl Reader {
     }
 
     fn start_save_in_place(&mut self, close_after: bool) {
-        let target = self.pdf.path.clone();
+        let target = self.current_path.clone();
         let draft = self.pending_draft();
         let pdf = Arc::clone(&self.pdf);
         if !self.rt.start_action(move |rt| {
@@ -1872,7 +1876,8 @@ impl Reader {
     fn ensure_fresh_save_path(&mut self) {
         let trimmed = self.save_path.trim();
         if trimmed.is_empty() || std::path::Path::new(trimmed).exists() {
-            self.save_path = next_unused_save_path(&self.save_path, &self.pdf.path, now_millis());
+            self.save_path =
+                next_unused_save_path(&self.save_path, &self.current_path, now_millis());
         }
     }
 
@@ -1883,10 +1888,45 @@ impl Reader {
         }
     }
 
-    fn open_save_modal(&mut self) {
+    /// Industry-standard Save As: open the native OS Save As dialog directly
+    /// (pre-filled with the current document path) and save immediately on confirm.
+    /// Falls back to the in-app path modal only if no native file picker is available.
+    fn trigger_save_as(&mut self, close_after: bool) {
+        if !self.rt.is_available() {
+            return;
+        }
+        let initial = self.current_path.to_string_lossy().into_owned();
+        match crate::platform::save_file_dialog(
+            "Save As",
+            Some(("PDF documents", &["*.pdf"])),
+            Some(&initial),
+        ) {
+            Ok(Some(chosen)) => {
+                let mut path_str = chosen.to_string_lossy().into_owned();
+                if path_str.trim().is_empty() {
+                    return;
+                }
+                if !path_str.to_ascii_lowercase().ends_with(".pdf") {
+                    path_str.push_str(".pdf");
+                }
+                self.clear_save_error();
+                self.save_path = path_str;
+                self.start_save_copy(close_after);
+            }
+            Ok(None) => {
+                // User cancelled the native Save As dialog; leave state unchanged.
+            }
+            Err(_) => {
+                self.open_save_modal(close_after);
+            }
+        }
+    }
+
+    fn open_save_modal(&mut self, close_after: bool) {
         self.ensure_fresh_save_path();
         self.clear_save_error();
-        self.save_modal_close_after = false;
+        self.confirm_close = false;
+        self.save_modal_close_after = close_after;
         self.save_modal_open = true;
         self.save_modal_focus = true;
     }
@@ -2283,6 +2323,7 @@ impl Reader {
             }
             ActionCompletion::WorkerStopped => {
                 self.pending_save_in_place = false;
+                self.pending_save_as = None;
                 self.save_modal_open = false;
                 self.save_error = None;
                 self.status = "Document worker stopped. Reopen the sheet to continue.".into();
@@ -2325,9 +2366,22 @@ impl Reader {
                                 .unwrap_or(&saved_display);
                             self.status = format!("Saved {file_name}");
                         } else {
-                            self.save_path =
-                                next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
-                            self.status = format!("Saved to {saved_display}");
+                            self.current_path = target.clone();
+                            let file_name = target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&saved_display)
+                                .to_owned();
+                            self.doc_title = file_name.clone();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                                "{file_name} — MPMB Reader"
+                            )));
+                            self.save_path = next_unused_save_path(
+                                &saved_display,
+                                &self.current_path,
+                                now_millis(),
+                            );
+                            self.status = format!("Saved {file_name}");
                         }
                         self.status_is_error = false;
                         self.save_modal_open = false;
@@ -2506,7 +2560,7 @@ impl Reader {
             "Open MPMB Character Sheet",
             "PDF documents",
             &["*.pdf"],
-            self.pdf.path.parent(),
+            self.current_path.parent(),
             false,
         ) {
             Ok(Some(path)) => self.request_open_pdf(ctx, path),
@@ -2581,6 +2635,7 @@ impl Reader {
 
         self.bridge.mark_closed();
         self.cancel_active_dialogs();
+        self.current_path = pdf.path.clone();
         self.pdf = pdf;
         self.rt = rt;
         self.bridge = bridge;
@@ -2841,7 +2896,7 @@ impl Reader {
                 egui::Key::S,
             )
         }) {
-            self.open_save_modal();
+            self.pending_save_as = Some(false);
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.pending_save_in_place = true;
         }
@@ -3712,7 +3767,7 @@ impl Reader {
                     hide_menu = true;
                 }
                 MenuAction::SaveCopy => {
-                    self.open_save_modal();
+                    self.pending_save_as = Some(false);
                     hide_menu = true;
                 }
                 MenuAction::CloseWindow => {
@@ -4086,18 +4141,16 @@ impl Reader {
                     }
                 });
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
+                // KDE HIG: right-align the trailing Save group while preserving natural
+                // left-to-right visual and Tab focus order (Save -> Save As…), with
+                // smallSpacing between closely related actions.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::units::SMALL_SPACING;
                         ui.add_enabled_ui(!busy, |ui| {
-                            if ui
-                                .button("Save As…")
-                                .on_hover_text(
-                                    "Save character sheet to a new PDF file (Ctrl+Shift+S)",
-                                )
-                                .clicked()
-                            {
-                                self.open_save_modal();
+                            if self.unsaved || self.editor.dirty {
+                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
+                                ui.add_space(theme::units::SMALL_SPACING);
                             }
                             if theme::accent_button(ui, p, "Save")
                                 .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
@@ -4105,12 +4158,17 @@ impl Reader {
                             {
                                 self.pending_save_in_place = true;
                             }
-                            if self.unsaved || self.editor.dirty {
-                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
+                            if theme::secondary_button(ui, p, "Save As…")
+                                .on_hover_text(
+                                    "Save character sheet to another PDF file (Ctrl+Shift+S)",
+                                )
+                                .clicked()
+                            {
+                                self.pending_save_as = Some(false);
                             }
                         });
-                    },
-                );
+                    });
+                });
             });
         });
         self.draw_menu_bar(ctx, p);
@@ -4151,7 +4209,7 @@ impl Reader {
                     {
                         submit = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::secondary_button(ui, p, "Cancel").clicked() {
                         self.save_modal_open = false;
                         self.save_modal_close_after = false;
                         self.pending_open_path = None;
@@ -5773,8 +5831,7 @@ impl eframe::App for Reader {
                 }
                 ui.heading("Save your changes?");
                 let current_name = self
-                    .pdf
-                    .path
+                    .current_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("the current PDF");
@@ -5798,7 +5855,7 @@ impl eframe::App for Reader {
                         if theme::accent_button(ui, &palette, primary_label).clicked() {
                             save_in_place_clicked = true;
                         }
-                        if ui.button("Save As…").clicked() {
+                        if theme::secondary_button(ui, &palette, "Save As…").clicked() {
                             open_save_as = true;
                         }
                         if theme::destructive_button(ui, &palette, "Discard changes").clicked() {
@@ -5809,7 +5866,7 @@ impl eframe::App for Reader {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if theme::secondary_button(ui, &palette, "Cancel").clicked() {
                             self.confirm_close = false;
                             self.pending_open_path = None;
                             self.clear_save_error();
@@ -5820,9 +5877,7 @@ impl eframe::App for Reader {
                     self.start_save_in_place(!opening_next);
                 }
                 if open_save_as && !busy {
-                    self.confirm_close = false;
-                    self.open_save_modal();
-                    self.save_modal_close_after = !opening_next;
+                    self.pending_save_as = Some(!opening_next);
                 }
                 if let Some(error) = &self.save_error {
                     ui.add_space(4.0);
@@ -5919,11 +5974,14 @@ impl eframe::App for Reader {
         self.draw_save_modal(ctx, &palette);
         self.draw_console(ctx);
         self.draw_active_dialog(ctx, &palette);
-        // Dispatch queued Save after canvas input so a Ctrl+S / toolbar Save in
-        // the same frame as the final typed character includes that character.
+        // Dispatch queued Save / Save As after canvas input so a Ctrl+S, Ctrl+Shift+S,
+        // or toolbar click in the same frame as the final typed character includes it.
         if self.pending_save_in_place && !self.rt.is_busy() {
             self.pending_save_in_place = false;
             self.start_save_in_place(false);
+        } else if let Some(close_after) = self.pending_save_as.filter(|_| !self.rt.is_busy()) {
+            self.pending_save_as = None;
+            self.trigger_save_as(close_after);
         }
         // Process this after text input so a close request in the same frame
         // as the final typed character cannot discard an uncommitted edit.

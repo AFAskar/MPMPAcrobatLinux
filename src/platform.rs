@@ -85,6 +85,13 @@ fn windows_save_script(
     )
 }
 
+#[cfg(not(target_os = "windows"))]
+fn prefer_kdialog() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .ok()
+        .is_some_and(|v| v.to_ascii_uppercase().contains("KDE"))
+}
+
 pub fn open_file_dialog(
     title: &str,
     filter_label: &str,
@@ -94,38 +101,51 @@ pub fn open_file_dialog(
 ) -> Result<Option<PathBuf>> {
     #[cfg(not(target_os = "windows"))]
     {
-        let mut cmd = std::process::Command::new("zenity");
-        cmd.arg("--file-selection")
-            .arg(format!("--title={title}"))
-            .arg(format!(
-                "--file-filter={filter_label} | {}",
-                patterns.join(" ")
-            ));
-        if include_all_files {
-            cmd.arg("--file-filter=All files | *");
-        }
-        if let Some(dir) = start_dir {
-            cmd.arg(format!("--filename={}/", dir.display()));
-        }
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Fall back to kdialog on KDE/Plasma systems without zenity.
-                let mut kd = std::process::Command::new("kdialog");
-                kd.arg("--getopenfilename")
-                    .arg(
-                        start_dir
-                            .map(|d| d.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| ".".to_owned()),
-                    )
-                    .arg(format!("{filter_label} ({})", patterns.join(" ")))
-                    .arg("--title")
-                    .arg(title);
-                kd.output()
-                    .context("open native file picker (install zenity or kdialog)")?
-            }
-            Err(err) => return Err(err).context("open native file picker"),
+        let run_kdialog = || {
+            let mut kd = std::process::Command::new("kdialog");
+            kd.arg("--getopenfilename")
+                .arg(
+                    start_dir
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ".".to_owned()),
+                )
+                .arg(format!("{filter_label} ({})", patterns.join(" ")))
+                .arg("--title")
+                .arg(title);
+            kd.output()
         };
+        let run_zenity = || {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.arg("--file-selection")
+                .arg(format!("--title={title}"))
+                .arg(format!(
+                    "--file-filter={filter_label} | {}",
+                    patterns.join(" ")
+                ));
+            if include_all_files {
+                cmd.arg("--file-filter=All files | *");
+            }
+            if let Some(dir) = start_dir {
+                cmd.arg(format!("--filename={}/", dir.display()));
+            }
+            cmd.output()
+        };
+        let output =
+            if prefer_kdialog() {
+                match run_kdialog() {
+                    Ok(out) => out,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_zenity()
+                        .context("open native file picker (install kdialog or zenity)")?,
+                    Err(err) => return Err(err).context("open native file picker"),
+                }
+            } else {
+                match run_zenity() {
+                    Ok(out) => out,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_kdialog()
+                        .context("open native file picker (install zenity or kdialog)")?,
+                    Err(err) => return Err(err).context("open native file picker"),
+                }
+            };
         if output.status.code() == Some(1) {
             return Ok(None);
         }
@@ -184,30 +204,44 @@ pub fn save_file_dialog(
 ) -> Result<Option<PathBuf>> {
     #[cfg(not(target_os = "windows"))]
     {
-        let mut cmd = std::process::Command::new("zenity");
-        cmd.args(["--file-selection", "--save"])
-            .arg(format!("--title={title}"));
-        if let Some((label, patterns)) = filter_label {
-            cmd.arg(format!("--file-filter={label} | {}", patterns.join(" ")));
-        }
-        if let Some(path) = initial_path {
-            cmd.arg(format!("--filename={path}"));
-        }
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut kd = std::process::Command::new("kdialog");
-                kd.arg("--getsavefilename")
-                    .arg(initial_path.unwrap_or("mpmb-character.pdf"));
-                if let Some((label, patterns)) = filter_label {
-                    kd.arg(format!("{label} ({})", patterns.join(" ")));
-                }
-                kd.arg("--title").arg(title);
-                kd.output()
-                    .context("open native save dialog (install zenity or kdialog)")?
+        let run_kdialog = || {
+            let mut kd = std::process::Command::new("kdialog");
+            kd.arg("--getsavefilename")
+                .arg(initial_path.unwrap_or("mpmb-character.pdf"));
+            if let Some((label, patterns)) = filter_label {
+                kd.arg(format!("{label} ({})", patterns.join(" ")));
             }
-            Err(err) => return Err(err).context("open native save dialog"),
+            kd.arg("--title").arg(title);
+            kd.output()
         };
+        let run_zenity = || {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.args(["--file-selection", "--save"])
+                .arg(format!("--title={title}"));
+            if let Some((label, patterns)) = filter_label {
+                cmd.arg(format!("--file-filter={label} | {}", patterns.join(" ")));
+            }
+            if let Some(path) = initial_path {
+                cmd.arg(format!("--filename={path}"));
+            }
+            cmd.output()
+        };
+        let output =
+            if prefer_kdialog() {
+                match run_kdialog() {
+                    Ok(out) => out,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_zenity()
+                        .context("open native save dialog (install kdialog or zenity)")?,
+                    Err(err) => return Err(err).context("open native save dialog"),
+                }
+            } else {
+                match run_zenity() {
+                    Ok(out) => out,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_kdialog()
+                        .context("open native save dialog (install zenity or kdialog)")?,
+                    Err(err) => return Err(err).context("open native save dialog"),
+                }
+            };
         if output.status.code() == Some(1) {
             return Ok(None);
         }

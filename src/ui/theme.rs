@@ -712,6 +712,27 @@ pub fn accent_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Respo
     resp
 }
 
+/// Breeze-styled secondary action button (`QPushButton` with Breeze inactive/hover/active
+/// visuals from `theme::apply`, plus a high-contrast keyboard focus ring on Tab).
+pub fn secondary_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    let resp = ui
+        .scope(|ui| {
+            ui.visuals_mut().button_frame = true;
+            ui.button(egui::RichText::new(label).color(p.text_primary))
+        })
+        .inner;
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(units::CORNER_RADIUS),
+            Stroke::new(1.5_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    paint_focus_ring(ui, &resp, p);
+    resp
+}
+
 /// Breeze-styled destructive action button (KDE HIG: red is reserved for destructive actions
 /// such as Discard / Close without saving).
 pub fn destructive_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
