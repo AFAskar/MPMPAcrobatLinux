@@ -3952,6 +3952,91 @@ mod action_tests {
             8,
             "non-XRef indirect stream must conservatively trigger compaction"
         );
+        let dup_prev = b"xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1/Prev 0/Pr#65v 0>>\n";
+        assert_eq!(
+            fast_write::count_incremental_revisions(dup_prev, 0, 8),
+            8,
+            "duplicate `/Prev` keys must conservatively trigger compaction"
+        );
+
+        // Compaction must preserve streams whose original `/Length` was an indirect object.
+        for (label, xref_type) in [
+            ("table", lopdf::xref::XrefType::CrossReferenceTable),
+            ("stream", lopdf::xref::XrefType::CrossReferenceStream),
+        ] {
+            let mut doc = Document::with_version("1.7");
+            doc.binary_mark = vec![0xCD, 0xD0, 0xCD, 0xC2];
+            doc.reference_table.cross_reference_type = xref_type;
+            let payload = b"q 0 0 0 rg 10 10 50 20 re f Q\n% ok".to_vec();
+            assert_eq!(payload.len(), 34);
+            let mut stream = Stream::new(dictionary! {}, payload.clone());
+            stream.compress().unwrap();
+            let len_obj = doc.add_object(Object::Integer(stream.content.len() as i64));
+            stream.dict.set("Length", Object::Reference(len_obj));
+            let content = doc.add_object(Object::Stream(stream));
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+                "Contents" => content,
+            });
+            doc.objects.insert(
+                pages,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page.into()],
+                    "Count" => 1,
+                }),
+            );
+            let field = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::string_literal("Extra"),
+                "V" => Object::string_literal("bye"),
+                "DA" => Object::string_literal("/Helv 10 Tf 0 g"),
+                "P" => page,
+                "F" => 4,
+                "Rect" => vec![10.into(), 10.into(), 150.into(), 30.into()],
+            });
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Annots", vec![field.into()]);
+            let form = doc.add_object(dictionary! { "Fields" => vec![field.into()] });
+            let root = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages,
+                "AcroForm" => form,
+            });
+            doc.trailer.set("Root", root);
+
+            let dir = std::env::temp_dir()
+                .join(format!("mpmb-indirect-len-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let src_path = dir.join("src.pdf");
+            let out_path = dir.join("compacted.pdf");
+            doc.save(&src_path).unwrap();
+
+            let pdf = Pdf::open(&src_path).unwrap();
+            // Trigger immediate compaction via `removeField`.
+            let state = json!({
+                "__structure": [{ "op": "removeField", "name": "Extra" }],
+                "__bookmarksUnchanged": true,
+            });
+            pdf.save_new(&state, &out_path).unwrap();
+            let reloaded = Document::load(&out_path).unwrap();
+            let reloaded_stream = reloaded.get_object(content).unwrap().as_stream().unwrap();
+            let decoded = reloaded_stream
+                .decompressed_content()
+                .unwrap_or_else(|_| reloaded_stream.content.clone());
+            assert_eq!(
+                decoded, payload,
+                "{label}: indirect-/Length stream corrupted on compaction"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

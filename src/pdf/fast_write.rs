@@ -1129,6 +1129,9 @@ fn parse_xref_dict(
         let key = &raw[key_start..i];
         let val_start = skip_ws_and_comments(raw, i);
         if pdf_name_matches(key, b"Prev") {
+            if prev_offset.is_some() {
+                return Err(());
+            }
             let (prev, after_prev) = parse_usize_token(raw, val_start, true).ok_or(())?;
             // ISO 32000-1 Table 15: /Prev shall not be an indirect reference.
             let maybe_gen = skip_ws_and_comments(raw, after_prev);
@@ -1754,7 +1757,10 @@ fn emit_base_object(
         write_indirect_object(out, id.0, id.1, &Object::Stream(stream.clone()), xref);
         return;
     }
-    if can_copy_raw {
+    // Never raw-copy `Object::Stream`: `lopdf` normalizes indirect `/Length`
+    // references into inline integers on load, so reachability pruning drops the
+    // original indirect length object while raw bytes would keep a dangling ref.
+    if can_copy_raw && !matches!(obj, Object::Stream(_)) {
         if let (Some(raw), Some(spans)) = (raw_bytes, raw_spans) {
             if let Some(&(start, end)) = spans.get(&id) {
                 let offset = out.len() as u32;
