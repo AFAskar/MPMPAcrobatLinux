@@ -14,55 +14,6 @@ if(typeof globalThis.__fastReplaceInstalled==='undefined'){
     });
   };
 }
-// Engine-level fast path for dynamic `Function("return (<json>)")` literals
-// (mirrors SpiderMonkey/V8 pure-JSON Function fast paths). Preserves exact
-// ECMAScript semantics: falls back to native Function on any non-JSON syntax,
-// `__proto__` key, or multi-argument invocation, and always returns a fresh
-// mutable deep-cloned object graph on every invocation.
-(function(){
-  const NativeFunction=globalThis.Function;
-  const tryParseJsonReturn=typeof globalThis.__tryParseJsonReturn==='function'?globalThis.__tryParseJsonReturn:null;
-  const clonePureJson=typeof globalThis.__clonePureJson==='function'?globalThis.__clonePureJson:null;
-  function FastFunction(){
-    if(arguments.length===1&&typeof arguments[0]==='string'){
-      const body=arguments[0];
-      if(tryParseJsonReturn&&clonePureJson){
-        if(body.length>=9&&body.startsWith('return ')){
-          let parsed=tryParseJsonReturn(body);
-          if(parsed!==undefined){
-            let used=false;
-            return function anonymous(){
-              if(!used){used=true;const v=parsed;parsed=null;return v;}
-              const fresh=tryParseJsonReturn(body);
-              return fresh!==undefined?fresh:NativeFunction.call(undefined,body)();
-            };
-          }
-        }
-      }else if(body.length>=9&&body.startsWith('return ')){
-        let expr=body.slice(7).trim();
-        if(expr.length>=2&&expr.charCodeAt(0)===40&&expr.charCodeAt(expr.length-1)===41){
-          expr=expr.slice(1,-1).trim();
-        }
-        const first=expr.charCodeAt(0);
-        if(expr.length>=2&&(first===123||first===91)&&expr.indexOf('__proto__')<0){
-          try{
-            let cached=JSON.parse(expr);
-            let used=false;
-            return function anonymous(){
-              if(!used){used=true;const v=cached;cached=undefined;return v;}
-              return JSON.parse(expr);
-            };
-          }catch(_){}
-        }
-      }
-    }
-    return NativeFunction.apply(this,arguments);
-  }
-  Object.setPrototypeOf(FastFunction,NativeFunction);
-  FastFunction.prototype=NativeFunction.prototype;
-  Object.defineProperty(NativeFunction.prototype,'constructor',{value:FastFunction,writable:true,configurable:true});
-  globalThis.Function=FastFunction;
-})();
 var __host = (function () {
   const loadTemplate=typeof globalThis.__templateData==='function'?globalThis.__templateData:null;
   const loadIconKey=typeof globalThis.__iconKey==='function'?globalThis.__iconKey:null;
@@ -75,7 +26,7 @@ var __host = (function () {
   const dirtyFields=new Set(), removedFields=new Set();
   const actionFnCache=new Map();
   const NOOP_FN=function(){};
-  const UNSAFE_FN_RE=/\b(?:function|let|const|eval|arguments|return|import|export|with)\b/;
+  const UNSAFE_FN_RE=/\b(?:var|function|let|const|class|eval|arguments|return|import|export|with)\b/;
   const NUM_RE=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
   const NON_ASCII_RE=/[\u007f-\uffff]/;
   const NON_ASCII_GLOBAL_RE=/[\u007f-\uffff]/g;
@@ -84,7 +35,7 @@ var __host = (function () {
   const FIELD_EVENT_NAMES={C:'Calculate',V:'Validate',K:'Keystroke',F:'Format',U:'Mouse Up',D:'Mouse Down',Fo:'Focus',Bl:'Blur'};
   const ACTION_KEYS={Calculate:'C',Validate:'V',Keystroke:'K',Format:'F',MouseUp:'U',MouseDown:'D',OnFocus:'Fo',OnBlur:'Bl'};
   const ALIGN_NAMES=['left','center','right'];
-  let clock=0, lastDesktopTick=0, timerId=0, calculating=false, pending=false, revision=0, structureRevision=0, bookmarksRevision=0, consoleRevision=0, importBatch=0, importActive=0, paneState='', startupLoad=true, gcNeeded=false, lastEditCalculated=false, orderDirty=false;
+  let clock=0, lastDesktopTick=0, timerId=0, calculating=false, pending=false, revision=0, structureRevision=0, bookmarksRevision=0, importBatch=0, importActive=0, paneState='', startupLoad=true, gcNeeded=false, lastEditCalculated=false, lastEditRanFormat=false, orderDirty=false;
   let prefixMap=null, prefixProxyCache=null, orderSet=null, formatNames=null, pageFieldNames=null;
 
   const applicationState=globalThis.__nativeApplicationState||(globalThis.__nativeApplicationState={});
@@ -94,7 +45,8 @@ var __host = (function () {
   function docIconToken(key,field){let token=docIcons.get(key);if(!token){token=Object.freeze({field,face:0});docIcons.set(key,token);}return token;}
   function assetIconToken(asset){let token=assetIcons.get(asset);if(!token){token=Object.freeze({asset});assetIcons.set(asset,token);}return token;}
   const iconImports=[];
-  const consoleState=applicationState.console||(applicationState.console={visible:false,messages:[]});
+  const consoleState=applicationState.console||(applicationState.console={visible:false,messages:[],revision:0});
+  if(typeof consoleState.revision!=='number')consoleState.revision=0;
   const unsupportedErrors=globalThis.__nativeApplicationState?(globalThis.__nativeApplicationState.unsupportedErrors||(globalThis.__nativeApplicationState.unsupportedErrors=new WeakSet())):new WeakSet();
   function unsupported(name) { gaps.push(name);const error=Error('Unsupported Acrobat API: '+name);unsupportedErrors.add(error);throw error; }
   function safeExceptionText(value){try{return String(value)}catch(_){return '[unprintable thrown value]'}}
@@ -576,7 +528,7 @@ var __host = (function () {
         const next=Number(v);if(!Number.isFinite(next)||next<0)throw Error('Invalid text size');
         if(next!==this._textSize){revision++;markFieldDirty(this);}
         this._textSize=next;
-        if(this._defaultStyle)this._defaultStyle.textSize=next;
+        ensureDefaultStyle(this).textSize=next;
         if(!this._styleBatch)reformat(this);
       }
     },
@@ -611,7 +563,7 @@ var __host = (function () {
         const rc=richStyleColor(next);
         if(!sameColor(next,this._textColor)){revision++;markFieldDirty(this);}
         this._textColor=next;
-        if(this._defaultStyle)this._defaultStyle.textColor=rc;
+        ensureDefaultStyle(this).textColor=rc;
         if(!this._styleBatch)reformat(this);
       }
     },
@@ -632,7 +584,7 @@ var __host = (function () {
         const next=String(v);if(next!=='left'&&next!=='center'&&next!=='right')throw Error('Invalid alignment');
         if(next!==this._alignment){revision++;markFieldDirty(this);}
         this._alignment=next;
-        if(this._defaultStyle)this._defaultStyle.alignment=next;
+        ensureDefaultStyle(this).alignment=next;
         if(!this._styleBatch)reformat(this);
       }
     },
@@ -1034,6 +986,7 @@ var __host = (function () {
     if(!actionCode)return e;
     const fn=compileAction(actionCode);
     if(fn===NOOP_FN)return e;
+    if(key==='F')lastEditRanFormat=true;
     const previous=globalThis.event;
     globalThis.event=e;
     try {
@@ -1134,11 +1087,11 @@ var __host = (function () {
   function userEdit(n,v,widgetIndex){
     const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
     focusField(n,index);
-    lastEditCalculated=false;
+    lastEditCalculated=false;lastEditRanFormat=false;
     if(!edit(n,v))throw Error('Edit rejected by validation for '+n);
     const revAfterEdit=revision;
     const ranBlur=focusField(null);
-    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||revision!==revAfterEdit))calculateNow();
+    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||lastEditRanFormat||revision!==revAfterEdit))calculateNow();
     return true;
   }
   // Interactive popup selection on combobox/listbox fields fires a non-commit
@@ -1151,11 +1104,11 @@ var __host = (function () {
     focusField(n,index);
     const k=eventRun(f,'K',f.valueAsString,{willCommit:false,change:match.change,changeEx:match.changeEx});
     if(!k.rc){focusField(null);throw Error('Choice selection rejected for '+n);}
-    lastEditCalculated=false;
+    lastEditCalculated=false;lastEditRanFormat=false;
     if(!edit(n,match.changeEx)){focusField(null);throw Error('Choice selection rejected by validation for '+n);}
     const revAfterEdit=revision;
     const ranBlur=focusField(null);
-    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||revision!==revAfterEdit))calculateNow();
+    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||lastEditRanFormat||revision!==revAfterEdit))calculateNow();
     return true;
   }
   function hasWidgetAction(f,key,index){
@@ -1349,17 +1302,17 @@ var __host = (function () {
     get revision(){return revision},
     get structureRevision(){return structureRevision},
     get bookmarksRevision(){return bookmarksRevision},
-    get consoleRevision(){return consoleRevision},
+    get consoleRevision(){return consoleState.revision},
     markDirty(){revision++},
     markBookmarksDirty(){bookmarksRevision++;revision++},
     recordError(e){errors.push(e)},
     takeGcNeeded(){const v=gcNeeded;gcNeeded=false;return v;},
     fields:fieldsProxy,names,data,menus,gaps,errors,source,unsupported,gap,calculateNow,edit,advance,execDialog,invokeMenu,command,spawn,removeField,deletePages,importXFDF,
-    consoleView(){return cloneVal(consoleState)},
+    consoleView(){return {visible:consoleState.visible,messages:cloneVal(consoleState.messages)}},
     highlightState(){return {enabled:!!__appState.runtimeHighlight,color:cloneVal(__appState.runtimeHighlightColor||['RGB',0.9,0.9,1])}},
-    consoleVisible(visible){const next=!!visible;if(consoleState.visible!==next){consoleState.visible=next;consoleRevision++;}},
-    consolePrint(message){consoleState.messages.push({document:data.file,text:message});consoleRevision++;__log(message)},
-    consoleClear(){if(consoleState.messages.length){consoleState.messages.length=0;consoleRevision++;}},
+    consoleVisible(visible){const next=!!visible;if(consoleState.visible!==next){consoleState.visible=next;consoleState.revision++;}},
+    consolePrint(message){consoleState.messages.push({document:data.file,text:message});consoleState.revision++;__log(message)},
+    consoleClear(){if(consoleState.messages.length){consoleState.messages.length=0;consoleState.revision++;}},
     dataObjects(){return cloneVal(data.attachments||[])},
     exportDataObject(params){if(typeof params==='string')params={cName:params};const result=JSON.parse(__attachment(JSON.stringify(params)));attachmentExports.push(result);},
     print(params){const result=JSON.parse(__print(JSON.stringify({params,state:JSON.parse(__host.snapshot())})));printJobs.push(result);return undefined},
@@ -1376,7 +1329,7 @@ var __host = (function () {
       syncDesktopClock(this);
       let due=false;
       for(const timer of timers.values())if(timer.at<=clock){due=true;break;}
-      return [revision,!!globalThis.dirty,globalThis.pageNum,due,consoleRevision,!!consoleState.visible];
+      return [revision,!!globalThis.dirty,globalThis.pageNum,due,consoleState.revision,!!consoleState.visible];
     },
     ready(){
       let n=0;
@@ -1422,18 +1375,8 @@ var __host = (function () {
         const f=fields[n];
         if(!f)continue;
         dirtyList.push(n);
-        if(!f._metaDirty&&!f._richText&&f._kind!=='Ch'){
-          const val=f._numVal;
-          const valStr=String(f._raw);
-          dirtyObj[n]={
-            value:Array.isArray(val)?val:valStr,
-            formatted:f._formatted===undefined?valStr:f._formatted,
-            appearanceDirty:!!f._appearanceDirty
-          };
-        }else{
-          dirtyObj[n]=fieldSnapshotEntry(f);
-          if(f._icon&&f._icon.asset)assets[f._icon.asset.id]=f._icon.asset;
-        }
+        dirtyObj[n]=fieldSnapshotEntry(f);
+        if(f._icon&&f._icon.asset)assets[f._icon.asset.id]=f._icon.asset;
       }
       const out={__structure:journal,__dirtyFields:dirtyList,fields:dirtyObj};
       if(orderDirty)out.__order=data.order;

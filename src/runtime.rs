@@ -54,64 +54,6 @@ fn is_default_export_values(v: &[String]) -> bool {
     v.is_empty() || (v.len() == 1 && v[0] == "Yes")
 }
 
-#[cfg(test)]
-#[derive(serde::Serialize)]
-struct CompactWidget<'a> {
-    id: lopdf::ObjectId,
-    page: i32,
-    rect: &'a [f64],
-    flags: i64,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    actions: BTreeMap<&'a str, usize>,
-}
-
-#[cfg(test)]
-#[derive(serde::Serialize)]
-struct CompactField<'a> {
-    kind: &'a str,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    flags: i64,
-    #[serde(skip_serializing_if = "is_empty_value")]
-    value: &'a Value,
-    #[serde(skip_serializing_if = "is_empty_value")]
-    default_value: &'a Value,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    user_name: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    submit_name: &'a str,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    alignment: i64,
-    #[serde(skip_serializing_if = "is_zero_i32")]
-    display: i32,
-    #[serde(skip_serializing_if = "is_zero_f64")]
-    text_size: f64,
-    #[serde(skip_serializing_if = "is_helvetica")]
-    text_font: &'a str,
-    #[serde(skip_serializing_if = "is_default_text_color")]
-    text_color: &'a Value,
-    #[serde(skip_serializing_if = "is_transparent_color")]
-    fill_color: &'a Value,
-    #[serde(skip_serializing_if = "is_transparent_color")]
-    stroke_color: &'a Value,
-    #[serde(skip_serializing_if = "is_one_f64")]
-    line_width: f64,
-    #[serde(skip_serializing_if = "is_solid")]
-    border_style: &'a str,
-    rich_metadata: &'a Value,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    widgets: Vec<CompactWidget<'a>>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    actions: BTreeMap<&'a str, usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    items: &'a Vec<Value>,
-    #[serde(skip_serializing_if = "is_default_export_values")]
-    export_values: &'a Vec<String>,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    caption: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    icon_key: Option<&'a str>,
-}
-
 fn json_value_to_js<'js>(ctx: &Ctx<'js>, v: &Value) -> rquickjs::Result<rquickjs::Value<'js>> {
     match v {
         Value::Null => Ok(rquickjs::Value::new_null(ctx.clone())),
@@ -256,125 +198,8 @@ static SCRIPT_BYTECODE_CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<[u8]>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const MAX_CACHED_SCRIPTS: usize = 128;
 
-#[cfg(test)]
-fn is_zero_i64(v: &i64) -> bool {
-    *v == 0
-}
-#[cfg(test)]
-fn is_zero_i32(v: &i32) -> bool {
-    *v == 0
-}
-#[cfg(test)]
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
-}
 fn is_one_f64(v: &f64) -> bool {
     (*v - 1.0).abs() < 1e-12
-}
-#[cfg(test)]
-fn is_helvetica(v: &&str) -> bool {
-    *v == "Helvetica"
-}
-#[cfg(test)]
-fn is_solid(v: &&str) -> bool {
-    *v == "solid"
-}
-
-#[cfg(test)]
-fn intern_action<'a>(
-    code: &'a str,
-    table: &mut Vec<&'a str>,
-    lookup: &mut HashMap<&'a str, usize>,
-) -> usize {
-    if let Some(&idx) = lookup.get(code) {
-        idx
-    } else {
-        let idx = table.len();
-        table.push(code);
-        lookup.insert(code, idx);
-        idx
-    }
-}
-
-#[cfg(test)]
-fn compact_fields<'a>(
-    fields: &'a BTreeMap<String, crate::pdf::Field>,
-) -> (BTreeMap<&'a str, CompactField<'a>>, Vec<&'a str>) {
-    let mut action_strings: Vec<&'a str> = Vec::new();
-    let mut action_lookup: HashMap<&'a str, usize> = HashMap::new();
-    let mut out = BTreeMap::new();
-    for (name, f) in fields {
-        let actions: BTreeMap<&'a str, usize> = f
-            .actions
-            .iter()
-            .map(|(k, v)| (k.as_str(), intern_action(v.as_str(), &mut action_strings, &mut action_lookup)))
-            .collect();
-        let widgets: Vec<CompactWidget<'a>> = f
-            .widgets
-            .iter()
-            .map(|w| CompactWidget {
-                id: w.id,
-                page: w.page,
-                rect: &w.rect,
-                flags: w.flags,
-                actions: w
-                    .actions
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.as_str(),
-                            intern_action(v.as_str(), &mut action_strings, &mut action_lookup),
-                        )
-                    })
-                    .collect(),
-            })
-            .collect();
-        out.insert(
-            name.as_str(),
-            CompactField {
-                kind: &f.kind,
-                flags: f.flags,
-                value: &f.value,
-                default_value: &f.default_value,
-                user_name: &f.user_name,
-                submit_name: &f.submit_name,
-                alignment: f.alignment,
-                display: f.display,
-                text_size: f.text_size,
-                text_font: &f.text_font,
-                text_color: &f.text_color,
-                fill_color: &f.fill_color,
-                stroke_color: &f.stroke_color,
-                line_width: f.line_width,
-                border_style: &f.border_style,
-                rich_metadata: &f.rich_metadata,
-                widgets,
-                actions,
-                items: &f.items,
-                export_values: &f.export_values,
-                caption: &f.caption,
-                icon_key: f.icon_key.as_deref(),
-            },
-        );
-    }
-    (out, action_strings)
-}
-
-#[cfg(test)]
-#[derive(serde::Serialize)]
-struct InitialPayload<'a> {
-    #[serde(rename = "actionStrings")]
-    action_strings: &'a [&'a str],
-    attachments: &'a [Value],
-    bookmarks: &'a Value,
-    fields: &'a BTreeMap<&'a str, CompactField<'a>>,
-    file: &'a str,
-    info: &'a Value,
-    order: &'a [crate::pdf::CalculationEntry],
-    pages: usize,
-    path: &'a Value,
-    templates: &'a BTreeMap<&'a str, bool>,
-    trace: &'a [&'a str],
 }
 
 #[derive(serde::Serialize)]
@@ -453,6 +278,21 @@ struct BudgetPauseGuard {
 }
 
 impl ExecutionBudget {
+    pub(super) fn is_expired(&self) -> bool {
+        let deadline_ns = self.deadline_ns.load(std::sync::atomic::Ordering::Relaxed);
+        if deadline_ns == 0 {
+            return false;
+        }
+        let elapsed_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if elapsed_ns >= deadline_ns {
+            self.timed_out
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     fn new(limit: Duration) -> Self {
         Self {
             limit,
@@ -1366,17 +1206,22 @@ impl Runtime {
         )?;
         to_source::install_fast_string_replace(&ctx)?;
         ctx.globals().set("__fastReplaceInstalled", true)?;
+        let to_source_budget = services.budget.clone();
         ctx.globals().set(
             "__toSource",
-            Function::new(ctx.clone(), to_source::native_to_source)?,
-        )?;
-        ctx.globals().set(
-            "__tryParseJsonReturn",
-            Function::new(ctx.clone(), to_source::try_parse_json_return)?,
-        )?;
-        ctx.globals().set(
-            "__clonePureJson",
-            Function::new(ctx.clone(), to_source::clone_pure_json)?,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      val: rquickjs::Value<'js>,
+                      on_error: rquickjs::function::Opt<Function<'js>>| {
+                    to_source::native_to_source_with_budget(
+                        ctx,
+                        val,
+                        on_error,
+                        to_source_budget.as_ref(),
+                    )
+                },
+            )?,
         )?;
         ctx.globals().set(
             "__roundRichMetric",
@@ -1398,8 +1243,6 @@ impl Runtime {
         let remove_template = ctx.globals().remove("__templateData");
         let remove_field_data = ctx.globals().remove("__fieldData");
         let remove_to_source = ctx.globals().remove("__toSource");
-        let remove_try_json = ctx.globals().remove("__tryParseJsonReturn");
-        let remove_clone_json = ctx.globals().remove("__clonePureJson");
         let remove_fast_replace = ctx.globals().remove("__fastReplaceInstalled");
         let remove_icon_key = ctx.globals().remove("__iconKey");
         init?;
@@ -1407,8 +1250,6 @@ impl Runtime {
         remove_template?;
         remove_field_data?;
         remove_to_source?;
-        remove_try_json?;
-        remove_clone_json?;
         remove_fast_replace?;
         remove_icon_key?;
         for (name, code) in &pdf.scripts {
@@ -1489,7 +1330,7 @@ impl Runtime {
                     code_cstr.as_ptr(),
                     code.len() as _,
                     name_cstr.as_ptr(),
-                    (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY)
+                    (rquickjs::qjs::JS_EVAL_TYPE_INDIRECT | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY)
                         as i32,
                 );
                 if rquickjs::qjs::JS_IsException(compiled) {
@@ -1521,16 +1362,7 @@ impl Runtime {
             };
             let res = rquickjs::qjs::JS_EvalFunction(raw_ctx, func_obj);
             if rquickjs::qjs::JS_IsException(res) {
-                let err = Self::format_js_exception(ctx, rquickjs::Error::Exception);
-                let msg = err.to_string();
-                // Indirect `eval` scopes top-level `const`/`let` per script so a
-                // later script can shadow an earlier `var`/`const` binding; if
-                // `JS_EVAL_TYPE_GLOBAL` reports a redeclaration, run via indirect
-                // `eval` to preserve Acrobat script isolation semantics.
-                if msg.contains("redeclaration of") || msg.contains("already been declared") {
-                    return Self::exec_script_in(ctx, filename, code);
-                }
-                return Err(err);
+                return Err(Self::format_js_exception(ctx, rquickjs::Error::Exception));
             }
             rquickjs::qjs::JS_FreeValue(raw_ctx, res);
         }
@@ -1663,14 +1495,11 @@ impl Runtime {
         })
     }
     pub fn snapshot(&self) -> Result<Value> {
-        let gc_needed = self
-            .js
-            .with(|ctx| -> rquickjs::Result<bool> {
-                let host: rquickjs::Object = ctx.globals().get("__host")?;
-                let func: Function = host.get("takeGcNeeded")?;
-                func.call((rquickjs::function::This(host),))
-            })
-            .unwrap_or(true);
+        let gc_needed = self.with_budget(|ctx| {
+            let (host, func) = Self::host_method(&ctx, "takeGcNeeded")?;
+            func.call::<_, bool>((rquickjs::function::This(host),))
+                .map_err(|e| Self::format_js_exception(&ctx, e))
+        })?;
         if gc_needed {
             self.engine.run_gc();
         }
@@ -3259,15 +3088,23 @@ mod tests {
             .map(|k| (k.as_str(), true))
             .collect();
 
-        let (compact, action_strings) = compact_fields(&pdf.fields);
-        let typed_json = serde_json::to_string(&InitialPayload {
-            action_strings: &action_strings,
+        let field_names: Vec<&str> = pdf.fields.keys().map(String::as_str).collect();
+        let format_names: Vec<&str> = pdf
+            .fields
+            .iter()
+            .filter(|(_, f)| f.actions.get("F").is_some_and(|c| !c.is_empty()))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let page_field_names: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
+        let typed_json = serde_json::to_string(&LazyInitialPayload {
             attachments: &serde_json::to_value(&attachments)
                 .unwrap()
                 .as_array()
                 .unwrap()[..],
             bookmarks: &pdf.bookmarks,
-            fields: &compact,
+            field_names: &field_names,
+            format_names: &format_names,
+            page_field_names: &page_field_names,
             file: exposed_file,
             info: &pdf.info,
             order: &order,
@@ -3294,28 +3131,34 @@ mod tests {
         // Attachments must never serialize raw `bytes`.
         assert!(parsed_typed["attachments"][0].get("bytes").is_none());
 
-        // Field/template key order and hydrated Acrobat host state match the legacy `json!` payload.
-        let engine = Engine::new().unwrap();
-        let context = Context::full(&engine).unwrap();
-        context.with(|ctx| {
-            ctx.globals().set("__a", typed_json.clone()).unwrap();
-            ctx.globals().set("__b", legacy.to_string()).unwrap();
-            let same_order: bool = ctx
-                .eval(
-                    r#"
-                    var a = JSON.parse(__a), b = JSON.parse(__b);
-                    JSON.stringify(Object.keys(a.fields)) === JSON.stringify(Object.keys(b.fields))
-                        && JSON.stringify(Object.keys(a.templates)) === JSON.stringify(Object.keys(b.templates))
-                    "#,
+        // Verify production LazyInitialPayload + __fieldData hydrates to the exact
+        // same full snapshot as the legacy eager `json!` payload.
+        let pdf = Arc::new(pdf);
+        fn register_field_loader<'js>(ctx: &Ctx<'js>, pdf_ref: Arc<Pdf>) {
+            ctx.globals()
+                .set(
+                    "__fieldData",
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<rquickjs::Value<'js>> {
+                            let Some(field) = pdf_ref.fields.get(&name) else {
+                                return Ok(rquickjs::Value::new_null(ctx));
+                            };
+                            build_js_field_data(&ctx, field)
+                        },
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
-            assert!(same_order);
-        });
-        // Verify compact and legacy payloads hydrate to identical full snapshots in acrobat.js.
-        let hydrate = |payload: String| -> Value {
+        }
+        let hydrate = |payload: String, with_lazy_loader: bool| -> Value {
             let eng = Engine::new().unwrap();
             let c = Context::full(&eng).unwrap();
+            let pdf_ref = Arc::clone(&pdf);
             c.with(|ctx| {
+                if with_lazy_loader {
+                    register_field_loader(&ctx, pdf_ref);
+                }
                 ctx.globals().set("__initial", payload).unwrap();
                 ctx.eval::<(), _>(concat!(include_str!("acrobat.js"), "\nvoid 0;"))
                     .unwrap();
@@ -3323,7 +3166,7 @@ mod tests {
                 serde_json::from_str(&s).unwrap()
             })
         };
-        assert_eq!(hydrate(typed_json), hydrate(legacy.to_string()));
+        assert_eq!(hydrate(typed_json, true), hydrate(legacy.to_string(), false));
 
         // Each lazily serialized template matches its `json!(tpl)` value.
         for tpl in pdf.templates().unwrap().values() {

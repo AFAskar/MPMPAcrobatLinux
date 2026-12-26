@@ -324,15 +324,23 @@ struct MiniPdf<'a> {
     obj_streams: HashMap<u32, CachedObjStm>,
 }
 
+const MAX_XREF_ENTRIES: usize = 2_000_000;
+const MAX_OBJSTM_ENTRIES: usize = 200_000;
+const MAX_PAGE_TREE_DEPTH: usize = 64;
+
 #[inline]
-fn xref_insert_if_empty(xref: &mut Vec<Option<XrefEntry>>, id: u32, entry: XrefEntry) {
-    let idx = id as usize;
+fn xref_insert_if_empty(xref: &mut Vec<Option<XrefEntry>>, id: u32, entry: XrefEntry) -> Option<()> {
+    let idx = usize::try_from(id).ok()?;
+    if idx >= MAX_XREF_ENTRIES {
+        return None;
+    }
     if idx >= xref.len() {
         xref.resize(idx + 1, None);
     }
     if xref[idx].is_none() {
         xref[idx] = Some(entry);
     }
+    Some(())
 }
 
 fn read_be_uint(bytes: &[u8]) -> u64 {
@@ -382,24 +390,28 @@ impl<'a> MiniPdf<'a> {
                         p.pos += 7;
                         break;
                     }
-                    let start_id = p.read_u64()? as u32;
-                    let count = p.read_u64()? as u32;
+                    let start_id = u32::try_from(p.read_u64()?).ok()?;
+                    let count = u32::try_from(p.read_u64()?).ok()?;
                     let end_id = start_id.checked_add(count)?;
-                    if (end_id as usize) > xref.len() {
-                        xref.resize(end_id as usize, None);
+                    let end_usize = usize::try_from(end_id).ok()?;
+                    if end_usize > MAX_XREF_ENTRIES {
+                        return None;
+                    }
+                    if end_usize > xref.len() {
+                        xref.resize(end_usize, None);
                     }
                     for i in 0..count {
-                        let offset = p.read_u64()? as u32;
-                        let generation = p.read_u64()? as u16;
+                        let offset = u32::try_from(p.read_u64()?).ok()?;
+                        let generation = u16::try_from(p.read_u64()?).ok()?;
                         let kind = p.read_token()?;
-                        let id = start_id + i;
+                        let id = start_id.checked_add(i)?;
                         max_id = max_id.max(id);
                         if kind == b"n" {
                             xref_insert_if_empty(
                                 &mut xref,
                                 id,
                                 XrefEntry::Normal { offset, generation },
-                            );
+                            )?;
                         } else if kind == b"f" {
                             xref_insert_if_empty(
                                 &mut xref,
@@ -409,7 +421,7 @@ impl<'a> MiniPdf<'a> {
                                 } else {
                                     XrefEntry::Free
                                 },
-                            );
+                            )?;
                         } else {
                             return None;
                         }
@@ -453,12 +465,16 @@ impl<'a> MiniPdf<'a> {
                     return None;
                 }
                 let size = stream.dict.get(b"Size").ok()?.as_i64().ok()?;
-                if size > 0 {
-                    let s = size as usize;
-                    if s > xref.len() && s <= 2_000_000 {
+                let size_u32 = u32::try_from(size).ok()?;
+                if size_u32 > 0 {
+                    let s = usize::try_from(size_u32).ok()?;
+                    if s > MAX_XREF_ENTRIES {
+                        return None;
+                    }
+                    if s > xref.len() {
                         xref.resize(s, None);
                     }
-                    max_id = max_id.max((size - 1) as u32);
+                    max_id = max_id.max(size_u32 - 1);
                 }
                 let data = if stream.dict.has(b"Filter") {
                     stream.decompressed_content().ok()?
@@ -472,11 +488,13 @@ impl<'a> MiniPdf<'a> {
                         }
                         let mut pairs = Vec::with_capacity(idx_arr.len() / 2);
                         for pair in idx_arr.chunks_exact(2) {
-                            pairs.push((pair[0].as_i64().ok()? as u32, pair[1].as_i64().ok()? as u32));
+                            let s_id = u32::try_from(pair[0].as_i64().ok()?).ok()?;
+                            let cnt = u32::try_from(pair[1].as_i64().ok()?).ok()?;
+                            pairs.push((s_id, cnt));
                         }
                         pairs
                     } else {
-                        vec![(0, size as u32)]
+                        vec![(0, size_u32)]
                     };
                 let mut pos = 0usize;
                 for (start_id, count) in index_pairs {
@@ -508,27 +526,27 @@ impl<'a> MiniPdf<'a> {
                                     } else {
                                         XrefEntry::Free
                                     },
-                                );
+                                )?;
                             }
                             1 => {
                                 xref_insert_if_empty(
                                     &mut xref,
                                     id,
                                     XrefEntry::Normal {
-                                        offset: f2 as u32,
-                                        generation: f3 as u16,
+                                        offset: u32::try_from(f2).ok()?,
+                                        generation: u16::try_from(f3).ok()?,
                                     },
-                                );
+                                )?;
                             }
                             2 => {
                                 xref_insert_if_empty(
                                     &mut xref,
                                     id,
                                     XrefEntry::Compressed {
-                                        container: f2 as u32,
-                                        index: f3 as u16,
+                                        container: u32::try_from(f2).ok()?,
+                                        index: u16::try_from(f3).ok()?,
                                     },
-                                );
+                                )?;
                             }
                             _ => {}
                         }
@@ -664,14 +682,14 @@ impl<'a> MiniPdf<'a> {
                     } else {
                         stream.content.clone()
                     };
-                    if first > data.len() {
+                    if first > data.len() || count > MAX_OBJSTM_ENTRIES || count > first / 3 {
                         return None;
                     }
                     let mut header = Parser::new(&data[..first], 0);
                     let mut offsets = HashMap::with_capacity(count);
                     for _ in 0..count {
-                        let oid = header.read_u64()? as u32;
-                        let rel = header.read_u64()? as usize;
+                        let oid = u32::try_from(header.read_u64()?).ok()?;
+                        let rel = usize::try_from(header.read_u64()?).ok()?;
                         offsets.insert(oid, rel);
                     }
                     self.obj_streams.insert(
@@ -710,7 +728,12 @@ impl<'a> MiniPdf<'a> {
         target: &mut usize,
         inherited_resources: Option<Object>,
         inherited_rotate: i64,
+        depth: usize,
+        visited: &mut std::collections::HashSet<u32>,
     ) -> Option<(ObjectId, Dictionary, Option<Object>, i64)> {
+        if depth >= MAX_PAGE_TREE_DEPTH || !visited.insert(node_id.0) {
+            return None;
+        }
         let dict = self.get_object(node_id, false)?.as_dict().ok()?.clone();
         let kind = dict.get(b"Type").ok()?.as_name().ok()?;
         let resources = dict
@@ -724,6 +747,7 @@ impl<'a> MiniPdf<'a> {
             .and_then(|v| v.as_i64().ok())
             .unwrap_or(inherited_rotate);
         if kind == b"Page" {
+            visited.remove(&node_id.0);
             if *target == 0 {
                 return Some((node_id, dict, resources, rotate));
             }
@@ -734,6 +758,7 @@ impl<'a> MiniPdf<'a> {
             if let Ok(count) = dict.get(b"Count").and_then(Object::as_i64) {
                 if count >= 0 && (*target as i64) >= count {
                     *target -= count as usize;
+                    visited.remove(&node_id.0);
                     return None;
                 }
             }
@@ -741,11 +766,20 @@ impl<'a> MiniPdf<'a> {
             let kids = self.resolve_obj(&kids_obj, false)?.as_array().ok()?.clone();
             for kid in kids {
                 let kid_id = kid.as_reference().ok()?;
-                if let Some(found) = self.find_page(kid_id, target, resources.clone(), rotate) {
+                if let Some(found) = self.find_page(
+                    kid_id,
+                    target,
+                    resources.clone(),
+                    rotate,
+                    depth + 1,
+                    visited,
+                ) {
+                    visited.remove(&node_id.0);
                     return Some(found);
                 }
             }
         }
+        visited.remove(&node_id.0);
         None
     }
 }
@@ -837,8 +871,15 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
     let catalog = mini.get_object(root_id, false)?.as_dict().ok()?.clone();
     let pages_id = catalog.get(b"Pages").ok()?.as_reference().ok()?;
     let mut remaining_target = target_idx;
-    let (page_id, mut page_dict, inherited_resources, rotate) =
-        mini.find_page(pages_id, &mut remaining_target, None, 0)?;
+    let mut visited_pages = std::collections::HashSet::new();
+    let (page_id, mut page_dict, inherited_resources, rotate) = mini.find_page(
+        pages_id,
+        &mut remaining_target,
+        None,
+        0,
+        0,
+        &mut visited_pages,
+    )?;
 
     let annots_obj = page_dict.get(b"Annots").ok()?.clone();
     let annots_arr = mini
@@ -921,45 +962,57 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
         // Resolve /AP /N appearance Form XObject stream reference.
         let mut ap_stream_id: Option<ObjectId> = None;
         let mut needs_fallback = false;
+        let resolve_ap_subdict = |mini: &mut MiniPdf<'_>,
+                                  wd: &Dictionary,
+                                  sub: &Dictionary,
+                                  ap_stream_id: &mut Option<ObjectId>,
+                                  needs_fallback: &mut bool| {
+            let as_resolved = wd
+                .get(b"AS")
+                .ok()
+                .and_then(|v| mini.resolve_obj(v, false));
+            let Some(Object::Name(as_name)) = as_resolved else {
+                *needs_fallback = true;
+                return;
+            };
+            match sub.get(&as_name) {
+                Ok(Object::Reference(state_id)) => {
+                    if matches!(mini.get_object(*state_id, false), Some(Object::Stream(_))) {
+                        *ap_stream_id = Some(*state_id);
+                    } else {
+                        *needs_fallback = true;
+                    }
+                }
+                Err(_) if as_name.as_slice() == b"Off" => {
+                    if widget_has_fallback_visual(mini, wd) {
+                        *needs_fallback = true;
+                    }
+                }
+                _ => *needs_fallback = true,
+            }
+        };
         if let Ok(ap_obj) = wd.get(b"AP") {
             if let Some(Object::Dictionary(ap)) = mini.resolve_obj(ap_obj, false) {
                 if let Ok(n_obj) = ap.get(b"N") {
                     match n_obj {
-                        Object::Reference(id) => {
-                            match mini.get_object(*id, false) {
-                                Some(Object::Stream(_)) => ap_stream_id = Some(*id),
-                                Some(Object::Dictionary(sub)) => {
-                                    // Appearance state subdictionary (e.g. checkbox/radio).
-                                    if let Ok(as_name) = wd.get(b"AS").and_then(Object::as_name) {
-                                        if let Ok(Object::Reference(state_id)) = sub.get(as_name) {
-                                            if matches!(
-                                                mini.get_object(*state_id, false),
-                                                Some(Object::Stream(_))
-                                            ) {
-                                                ap_stream_id = Some(*state_id);
-                                            } else {
-                                                needs_fallback = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => needs_fallback = true,
-                            }
-                        }
-                        Object::Dictionary(sub) => {
-                            if let Ok(as_name) = wd.get(b"AS").and_then(Object::as_name) {
-                                if let Ok(Object::Reference(state_id)) = sub.get(as_name) {
-                                    if matches!(
-                                        mini.get_object(*state_id, false),
-                                        Some(Object::Stream(_))
-                                    ) {
-                                        ap_stream_id = Some(*state_id);
-                                    } else {
-                                        needs_fallback = true;
-                                    }
-                                }
-                            }
-                        }
+                        Object::Reference(id) => match mini.get_object(*id, false) {
+                            Some(Object::Stream(_)) => ap_stream_id = Some(*id),
+                            Some(Object::Dictionary(sub)) => resolve_ap_subdict(
+                                &mut mini,
+                                &wd,
+                                &sub,
+                                &mut ap_stream_id,
+                                &mut needs_fallback,
+                            ),
+                            _ => needs_fallback = true,
+                        },
+                        Object::Dictionary(sub) => resolve_ap_subdict(
+                            &mut mini,
+                            &wd,
+                            sub,
+                            &mut ap_stream_id,
+                            &mut needs_fallback,
+                        ),
                         _ => needs_fallback = true,
                     }
                 } else if widget_has_fallback_visual(&mut mini, &wd) {

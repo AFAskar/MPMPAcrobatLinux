@@ -121,14 +121,53 @@ impl<'js> Protos<'js> {
     }
 }
 
+const MAX_TO_SOURCE_DEPTH: usize = 128;
+const MAX_TO_SOURCE_ITEMS: usize = 2_000_000;
+const MAX_TO_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+struct SourceState<'a> {
+    seen: Vec<usize>,
+    items: usize,
+    out: String,
+    budget: Option<&'a super::ExecutionBudget>,
+}
+
+impl<'a> SourceState<'a> {
+    fn check_step<'js>(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+        self.items += 1;
+        if self.items > MAX_TO_SOURCE_ITEMS {
+            return Err(Exception::throw_range(ctx, "toSource item limit exceeded"));
+        }
+        if self.out.len() > MAX_TO_SOURCE_BYTES {
+            return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+        }
+        if self.items & 0xFFF == 0 {
+            if let Some(budget) = self.budget {
+                if budget.is_expired() {
+                    return Err(Exception::throw_message(ctx, "interrupted"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_bytes<'js>(&self, ctx: &Ctx<'js>, extra: usize) -> rquickjs::Result<()> {
+        if self.out.len().saturating_add(extra) > MAX_TO_SOURCE_BYTES {
+            return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+        }
+        Ok(())
+    }
+}
+
 unsafe fn write_raw_value<'js>(
     ctx: &Ctx<'js>,
     raw_ctx: *mut qjs::JSContext,
     raw: qjs::JSValue,
     protos: &Protos<'js>,
-    seen: &mut Vec<usize>,
-    out: &mut String,
+    state: &mut SourceState<'_>,
 ) -> rquickjs::Result<()> {
+    state.check_step(ctx)?;
+    let out = &mut state.out;
     let tag = qjs::JS_VALUE_GET_NORM_TAG(raw);
     match tag {
         qjs::JS_TAG_UNINITIALIZED | qjs::JS_TAG_UNDEFINED => {
@@ -182,6 +221,11 @@ unsafe fn write_raw_value<'js>(
                 return Err(rquickjs::Error::Exception);
             }
             let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
+            if state.check_bytes(ctx, slice.len()).is_err() {
+                qjs::JS_FreeCString(raw_ctx, cstr);
+                return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+            }
+            let out = &mut state.out;
             if let Ok(s) = std::str::from_utf8(slice) {
                 push_source_string(out, s);
             } else {
@@ -199,41 +243,52 @@ unsafe fn write_raw_value<'js>(
                     return Err(rquickjs::Error::Exception);
                 }
                 let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-                out.push_str(&String::from_utf8_lossy(slice));
+                if state.check_bytes(ctx, slice.len()).is_err() {
+                    qjs::JS_FreeCString(raw_ctx, cstr);
+                    return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+                }
+                state.out.push_str(&String::from_utf8_lossy(slice));
                 qjs::JS_FreeCString(raw_ctx, cstr);
                 return Ok(());
             }
             let ptr_id = qjs::JS_VALUE_GET_PTR(raw) as usize;
             if qjs::JS_IsArray(raw) {
-                if seen.contains(&ptr_id) {
+                if state.seen.contains(&ptr_id) {
                     return Err(Exception::throw_message(ctx, "cyclic toSource"));
                 }
-                seen.push(ptr_id);
+                if state.seen.len() >= MAX_TO_SOURCE_DEPTH {
+                    return Err(Exception::throw_range(ctx, "Maximum call stack size exceeded"));
+                }
+                state.seen.push(ptr_id);
                 let mut arr_len = 0i64;
                 if qjs::JS_GetLength(raw_ctx, raw, &mut arr_len) < 0 {
-                    seen.pop();
+                    state.seen.pop();
                     return Err(rquickjs::Error::Exception);
                 }
-                let len = arr_len.max(0) as u32;
-                out.push('[');
+                if arr_len < 0 || (arr_len as usize) > MAX_TO_SOURCE_ITEMS {
+                    state.seen.pop();
+                    return Err(Exception::throw_range(ctx, "toSource array length limit exceeded"));
+                }
+                let len = arr_len as u32;
+                state.out.push('[');
                 for i in 0..len {
                     if i > 0 {
-                        out.push(',');
+                        state.out.push(',');
                     }
                     let item = qjs::JS_GetPropertyUint32(raw_ctx, raw, i);
                     if qjs::JS_IsException(item) {
-                        seen.pop();
+                        state.seen.pop();
                         return Err(rquickjs::Error::Exception);
                     }
-                    let res = write_raw_value(ctx, raw_ctx, item, protos, seen, out);
+                    let res = write_raw_value(ctx, raw_ctx, item, protos, state);
                     qjs::JS_FreeValue(raw_ctx, item);
                     if res.is_err() {
-                        seen.pop();
+                        state.seen.pop();
                         return res;
                     }
                 }
-                out.push(']');
-                seen.pop();
+                state.out.push(']');
+                state.seen.pop();
                 return Ok(());
             }
 
@@ -300,15 +355,18 @@ unsafe fn write_raw_value<'js>(
                 }
             }
 
-            if seen.contains(&ptr_id) {
+            if state.seen.contains(&ptr_id) {
                 return Err(Exception::throw_message(ctx, "cyclic toSource"));
             }
-            let is_root = seen.is_empty();
-            seen.push(ptr_id);
-            if is_root {
-                out.push('(');
+            if state.seen.len() >= MAX_TO_SOURCE_DEPTH {
+                return Err(Exception::throw_range(ctx, "Maximum call stack size exceeded"));
             }
-            out.push('{');
+            let is_root = state.seen.is_empty();
+            state.seen.push(ptr_id);
+            if is_root {
+                state.out.push('(');
+            }
+            state.out.push('{');
             let mut ptab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut plen: u32 = 0;
             if qjs::JS_GetOwnPropertyNames(
@@ -319,7 +377,7 @@ unsafe fn write_raw_value<'js>(
                 (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as i32,
             ) < 0
             {
-                seen.pop();
+                state.seen.pop();
                 return Err(rquickjs::Error::Exception);
             }
             let props = if plen > 0 && !ptab.is_null() {
@@ -330,7 +388,7 @@ unsafe fn write_raw_value<'js>(
             let mut res: rquickjs::Result<()> = Ok(());
             for (i, prop) in props.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    state.out.push(',');
                 }
                 let mut klen: qjs::size_t = 0;
                 let kptr = qjs::JS_AtomToCStringLen(raw_ctx, &mut klen, prop.atom);
@@ -339,20 +397,25 @@ unsafe fn write_raw_value<'js>(
                     break;
                 }
                 let kslice = std::slice::from_raw_parts(kptr.cast::<u8>(), klen as usize);
+                if state.check_bytes(ctx, kslice.len()).is_err() {
+                    qjs::JS_FreeCString(raw_ctx, kptr);
+                    res = Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+                    break;
+                }
                 if let Ok(ks) = std::str::from_utf8(kslice) {
-                    push_source_string(out, ks);
+                    push_source_string(&mut state.out, ks);
                 } else {
                     let owned = String::from_utf8_lossy(kslice);
-                    push_source_string(out, &owned);
+                    push_source_string(&mut state.out, &owned);
                 }
                 qjs::JS_FreeCString(raw_ctx, kptr);
-                out.push(':');
+                state.out.push(':');
                 let v = qjs::JS_GetProperty(raw_ctx, raw, prop.atom);
                 if qjs::JS_IsException(v) {
                     res = Err(rquickjs::Error::Exception);
                     break;
                 }
-                let wres = write_raw_value(ctx, raw_ctx, v, protos, seen, out);
+                let wres = write_raw_value(ctx, raw_ctx, v, protos, state);
                 qjs::JS_FreeValue(raw_ctx, v);
                 if wres.is_err() {
                     res = wres;
@@ -362,11 +425,11 @@ unsafe fn write_raw_value<'js>(
             if !ptab.is_null() {
                 qjs::JS_FreePropertyEnum(raw_ctx, ptab, plen);
             }
-            seen.pop();
+            state.seen.pop();
             res?;
-            out.push('}');
+            state.out.push('}');
             if is_root {
-                out.push(')');
+                state.out.push(')');
             }
             Ok(())
         }
@@ -374,26 +437,33 @@ unsafe fn write_raw_value<'js>(
             let dup = qjs::JS_DupValue(raw_ctx, raw);
             let val = Value::from_raw(ctx.clone(), dup);
             if let Some(s) = ctx.json_stringify(val)? {
-                out.push_str(&s.to_string()?);
+                let text = s.to_string()?;
+                state.check_bytes(ctx, text.len())?;
+                state.out.push_str(&text);
             } else {
-                out.push_str("undefined");
+                state.out.push_str("undefined");
             }
             Ok(())
         }
     }
 }
 
-pub(super) fn native_to_source<'js>(
+pub(super) fn native_to_source_with_budget<'js>(
     ctx: Ctx<'js>,
     val: Value<'js>,
     on_error: rquickjs::function::Opt<Function<'js>>,
+    budget: Option<&super::ExecutionBudget>,
 ) -> rquickjs::Result<String> {
     let protos = Protos::from_ctx(&ctx, on_error.0)?;
-    let mut out = String::with_capacity(256);
-    let mut seen = Vec::with_capacity(16);
+    let mut state = SourceState {
+        seen: Vec::with_capacity(16),
+        items: 0,
+        out: String::with_capacity(256),
+        budget,
+    };
     let raw_ctx = ctx.as_raw().as_ptr();
-    unsafe { write_raw_value(&ctx, raw_ctx, val.as_raw(), &protos, &mut seen, &mut out)? };
-    Ok(out)
+    unsafe { write_raw_value(&ctx, raw_ctx, val.as_raw(), &protos, &mut state)? };
+    Ok(state.out)
 }
 
 unsafe extern "C" fn fast_string_replace(
@@ -412,235 +482,6 @@ unsafe extern "C" fn fast_string_replace(
         *func_data
     };
     qjs::JS_Call(ctx, target_fn, this_val, argc, argv)
-}
-
-/// Fast scan checking whether `b"__proto__"` appears anywhere in `haystack`.
-#[inline]
-fn contains_proto_key(haystack: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"__proto__";
-    if haystack.len() < NEEDLE.len() {
-        return false;
-    }
-    let mut i = 0;
-    let limit = haystack.len() - NEEDLE.len();
-    while i <= limit {
-        if haystack[i] == b'_' && &haystack[i..i + NEEDLE.len()] == NEEDLE {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Zero-copy native C parser for pure-JSON `Function("return (<json>)")` bodies.
-/// Returns `undefined` if `body` is not a pure JSON object/array literal or
-/// contains `"__proto__"`, so the caller falls back to native `Function`.
-pub(super) fn try_parse_json_return<'js>(
-    ctx: Ctx<'js>,
-    body: Value<'js>,
-) -> rquickjs::Result<Value<'js>> {
-    let raw_ctx = ctx.as_raw().as_ptr();
-    let raw_body = body.as_raw();
-    if unsafe { !qjs::JS_IsString(raw_body) } {
-        return Ok(Value::new_undefined(ctx));
-    }
-    unsafe {
-        let mut len: qjs::size_t = 0;
-        let cstr = qjs::JS_ToCStringLen2(raw_ctx, &mut len, raw_body, false);
-        if cstr.is_null() {
-            return Err(rquickjs::Error::Exception);
-        }
-        let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-        let parsed = (|| -> Option<qjs::JSValue> {
-            let mut s = slice.strip_prefix(b"return ")?;
-            while let Some(&first) = s.first() {
-                if first.is_ascii_whitespace() {
-                    s = &s[1..];
-                } else {
-                    break;
-                }
-            }
-            while let Some(&last) = s.last() {
-                if last.is_ascii_whitespace() {
-                    s = &s[..s.len() - 1];
-                } else {
-                    break;
-                }
-            }
-            if s.len() >= 2 && s[0] == b'(' && s[s.len() - 1] == b')' {
-                s = &s[1..s.len() - 1];
-                while let Some(&first) = s.first() {
-                    if first.is_ascii_whitespace() {
-                        s = &s[1..];
-                    } else {
-                        break;
-                    }
-                }
-                while let Some(&last) = s.last() {
-                    if last.is_ascii_whitespace() {
-                        s = &s[..s.len() - 1];
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if s.len() < 2 || (s[0] != b'{' && s[0] != b'[') || contains_proto_key(s) {
-                return None;
-            }
-            // JS_ParseJSON requires NUL-terminated input at `buf[buf_len] == 0`.
-            // If `s` already ends at the NUL terminator of `cstr`, parse in-place
-            // with zero allocation; otherwise copy only `s` + NUL.
-            let val = if s.as_ptr().add(s.len()) == slice.as_ptr().add(slice.len()) {
-                qjs::JS_ParseJSON(
-                    raw_ctx,
-                    s.as_ptr().cast(),
-                    s.len() as _,
-                    c"<json>".as_ptr(),
-                )
-            } else {
-                let mut buf = Vec::with_capacity(s.len() + 1);
-                buf.extend_from_slice(s);
-                buf.push(0);
-                qjs::JS_ParseJSON(
-                    raw_ctx,
-                    buf.as_ptr().cast(),
-                    s.len() as _,
-                    c"<json>".as_ptr(),
-                )
-            };
-            if qjs::JS_IsException(val) {
-                let exc = qjs::JS_GetException(raw_ctx);
-                qjs::JS_FreeValue(raw_ctx, exc);
-                return None;
-            }
-            Some(val)
-        })();
-        qjs::JS_FreeCString(raw_ctx, cstr);
-        match parsed {
-            Some(v) => Ok(Value::from_raw(ctx, v)),
-            None => Ok(Value::new_undefined(ctx)),
-        }
-    }
-}
-
-unsafe fn clone_json_raw(
-    raw_ctx: *mut qjs::JSContext,
-    raw: qjs::JSValue,
-    depth: usize,
-) -> Option<qjs::JSValue> {
-    if depth > 128 {
-        return None;
-    }
-    let tag = qjs::JS_VALUE_GET_NORM_TAG(raw);
-    if tag != qjs::JS_TAG_OBJECT {
-        return Some(qjs::JS_DupValue(raw_ctx, raw));
-    }
-    if qjs::JS_IsArray(raw) {
-        let mut arr_len = 0i64;
-        if qjs::JS_GetLength(raw_ctx, raw, &mut arr_len) < 0 {
-            return None;
-        }
-        let len = arr_len.max(0) as u32;
-        let out = qjs::JS_NewArray(raw_ctx);
-        if qjs::JS_IsException(out) {
-            return None;
-        }
-        for i in 0..len {
-            let item = qjs::JS_GetPropertyUint32(raw_ctx, raw, i);
-            if qjs::JS_IsException(item) {
-                qjs::JS_FreeValue(raw_ctx, out);
-                return None;
-            }
-            let cloned = clone_json_raw(raw_ctx, item, depth + 1);
-            qjs::JS_FreeValue(raw_ctx, item);
-            let Some(cloned) = cloned else {
-                qjs::JS_FreeValue(raw_ctx, out);
-                return None;
-            };
-            if qjs::JS_DefinePropertyValueUint32(
-                raw_ctx,
-                out,
-                i,
-                cloned,
-                qjs::JS_PROP_C_W_E as i32,
-            ) < 0
-            {
-                qjs::JS_FreeValue(raw_ctx, out);
-                return None;
-            }
-        }
-        return Some(out);
-    }
-    let out = qjs::JS_NewObject(raw_ctx);
-    if qjs::JS_IsException(out) {
-        return None;
-    }
-    let mut ptab: *mut qjs::JSPropertyEnum = ptr::null_mut();
-    let mut plen: u32 = 0;
-    if qjs::JS_GetOwnPropertyNames(
-        raw_ctx,
-        &mut ptab,
-        &mut plen,
-        raw,
-        (qjs::JS_GPN_STRING_MASK | qjs::JS_GPN_ENUM_ONLY) as i32,
-    ) < 0
-    {
-        qjs::JS_FreeValue(raw_ctx, out);
-        return None;
-    }
-    let props = if plen > 0 && !ptab.is_null() {
-        std::slice::from_raw_parts(ptab, plen as usize)
-    } else {
-        &[]
-    };
-    let mut ok = true;
-    for prop in props {
-        let v = qjs::JS_GetProperty(raw_ctx, raw, prop.atom);
-        if qjs::JS_IsException(v) {
-            ok = false;
-            break;
-        }
-        let cloned = clone_json_raw(raw_ctx, v, depth + 1);
-        qjs::JS_FreeValue(raw_ctx, v);
-        let Some(cloned) = cloned else {
-            ok = false;
-            break;
-        };
-        if qjs::JS_DefinePropertyValue(
-            raw_ctx,
-            out,
-            prop.atom,
-            cloned,
-            qjs::JS_PROP_C_W_E as i32,
-        ) < 0
-        {
-            ok = false;
-            break;
-        }
-    }
-    if !ptab.is_null() {
-        qjs::JS_FreePropertyEnum(raw_ctx, ptab, plen);
-    }
-    if !ok {
-        qjs::JS_FreeValue(raw_ctx, out);
-        return None;
-    }
-    Some(out)
-}
-
-/// Fast native C deep-cloner for immutable pure-JSON JS template graphs.
-/// Refcounts strings/primitives in O(1) while creating fresh mutable objects/arrays.
-pub(super) fn clone_pure_json<'js>(
-    ctx: Ctx<'js>,
-    val: Value<'js>,
-) -> rquickjs::Result<Value<'js>> {
-    let raw_ctx = ctx.as_raw().as_ptr();
-    unsafe {
-        match clone_json_raw(raw_ctx, val.as_raw(), 0) {
-            Some(cloned) => Ok(Value::from_raw(ctx, cloned)),
-            None => Err(rquickjs::Error::Exception),
-        }
-    }
 }
 
 /// Install a native C-level `String.prototype.replace` shim that only enters
@@ -691,8 +532,15 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
+            fn test_to_source<'js>(
+                ctx: Ctx<'js>,
+                val: Value<'js>,
+                on_error: rquickjs::function::Opt<Function<'js>>,
+            ) -> rquickjs::Result<String> {
+                native_to_source_with_budget(ctx, val, on_error, None)
+            }
             ctx.globals()
-                .set("__toSource", Function::new(ctx.clone(), native_to_source).unwrap())
+                .set("__toSource", Function::new(ctx.clone(), test_to_source).unwrap())
                 .unwrap();
             let s: String = ctx
                 .eval(
@@ -720,41 +568,19 @@ mod tests {
                 )
                 .unwrap();
             assert!(cyclic);
-        });
-    }
 
-    #[test]
-    fn try_parse_json_return_and_clone_handle_ropes_proto_and_isolation() {
-        let rt = Runtime::new().unwrap();
-        let ctx = Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            ctx.globals()
-                .set(
-                    "__tryParse",
-                    Function::new(ctx.clone(), try_parse_json_return).unwrap(),
-                )
-                .unwrap();
-            ctx.globals()
-                .set(
-                    "__clone",
-                    Function::new(ctx.clone(), clone_pure_json).unwrap(),
-                )
-                .unwrap();
-            let ok: bool = ctx
+            let deep_guarded: bool = ctx
                 .eval(
                     r#"
-                    var big = '{"k":"' + 'x'.repeat(2048) + '","arr":[1,{"n":2}]}';
-                    var parsed = __tryParse('return (' + big + ')');
-                    var c1 = __clone(parsed);
-                    var c2 = __clone(parsed);
-                    c1.arr[1].n = 99;
-                    var protoRejected = __tryParse('return ({"__proto__":{"polluted":1}})') === undefined;
-                    var nonJsonRejected = __tryParse('return ({a: () => 1})') === undefined;
-                    parsed && parsed.k.length === 2048 && c2.arr[1].n === 2 && c1.arr[1].n === 99 && protoRejected && nonJsonRejected
+                    var root = {}, cur = root;
+                    for (var i = 0; i < 200; i++) { cur.next = {}; cur = cur.next; }
+                    var threw = false;
+                    try { __toSource(root); } catch (e) { threw = e instanceof RangeError; }
+                    threw
                     "#,
                 )
                 .unwrap();
-            assert!(ok);
+            assert!(deep_guarded);
         });
     }
 }

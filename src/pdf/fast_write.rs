@@ -1096,7 +1096,8 @@ pub(crate) fn write_projected_pdf(
     let mut max_id = overlay.max_id.max(base.max_id);
     let xref_type = base.reference_table.cross_reference_type;
     let mut xref = Xref::new(max_id.saturating_add(1), xref_type);
-    let can_copy_raw = !base.is_encrypted() && raw_bytes.is_some() && raw_spans.is_some();
+    let can_copy_raw =
+        !base.is_encrypted() && !base.was_encrypted() && raw_bytes.is_some() && raw_spans.is_some();
 
     // Merge-iterate `base.objects` and `overlay.objects` in ascending ObjectId order.
     // Pre-compress uncompressed overlay and base streams in parallel when saving.

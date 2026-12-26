@@ -1215,7 +1215,10 @@ impl Pdf {
 
     fn cached_last_startxref(&self) -> Option<usize> {
         *self.caches.last_startxref.get_or_init(|| {
-            if self.doc.is_encrypted() || self.doc.trailer.has(b"XRefStm") {
+            if self.doc.is_encrypted()
+                || self.doc.was_encrypted()
+                || self.doc.trailer.has(b"XRefStm")
+            {
                 return None;
             }
             let raw = self.caches.raw_bytes.as_deref()?;
@@ -1224,6 +1227,9 @@ impl Pdf {
     }
 
     fn cached_raw_spans(&self) -> Option<&HashMap<ObjectId, (usize, usize)>> {
+        if self.doc.is_encrypted() || self.doc.was_encrypted() {
+            return None;
+        }
         let raw = self.caches.raw_bytes.as_deref()?;
         Some(
             self.caches
@@ -1701,6 +1707,8 @@ impl Pdf {
                                 dict.set("I", Object::Array(ints));
                             }
                         }
+                    } else if changed {
+                        dict.remove(b"I");
                     }
                 }
                 if readonly_changed {
@@ -2212,19 +2220,27 @@ impl Pdf {
             self.caches.raw_bytes.as_deref(),
             self.cached_last_startxref(),
         ) {
-            // Append a minimal ISO 32000-1 §7.5.6 incremental update without
-            // rewriting untouched base objects or unpacking object streams.
-            let mut out = fast_write::write_incremental_pdf(
-                &self.doc,
-                raw,
-                orig_startxref,
-                &mut doc,
-                compress_streams,
-            )?;
-            if compress_streams && out.get(8..15) == Some(b"\n%\xBB\xAD\xC0\xDE\n") {
-                out[10..14].copy_from_slice(&[0xCD, 0xD0, 0xCD, 0xC2]);
+            let header_patch = if compress_streams {
+                mpmb_header_patch_end(raw)
+            } else {
+                Some(0)
+            };
+            if let Some(patch_end) = header_patch {
+                // Append a minimal ISO 32000-1 §7.5.6 incremental update without
+                // rewriting untouched base objects or unpacking object streams.
+                let mut out = fast_write::write_incremental_pdf(
+                    &self.doc,
+                    raw,
+                    orig_startxref,
+                    &mut doc,
+                    compress_streams,
+                )?;
+                if patch_end >= 15 {
+                    out[8..15].copy_from_slice(b"\n%\xCD\xD0\xCD\xC2\n");
+                    out[15..patch_end].fill(b'\n');
+                }
+                return Ok(out);
             }
-            return Ok(out);
         }
         let raw_bytes = self.caches.raw_bytes.as_deref();
         let raw_spans = self.cached_raw_spans();
@@ -2240,30 +2256,35 @@ impl Pdf {
             self.caches.raw_bytes.as_deref(),
             self.cached_last_startxref(),
         ) {
-            let mut doc = self.build_projection_overlay(state, true)?;
-            let tail = fast_write::build_incremental_pdf_tail(
-                &self.doc,
-                raw.len(),
-                raw.ends_with(b"\n"),
-                orig_startxref,
-                &mut doc,
-                true,
-            )?;
-            return write_bytes_atomic_new(raw, path, |file, base| {
-                use std::io::Write;
-                if base.get(8..15) == Some(b"\n%\xBB\xAD\xC0\xDE\n") {
-                    file.write_all(&base[..10])?;
-                    file.write_all(&[0xCD, 0xD0, 0xCD, 0xC2])?;
-                    file.write_all(&base[14..])?;
-                } else {
-                    file.write_all(base)?;
-                }
-                if let Some(ref extra) = tail {
-                    file.write_all(extra)?;
-                }
-                file.sync_all()?;
-                Ok(())
-            });
+            if let Some(patch_end) = mpmb_header_patch_end(raw) {
+                let mut doc = self.build_projection_overlay(state, true)?;
+                let tail = fast_write::build_incremental_pdf_tail(
+                    &self.doc,
+                    raw.len(),
+                    raw.ends_with(b"\n"),
+                    orig_startxref,
+                    &mut doc,
+                    true,
+                )?;
+                return write_bytes_atomic_new(raw, path, |file, base| {
+                    use std::io::Write;
+                    if patch_end >= 15 {
+                        file.write_all(&base[..8])?;
+                        file.write_all(b"\n%\xCD\xD0\xCD\xC2\n")?;
+                        for _ in 15..patch_end {
+                            file.write_all(b"\n")?;
+                        }
+                        file.write_all(&base[patch_end..])?;
+                    } else {
+                        file.write_all(base)?;
+                    }
+                    if let Some(ref extra) = tail {
+                        file.write_all(extra)?;
+                    }
+                    file.sync_all()?;
+                    Ok(())
+                });
+            }
         }
         let bytes = self.project(state)?;
         write_bytes_atomic_new(&bytes, path, |file, data| {
@@ -2376,13 +2397,59 @@ where
         let _ = std::fs::remove_file(&tmp);
         return Err(err).context("failed to write staged PDF");
     }
-    let publish_res = publish_new_file(&tmp, path, bytes);
+    let publish_res = publish_new_file(&tmp, path);
     let _ = std::fs::remove_file(&tmp);
     publish_res?;
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Check whether `raw` can carry the MPMB MIME magic (`\n%\xCD\xD0\xCD\xC2\n` at
+/// offset 8) without shifting any PDF byte offsets.
+/// - Returns `Some(0)` when `raw` already matches the MPMB MIME magic.
+/// - Returns `Some(end)` (`>= 15`) when `raw` has a `%PDF-x.y` header followed
+///   by a comment line ending at `end` that can be rewritten in-place to the
+///   7-byte MPMB marker plus `(end - 15)` newline bytes.
+/// - Returns `None` when a full serialization is required to emit the marker.
+fn mpmb_header_patch_end(raw: &[u8]) -> Option<usize> {
+    if !raw.starts_with(b"%PDF-") || raw.len() < 15 {
+        return None;
+    }
+    if raw.get(8..15) == Some(b"\n%\xCD\xD0\xCD\xC2\n") {
+        return Some(0);
+    }
+    // Header line must be 8 bytes (`%PDF-1.7`) followed by `\n`, `\r`, or `\r\n`.
+    let eol1 = match raw[8] {
+        b'\n' => 9,
+        b'\r' => {
+            if raw.get(9) == Some(&b'\n') {
+                10
+            } else {
+                9
+            }
+        }
+        _ => return None,
+    };
+    if raw.get(eol1) != Some(&b'%') {
+        return None;
+    }
+    // Scan to the end of the comment line (bounded to a short header line).
+    let limit = raw.len().min(64);
+    let mut i = eol1 + 1;
+    while i < limit && raw[i] != b'\n' && raw[i] != b'\r' {
+        i += 1;
+    }
+    if i >= limit {
+        return None;
+    }
+    let eol2 = if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+        i + 2
+    } else {
+        i + 1
+    };
+    (eol2 >= 15).then_some(eol2)
 }
 
 fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
@@ -2408,14 +2475,30 @@ fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
         .is_some_and(|code| fallback_codes.contains(&code))
 }
 
-fn publish_new_file(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+fn publish_new_file(tmp: &Path, path: &Path) -> Result<()> {
     match std::fs::hard_link(tmp, path) {
         Ok(()) => Ok(()),
-        Err(err) if is_hard_link_unsupported(&err) => create_new_fallback(path, bytes),
+        Err(err) if is_hard_link_unsupported(&err) => create_new_fallback_from_file(tmp, path),
         Err(err) => Err(err).context("save requires a new disposable path"),
     }
 }
 
+fn create_new_fallback_from_file(src_path: &Path, path: &Path) -> Result<()> {
+    let mut src = std::fs::File::open(src_path).context("failed to read staged PDF")?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .context("save requires a new disposable path")?;
+    if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(path);
+        return Err(err).context("failed to write new PDF");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn create_new_fallback(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut dst = std::fs::OpenOptions::new()
