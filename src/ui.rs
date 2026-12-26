@@ -434,6 +434,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         active_field_editor_open: false,
         active_widget_index: None,
         active_editor_page: None,
+        active_editor_focus_ids: None,
         layout: load_layout_prefs(),
         alt_was_down: false,
         alt_other_key: false,
@@ -1489,6 +1490,7 @@ struct Reader {
     active_field_editor_open: bool,
     active_widget_index: Option<usize>,
     active_editor_page: Option<i32>,
+    active_editor_focus_ids: Option<(egui::Id, egui::Id)>,
     layout: LayoutPrefs,
     alt_was_down: bool,
     alt_other_key: bool,
@@ -1868,8 +1870,10 @@ impl Reader {
                 in_place: false,
             }
         }) {
-            self.save_error =
-                Some("Could not start saving. The document worker is unavailable.".into());
+            let msg = "Could not start saving. The document worker is unavailable.".to_owned();
+            self.save_error = Some(msg.clone());
+            self.status = msg;
+            self.status_is_error = true;
         }
     }
 
@@ -1906,11 +1910,21 @@ impl Reader {
                 if path_str.trim().is_empty() {
                     return;
                 }
-                if !path_str.to_ascii_lowercase().ends_with(".pdf") {
+                let appended_pdf = !path_str.to_ascii_lowercase().ends_with(".pdf");
+                if appended_pdf {
                     path_str.push_str(".pdf");
                 }
                 self.clear_save_error();
                 self.save_path = path_str;
+                // If appending ".pdf" collided with an existing file that the OS dialog
+                // did not prompt about, ask for explicit confirmation in the Save As modal.
+                if appended_pdf && std::path::Path::new(&self.save_path).exists() {
+                    self.confirm_close = false;
+                    self.save_modal_close_after = close_after;
+                    self.save_modal_open = true;
+                    self.save_modal_focus = true;
+                    return;
+                }
                 self.start_save_copy(close_after);
             }
             Ok(None) => {
@@ -2661,8 +2675,12 @@ impl Reader {
         self.active_field_editor_open = false;
         self.active_widget_index = None;
         self.active_editor_page = None;
+        self.active_editor_focus_ids = None;
         self.reveal_editor = false;
         self.save_modal_open = false;
+        self.save_modal_close_after = false;
+        self.pending_save_in_place = false;
+        self.pending_save_as = None;
         self.save_error = None;
         self.save_path = save_path;
         self.unsaved = false;
@@ -2926,7 +2944,15 @@ impl Reader {
         }
         // Form-field Tab / Shift+Tab switching (Adobe Acrobat & KDE Okular convention)
         if !self.combat_open && !self.menu_nav.open {
-            if self.active_field_editor_open {
+            let editor_owns_focus = ctx.memory(|m| {
+                let f = m.focused();
+                self.reveal_editor
+                    || f.is_none()
+                    || self
+                        .active_editor_focus_ids
+                        .is_some_and(|(a, b)| f == Some(a) || f == Some(b))
+            });
+            if self.active_field_editor_open && editor_owns_focus {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
                     self.step_editable_field(false, page_count);
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
@@ -2941,8 +2967,10 @@ impl Reader {
                     self.active_field_editor_open = false;
                     self.active_widget_index = None;
                     self.active_editor_page = None;
+                    self.active_editor_focus_ids = None;
                 }
-            } else if !typing
+            } else if !self.active_field_editor_open
+                && !typing
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
             {
                 self.active_widget_index = None;
@@ -4195,10 +4223,36 @@ impl Reader {
                     self.status = "Ready".into();
                     self.status_is_error = false;
                 }
+                let trimmed_target = self.save_path.trim();
+                let target_exists =
+                    !trimmed_target.is_empty() && std::path::Path::new(trimmed_target).is_file();
+                if target_exists {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.warn_bg)
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "A file with this name already exists. Saving will overwrite it.",
+                                )
+                                .color(p.warn),
+                            );
+                        });
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::accent_button(ui, p, if busy { "Saving…" } else { "Save" }).clicked()
-                    {
+                    let action_btn = if target_exists {
+                        theme::destructive_button(
+                            ui,
+                            p,
+                            if busy { "Saving…" } else { "Overwrite" },
+                        )
+                    } else {
+                        theme::accent_button(ui, p, if busy { "Saving…" } else { "Save" })
+                    };
+                    if action_btn.clicked() {
                         submit = true;
                     }
                     if theme::secondary_button(ui, p, "Cancel").clicked() {
@@ -4453,6 +4507,9 @@ impl Reader {
 
         let viewport_clip = ui.clip_rect();
         if !viewport_clip.intersects(edit_rect) {
+            if self.reveal_editor {
+                ui.scroll_to_rect(edit_rect.expand(16.0), Some(egui::Align::Center));
+            }
             return (edit_rect, None, None);
         }
 
@@ -4485,6 +4542,7 @@ impl Reader {
         let mut choice_enter = false;
         let field_edit_id = ui.make_persistent_id(("field-value", &self.editor.name));
         let search_id = ui.make_persistent_id(("choice-search", &self.editor.name));
+        self.active_editor_focus_ids = Some((field_edit_id, search_id));
         let owns_key_focus = ui.ctx().memory(|m| {
             let f = m.focused();
             reveal || f.is_none() || f == Some(field_edit_id) || f == Some(search_id)
@@ -5815,7 +5873,7 @@ impl eframe::App for Reader {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if theme::secondary_button(ui, &palette, "Cancel").clicked() {
                         self.confirm_close = false;
                         self.pending_open_path = None;
                     }

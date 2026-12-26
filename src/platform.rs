@@ -101,51 +101,43 @@ pub fn open_file_dialog(
 ) -> Result<Option<PathBuf>> {
     #[cfg(not(target_os = "windows"))]
     {
-        let run_kdialog = || {
-            let mut kd = std::process::Command::new("kdialog");
-            kd.arg("--getopenfilename")
-                .arg(
-                    start_dir
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ".".to_owned()),
-                )
-                .arg(format!("{filter_label} ({})", patterns.join(" ")))
-                .arg("--title")
-                .arg(title);
-            kd.output()
-        };
-        let run_zenity = || {
-            let mut cmd = std::process::Command::new("zenity");
-            cmd.arg("--file-selection")
-                .arg(format!("--title={title}"))
-                .arg(format!(
-                    "--file-filter={filter_label} | {}",
-                    patterns.join(" ")
-                ));
-            if include_all_files {
-                cmd.arg("--file-filter=All files | *");
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.arg("--file-selection")
+            .arg(format!("--title={title}"))
+            .arg(format!(
+                "--file-filter={filter_label} | {}",
+                patterns.join(" ")
+            ));
+        if include_all_files {
+            cmd.arg("--file-filter=All files | *");
+        }
+        if let Some(dir) = start_dir {
+            cmd.arg(format!("--filename={}/", dir.display()));
+        }
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Fall back to kdialog on KDE/Plasma systems without zenity.
+                let mut kd = std::process::Command::new("kdialog");
+                let filter = if include_all_files {
+                    format!("{filter_label} ({})\nAll files (*)", patterns.join(" "))
+                } else {
+                    format!("{filter_label} ({})", patterns.join(" "))
+                };
+                kd.arg("--getopenfilename")
+                    .arg(
+                        start_dir
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| ".".to_owned()),
+                    )
+                    .arg(filter)
+                    .arg("--title")
+                    .arg(title);
+                kd.output()
+                    .context("open native file picker (install zenity or kdialog)")?
             }
-            if let Some(dir) = start_dir {
-                cmd.arg(format!("--filename={}/", dir.display()));
-            }
-            cmd.output()
+            Err(err) => return Err(err).context("open native file picker"),
         };
-        let output =
-            if prefer_kdialog() {
-                match run_kdialog() {
-                    Ok(out) => out,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_zenity()
-                        .context("open native file picker (install kdialog or zenity)")?,
-                    Err(err) => return Err(err).context("open native file picker"),
-                }
-            } else {
-                match run_zenity() {
-                    Ok(out) => out,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_kdialog()
-                        .context("open native file picker (install zenity or kdialog)")?,
-                    Err(err) => return Err(err).context("open native file picker"),
-                }
-            };
         if output.status.code() == Some(1) {
             return Ok(None);
         }

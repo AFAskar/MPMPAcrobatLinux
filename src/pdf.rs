@@ -1648,7 +1648,7 @@ fn write_bytes_atomic_overwrite(bytes: &[u8], path: &Path) -> Result<()> {
     let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
     if existing_perms.as_ref().is_some_and(|p| p.readonly()) {
         bail!(
-            "{} is read-only; use Save As… to save a copy.",
+            "{} is read-only; choose a different filename to save a copy.",
             target.display()
         );
     }
@@ -1658,7 +1658,11 @@ fn write_bytes_atomic_overwrite(bytes: &[u8], path: &Path) -> Result<()> {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        opts.mode(0o600);
+        // Restrict staging file mode while overwriting an existing target so its
+        // bytes are never transiently exposed before original permissions are restored.
+        if existing_perms.is_some() {
+            opts.mode(0o600);
+        }
     }
     let mut file = opts
         .open(&tmp)
