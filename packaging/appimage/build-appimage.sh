@@ -59,8 +59,12 @@ fi
 
 install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.desktop" \
   "$APPDIR/usr/share/applications/io.github.afaskar.MpmbReader.desktop"
+install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.sheet.desktop" \
+  "$APPDIR/usr/share/applications/io.github.afaskar.MpmbReader.sheet.desktop"
 install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.desktop" \
   "$APPDIR/io.github.afaskar.MpmbReader.desktop"
+install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.xml" \
+  "$APPDIR/usr/share/mime/packages/io.github.afaskar.MpmbReader.xml"
 install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.metainfo.xml" \
   "$APPDIR/usr/share/metainfo/io.github.afaskar.MpmbReader.metainfo.xml"
 install -Dm644 "$ROOT/packaging/assets/io.github.afaskar.MpmbReader.svg" \

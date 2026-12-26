@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MPMB Reader
+NoDisplay=true
+TryExec=mpmb-reader
+Exec=mpmb-reader %f
+Icon=io.github.afaskar.MpmbReader
+MimeType=application/x-mpmb-sheet;

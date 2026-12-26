@@ -22,6 +22,8 @@ Download a prebuilt package from [GitHub Releases](https://github.com/AFAskar/MP
 - **Windows Portable ZIP:** `MPMB-Reader-<ver>-windows-x64-portable.zip` ([`packaging/windows/`](packaging/windows/))
 - **Windows Installer EXE:** `MPMB-Reader-<ver>-windows-x64-setup.exe` ([`packaging/windows/mpmb-reader.iss`](packaging/windows/mpmb-reader.iss))
 
+Sheets saved by MPMB Reader remain standard `.pdf` files. The RPM registers a PDF subtype so content-aware Linux file managers can open saved sheets in MPMB Reader while keeping your usual viewer for other PDFs. Existing sheets acquire the marker on their next save. A desktop that only checks filenames, a standalone AppImage, or Flatpak (which strips MIME content rules) may use the ordinary PDF viewer instead. Use **Open With** to choose MPMB Reader.
+
 ### Verifying Releases
 
 Releases built with the current CI workflows include keyless [GitHub Build Provenance Attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) for all packaged artifacts, `SHA256SUMS.txt`, and GHCR container images. When repository GPG signing is enabled, releases also include a signed `.rpm` plus attested `SHA256SUMS.txt.asc` and `RPM-GPG-KEY-mpmb-reader.asc` files:
