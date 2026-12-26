@@ -322,11 +322,15 @@ struct MiniPdf<'a> {
     orig_startxref: usize,
     max_id: u32,
     obj_streams: HashMap<u32, CachedObjStm>,
+    obj_streams_bytes: usize,
 }
 
 const MAX_XREF_ENTRIES: usize = 2_000_000;
 const MAX_OBJSTM_ENTRIES: usize = 200_000;
 const MAX_PAGE_TREE_DEPTH: usize = 64;
+const MAX_OBJ_RESOLVE_DEPTH: usize = 16;
+const MAX_DECOMPRESSED_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OBJSTM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[inline]
 fn xref_insert_if_empty(xref: &mut Vec<Option<XrefEntry>>, id: u32, entry: XrefEntry) -> Option<()> {
@@ -460,7 +464,7 @@ impl<'a> MiniPdf<'a> {
                 let w0 = usize::try_from(w_arr[0].as_i64().ok()?).ok()?;
                 let w1 = usize::try_from(w_arr[1].as_i64().ok()?).ok()?;
                 let w2 = usize::try_from(w_arr[2].as_i64().ok()?).ok()?;
-                let entry_size = w0 + w1 + w2;
+                let entry_size = w0.checked_add(w1)?.checked_add(w2)?;
                 if entry_size == 0 || entry_size > 24 {
                     return None;
                 }
@@ -477,8 +481,13 @@ impl<'a> MiniPdf<'a> {
                     max_id = max_id.max(size_u32 - 1);
                 }
                 let data = if stream.dict.has(b"Filter") {
-                    stream.decompressed_content().ok()?
+                    stream
+                        .decompressed_content_with_limit(MAX_DECOMPRESSED_STREAM_BYTES)
+                        .ok()?
                 } else {
+                    if stream.content.len() > MAX_DECOMPRESSED_STREAM_BYTES {
+                        return None;
+                    }
                     stream.content.clone()
                 };
                 let index_pairs: Vec<(u32, u32)> =
@@ -573,6 +582,7 @@ impl<'a> MiniPdf<'a> {
             orig_startxref,
             max_id,
             obj_streams: HashMap::new(),
+            obj_streams_bytes: 0,
         })
     }
 
@@ -630,6 +640,18 @@ impl<'a> MiniPdf<'a> {
     }
 
     fn get_object(&mut self, id: ObjectId, read_stream_data: bool) -> Option<Object> {
+        self.get_object_depth(id, read_stream_data, 0)
+    }
+
+    fn get_object_depth(
+        &mut self,
+        id: ObjectId,
+        read_stream_data: bool,
+        depth: usize,
+    ) -> Option<Object> {
+        if depth >= MAX_OBJ_RESOLVE_DEPTH {
+            return None;
+        }
         let entry = self.xref.get(id.0 as usize)?.as_ref()?.clone();
         match entry {
             XrefEntry::Normal { offset, .. } => {
@@ -654,7 +676,7 @@ impl<'a> MiniPdf<'a> {
                             return None;
                         };
                         let len_obj = dict.get(b"Length").ok()?.clone();
-                        let len_resolved = self.resolve_obj(&len_obj, false)?;
+                        let len_resolved = self.resolve_obj_depth(&len_obj, false, depth + 1)?;
                         let len = usize::try_from(len_resolved.as_i64().ok()?).ok()?;
                         let data_end = data_start.checked_add(len)?;
                         if data_end > self.raw.len() {
@@ -673,16 +695,25 @@ impl<'a> MiniPdf<'a> {
             }
             XrefEntry::Compressed { container, .. } => {
                 if !self.obj_streams.contains_key(&container) {
-                    let container_obj = self.get_object((container, 0), true)?;
+                    let container_obj = self.get_object_depth((container, 0), true, depth + 1)?;
                     let stream = container_obj.as_stream().ok()?;
                     let first = usize::try_from(stream.dict.get(b"First").ok()?.as_i64().ok()?).ok()?;
                     let count = usize::try_from(stream.dict.get(b"N").ok()?.as_i64().ok()?).ok()?;
                     let data = if stream.dict.has(b"Filter") {
-                        stream.decompressed_content().ok()?
+                        stream
+                            .decompressed_content_with_limit(MAX_DECOMPRESSED_STREAM_BYTES)
+                            .ok()?
                     } else {
+                        if stream.content.len() > MAX_DECOMPRESSED_STREAM_BYTES {
+                            return None;
+                        }
                         stream.content.clone()
                     };
                     if first > data.len() || count > MAX_OBJSTM_ENTRIES || count > first / 3 {
+                        return None;
+                    }
+                    let next_total = self.obj_streams_bytes.checked_add(data.len())?;
+                    if next_total > MAX_OBJSTM_CACHE_BYTES {
                         return None;
                     }
                     let mut header = Parser::new(&data[..first], 0);
@@ -692,6 +723,7 @@ impl<'a> MiniPdf<'a> {
                         let rel = usize::try_from(header.read_u64()?).ok()?;
                         offsets.insert(oid, rel);
                     }
+                    self.obj_streams_bytes = next_total;
                     self.obj_streams.insert(
                         container,
                         CachedObjStm {
@@ -712,10 +744,21 @@ impl<'a> MiniPdf<'a> {
     }
 
     fn resolve_obj(&mut self, obj: &Object, read_stream_data: bool) -> Option<Object> {
+        self.resolve_obj_depth(obj, read_stream_data, 0)
+    }
+
+    fn resolve_obj_depth(
+        &mut self,
+        obj: &Object,
+        read_stream_data: bool,
+        depth: usize,
+    ) -> Option<Object> {
         let mut cur = obj.clone();
-        for _ in 0..32 {
+        for hop in 0..MAX_OBJ_RESOLVE_DEPTH {
             match cur {
-                Object::Reference(id) => cur = self.get_object(id, read_stream_data)?,
+                Object::Reference(id) => {
+                    cur = self.get_object_depth(id, read_stream_data, depth + hop + 1)?
+                }
                 other => return Some(other),
             }
         }

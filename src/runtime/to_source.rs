@@ -12,35 +12,52 @@ use std::ptr;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Append a JSON/JS string literal with all non-ASCII UTF-16 code units escaped
-/// as `\uXXXX` (protecting NBSP and line separators across PDF text transport).
-#[inline]
-fn push_source_string(out: &mut String, s: &str) {
-    out.push('"');
+/// as `\uXXXX` (protecting NBSP and line separators across PDF text transport),
+/// enforcing output byte limits on actual emitted bytes and checking the
+/// execution budget during long strings.
+fn push_source_string<'js>(
+    ctx: &Ctx<'js>,
+    state: &mut SourceState<'_>,
+    s: &str,
+) -> rquickjs::Result<()> {
+    state.push_char(ctx, '"')?;
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
+    let mut next_budget_check = 4096usize;
     while i < bytes.len() {
+        if i >= next_budget_check {
+            state.check_budget(ctx)?;
+            next_budget_check = i.saturating_add(4096);
+        }
         let b = bytes[i];
-        if b >= 0x20 && b < 0x7F && b != b'"' && b != b'\\' {
+        if (0x20..0x7F).contains(&b) && b != b'"' && b != b'\\' {
             i += 1;
             continue;
         }
         if start < i {
-            out.push_str(&s[start..i]);
+            state.push_str(ctx, &s[start..i])?;
         }
         if b < 0x80 {
             match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                0x08 => out.push_str("\\b"),
-                0x0C => out.push_str("\\f"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
+                b'"' => state.push_str(ctx, "\\\"")?,
+                b'\\' => state.push_str(ctx, "\\\\")?,
+                0x08 => state.push_str(ctx, "\\b")?,
+                0x0C => state.push_str(ctx, "\\f")?,
+                b'\n' => state.push_str(ctx, "\\n")?,
+                b'\r' => state.push_str(ctx, "\\r")?,
+                b'\t' => state.push_str(ctx, "\\t")?,
                 _ => {
-                    out.push_str("\\u00");
-                    out.push(HEX_LOWER[(b >> 4) as usize] as char);
-                    out.push(HEX_LOWER[(b & 0x0F) as usize] as char);
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX_LOWER[(b >> 4) as usize],
+                        HEX_LOWER[(b & 0x0F) as usize],
+                    ];
+                    // Safety: pure ASCII.
+                    state.push_str(ctx, unsafe { std::str::from_utf8_unchecked(&esc) })?;
                 }
             }
             i += 1;
@@ -50,20 +67,25 @@ fn push_source_string(out: &mut String, s: &str) {
             let mut units = [0u16; 2];
             for u in ch.encode_utf16(&mut units) {
                 let u = *u;
-                out.push_str("\\u");
-                out.push(HEX_LOWER[((u >> 12) & 0xF) as usize] as char);
-                out.push(HEX_LOWER[((u >> 8) & 0xF) as usize] as char);
-                out.push(HEX_LOWER[((u >> 4) & 0xF) as usize] as char);
-                out.push(HEX_LOWER[(u & 0xF) as usize] as char);
+                let esc = [
+                    b'\\',
+                    b'u',
+                    HEX_LOWER[((u >> 12) & 0xF) as usize],
+                    HEX_LOWER[((u >> 8) & 0xF) as usize],
+                    HEX_LOWER[((u >> 4) & 0xF) as usize],
+                    HEX_LOWER[(u & 0xF) as usize],
+                ];
+                // Safety: pure ASCII.
+                state.push_str(ctx, unsafe { std::str::from_utf8_unchecked(&esc) })?;
             }
             i += ch.len_utf8();
             start = i;
         }
     }
     if start < bytes.len() {
-        out.push_str(&s[start..]);
+        state.push_str(ctx, &s[start..])?;
     }
-    out.push('"');
+    state.push_char(ctx, '"')
 }
 
 #[inline]
@@ -133,28 +155,53 @@ struct SourceState<'a> {
 }
 
 impl<'a> SourceState<'a> {
+    fn check_budget<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+        if let Some(budget) = self.budget {
+            if budget.is_expired() {
+                return Err(Exception::throw_message(ctx, "interrupted"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_step<'js>(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         self.items += 1;
         if self.items > MAX_TO_SOURCE_ITEMS {
             return Err(Exception::throw_range(ctx, "toSource item limit exceeded"));
         }
         if self.out.len() > MAX_TO_SOURCE_BYTES {
-            return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+            return Err(Exception::throw_range(
+                ctx,
+                "toSource output size limit exceeded",
+            ));
         }
         if self.items & 0xFFF == 0 {
-            if let Some(budget) = self.budget {
-                if budget.is_expired() {
-                    return Err(Exception::throw_message(ctx, "interrupted"));
-                }
-            }
+            self.check_budget(ctx)?;
         }
         Ok(())
     }
 
     fn check_bytes<'js>(&self, ctx: &Ctx<'js>, extra: usize) -> rquickjs::Result<()> {
         if self.out.len().saturating_add(extra) > MAX_TO_SOURCE_BYTES {
-            return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
+            return Err(Exception::throw_range(
+                ctx,
+                "toSource output size limit exceeded",
+            ));
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_str<'js>(&mut self, ctx: &Ctx<'js>, s: &str) -> rquickjs::Result<()> {
+        self.check_bytes(ctx, s.len())?;
+        self.out.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_char<'js>(&mut self, ctx: &Ctx<'js>, ch: char) -> rquickjs::Result<()> {
+        self.check_bytes(ctx, ch.len_utf8())?;
+        self.out.push(ch);
         Ok(())
     }
 }
@@ -221,19 +268,14 @@ unsafe fn write_raw_value<'js>(
                 return Err(rquickjs::Error::Exception);
             }
             let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-            if state.check_bytes(ctx, slice.len()).is_err() {
-                qjs::JS_FreeCString(raw_ctx, cstr);
-                return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
-            }
-            let out = &mut state.out;
-            if let Ok(s) = std::str::from_utf8(slice) {
-                push_source_string(out, s);
+            let res = if let Ok(s) = std::str::from_utf8(slice) {
+                push_source_string(ctx, state, s)
             } else {
                 let owned = String::from_utf8_lossy(slice);
-                push_source_string(out, &owned);
-            }
+                push_source_string(ctx, state, &owned)
+            };
             qjs::JS_FreeCString(raw_ctx, cstr);
-            Ok(())
+            res
         }
         qjs::JS_TAG_OBJECT => {
             if qjs::JS_IsFunction(raw_ctx, raw) {
@@ -306,29 +348,31 @@ unsafe fn write_raw_value<'js>(
                         let to_str: Function<'js> = obj.get("toString")?;
                         let text: String =
                             to_str.call((rquickjs::function::This(obj.clone()),))?;
-                        out.push_str(&text);
+                        state.push_str(ctx, &text)?;
                         return Ok(());
                     }
                     if obj.is_instance_of(&protos.date_ctor) {
                         let get_time: Function<'js> = obj.get("getTime")?;
                         let t: Value<'js> =
                             get_time.call((rquickjs::function::This(obj.clone()),))?;
-                        out.push_str("(new Date(");
+                        state.push_str(ctx, "(new Date(")?;
                         if let Some(i) = t.as_int() {
-                            push_i64(out, i64::from(i));
+                            state.check_bytes(ctx, 24)?;
+                            push_i64(&mut state.out, i64::from(i));
                         } else if let Some(f) = t.as_float() {
                             if f.is_nan() {
-                                out.push_str("NaN");
+                                state.push_str(ctx, "NaN")?;
                             } else if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                                push_i64(out, f as i64);
+                                state.check_bytes(ctx, 24)?;
+                                push_i64(&mut state.out, f as i64);
                             } else {
-                                use std::fmt::Write;
-                                let _ = write!(out, "{f}");
+                                let formatted = format!("{f}");
+                                state.push_str(ctx, &formatted)?;
                             }
                         } else {
-                            out.push_str("NaN");
+                            state.push_str(ctx, "NaN")?;
                         }
-                        out.push_str("))");
+                        state.push_str(ctx, "))")?;
                         return Ok(());
                     }
                     if obj.is_error() || obj.is_instance_of(&protos.error_ctor) {
@@ -345,11 +389,11 @@ unsafe fn write_raw_value<'js>(
                             .ok()
                             .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
                             .unwrap_or_default();
-                        out.push_str("(new ");
-                        out.push_str(&name);
-                        out.push('(');
-                        push_source_string(out, &msg);
-                        out.push_str("))");
+                        state.push_str(ctx, "(new ")?;
+                        state.push_str(ctx, &name)?;
+                        state.push_char(ctx, '(')?;
+                        push_source_string(ctx, state, &msg)?;
+                        state.push_str(ctx, "))")?;
                         return Ok(());
                     }
                 }
@@ -397,18 +441,17 @@ unsafe fn write_raw_value<'js>(
                     break;
                 }
                 let kslice = std::slice::from_raw_parts(kptr.cast::<u8>(), klen as usize);
-                if state.check_bytes(ctx, kslice.len()).is_err() {
-                    qjs::JS_FreeCString(raw_ctx, kptr);
-                    res = Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
-                    break;
-                }
-                if let Ok(ks) = std::str::from_utf8(kslice) {
-                    push_source_string(&mut state.out, ks);
+                let kres = if let Ok(ks) = std::str::from_utf8(kslice) {
+                    push_source_string(ctx, state, ks)
                 } else {
                     let owned = String::from_utf8_lossy(kslice);
-                    push_source_string(&mut state.out, &owned);
-                }
+                    push_source_string(ctx, state, &owned)
+                };
                 qjs::JS_FreeCString(raw_ctx, kptr);
+                if kres.is_err() {
+                    res = kres;
+                    break;
+                }
                 state.out.push(':');
                 let v = qjs::JS_GetProperty(raw_ctx, raw, prop.atom);
                 if qjs::JS_IsException(v) {

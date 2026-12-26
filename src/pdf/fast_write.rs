@@ -326,6 +326,14 @@ fn find_keyword_end(raw: &[u8], mut i: usize, limit: usize, target: &[u8]) -> Op
             }
             b'<' if i + 1 < end && raw[i + 1] == b'<' => i += 2,
             b'>' if i + 1 < end && raw[i + 1] == b'>' => i += 2,
+            b'/' => {
+                // Consume full PDF name token so names like `/endobj` are never
+                // mistaken for structural keywords.
+                i += 1;
+                while i < end && !is_pdf_boundary(raw[i]) {
+                    i += 1;
+                }
+            }
             b if is_pdf_boundary(b) => i += 1,
             _ => {
                 let tok_start = i;

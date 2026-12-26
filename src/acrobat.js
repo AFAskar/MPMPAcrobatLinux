@@ -35,7 +35,7 @@ var __host = (function () {
   const FIELD_EVENT_NAMES={C:'Calculate',V:'Validate',K:'Keystroke',F:'Format',U:'Mouse Up',D:'Mouse Down',Fo:'Focus',Bl:'Blur'};
   const ACTION_KEYS={Calculate:'C',Validate:'V',Keystroke:'K',Format:'F',MouseUp:'U',MouseDown:'D',OnFocus:'Fo',OnBlur:'Bl'};
   const ALIGN_NAMES=['left','center','right'];
-  let clock=0, lastDesktopTick=0, timerId=0, calculating=false, pending=false, revision=0, structureRevision=0, bookmarksRevision=0, importBatch=0, importActive=0, paneState='', startupLoad=true, gcNeeded=false, lastEditCalculated=false, lastEditRanFormat=false, orderDirty=false;
+  let clock=0, lastDesktopTick=0, timerId=0, calculating=false, pending=false, revision=0, structureRevision=0, bookmarksRevision=0, importBatch=0, importActive=0, paneState='', startupLoad=true, gcNeeded=false, orderDirty=false;
   let prefixMap=null, prefixProxyCache=null, orderSet=null, formatNames=null, pageFieldNames=null;
 
   const applicationState=globalThis.__nativeApplicationState||(globalThis.__nativeApplicationState={});
@@ -89,11 +89,8 @@ var __host = (function () {
     }
     return formatNames;
   }
-  function updateFormatName(n,hasFormat){
-    if(formatNames===null)return;
-    const idx=formatNames.indexOf(n);
-    if(hasFormat&&idx<0)formatNames.push(n);
-    else if(!hasFormat&&idx>=0)formatNames.splice(idx,1);
+  function updateFormatName(){
+    invalidateFormatCache();
   }
   function ensurePrefixMap(){
     if(prefixMap!==null)return prefixMap;
@@ -488,7 +485,7 @@ var __host = (function () {
             if(spans)f._richRaw=spans;
             f._formatted=undefined;f._formattedRichValue=undefined;
             if(globalThis.event&&event.target===f&&event.name==='Calculate')event.value=committed;
-            if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch){calculateNow();lastEditCalculated=true;}
+            if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch)calculateNow();
             reformat(f,crossCalculation);
           }else {rejected=true;if(formatDirty.has(n))reformat(f,crossCalculation);}
         } finally{if(!nested){f._lastRejected=rejected;assigning.delete(n);}}
@@ -986,7 +983,6 @@ var __host = (function () {
     if(!actionCode)return e;
     const fn=compileAction(actionCode);
     if(fn===NOOP_FN)return e;
-    if(key==='F')lastEditRanFormat=true;
     const previous=globalThis.event;
     globalThis.event=e;
     try {
@@ -1087,11 +1083,9 @@ var __host = (function () {
   function userEdit(n,v,widgetIndex){
     const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
     focusField(n,index);
-    lastEditCalculated=false;lastEditRanFormat=false;
     if(!edit(n,v))throw Error('Edit rejected by validation for '+n);
-    const revAfterEdit=revision;
-    const ranBlur=focusField(null);
-    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||lastEditRanFormat||revision!==revAfterEdit))calculateNow();
+    focusField(null);
+    if(globalThis.calculate&&app.calculate)calculateNow();
     return true;
   }
   // Interactive popup selection on combobox/listbox fields fires a non-commit
@@ -1104,11 +1098,9 @@ var __host = (function () {
     focusField(n,index);
     const k=eventRun(f,'K',f.valueAsString,{willCommit:false,change:match.change,changeEx:match.changeEx});
     if(!k.rc){focusField(null);throw Error('Choice selection rejected for '+n);}
-    lastEditCalculated=false;lastEditRanFormat=false;
     if(!edit(n,match.changeEx)){focusField(null);throw Error('Choice selection rejected by validation for '+n);}
-    const revAfterEdit=revision;
-    const ranBlur=focusField(null);
-    if(globalThis.calculate&&app.calculate&&(!lastEditCalculated||ranBlur||lastEditRanFormat||revision!==revAfterEdit))calculateNow();
+    focusField(null);
+    if(globalThis.calculate&&app.calculate)calculateNow();
     return true;
   }
   function hasWidgetAction(f,key,index){

@@ -2498,22 +2498,6 @@ fn create_new_fallback_from_file(src_path: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn create_new_fallback(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .context("save requires a new disposable path")?;
-    if let Err(err) = dst.write_all(bytes).and_then(|_| dst.sync_all()) {
-        drop(dst);
-        let _ = std::fs::remove_file(path);
-        return Err(err).context("failed to write new PDF");
-    }
-    Ok(())
-}
-
 fn update_action<D: PdfStore>(doc: &mut D, id: ObjectId, key: &str, code: &str) -> Result<()> {
     let mut aa = doc
         .get_dictionary(id)?
@@ -3636,13 +3620,18 @@ mod action_tests {
         let dir = std::env::temp_dir().join(format!("mpmb-create-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("staged.pdf");
         let target = dir.join("out.pdf");
+        let edited = b"%PDF-1.7\n%\xCD\xD0\xCD\xC2\n% edited payload\n";
+        std::fs::write(&staged, edited).unwrap();
 
-        create_new_fallback(&target, b"%PDF-1.7\n").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\n");
+        create_new_fallback_from_file(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), edited);
         // Must never overwrite an existing file.
-        assert!(create_new_fallback(&target, b"overwrite").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\n");
+        let overwrite_staged = dir.join("staged2.pdf");
+        std::fs::write(&overwrite_staged, b"overwrite").unwrap();
+        assert!(create_new_fallback_from_file(&overwrite_staged, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), edited);
         assert!(!is_hard_link_unsupported(&std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "exists"

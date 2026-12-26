@@ -1298,6 +1298,13 @@ impl Runtime {
         anyhow!("JavaScript engine: {err}: {caught:?}")
     }
     fn exec_cached_script_in(ctx: &Ctx<'_>, filename: &str, code: &str) -> Result<()> {
+        // QuickJS's public `JS_Eval(..., JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)`
+        // shares top-level lexical bindings (`let`/`const`/`class`) across scripts,
+        // whereas indirect `eval` isolates them per script. Only use the global
+        // bytecode cache for scripts without top-level lexical declarations.
+        if filename != "acrobat.js" && may_have_top_level_lexical(code) {
+            return Self::exec_script_in(ctx, filename, code);
+        }
         let Ok(code_cstr) = std::ffi::CString::new(code) else {
             return Self::exec_script_in(ctx, filename, code);
         };
@@ -1330,7 +1337,7 @@ impl Runtime {
                     code_cstr.as_ptr(),
                     code.len() as _,
                     name_cstr.as_ptr(),
-                    (rquickjs::qjs::JS_EVAL_TYPE_INDIRECT | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY)
+                    (rquickjs::qjs::JS_EVAL_TYPE_GLOBAL | rquickjs::qjs::JS_EVAL_FLAG_COMPILE_ONLY)
                         as i32,
                 );
                 if rquickjs::qjs::JS_IsException(compiled) {
@@ -1667,6 +1674,102 @@ impl Runtime {
         ))?;
         Ok(())
     }
+}
+
+/// Conservative check for whether a JS script may contain a top-level `let`,
+/// `const`, or `class` declaration (at brace depth 0 outside strings/comments).
+fn may_have_top_level_lexical(code: &str) -> bool {
+    let b = code.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut prev_dot = false;
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                prev_dot = false;
+            }
+            b'`' => {
+                if brace_depth == 0 {
+                    return true;
+                }
+                i += 1;
+                while i < b.len() && b[i] != b'`' {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                prev_dot = false;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                prev_dot = false;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                prev_dot = false;
+            }
+            b'.' => {
+                prev_dot = true;
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                let start = i;
+                i += 1;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                {
+                    i += 1;
+                }
+                if brace_depth == 0 && !prev_dot {
+                    let word = &b[start..i];
+                    if word == b"let" || word == b"const" || word == b"class" {
+                        return true;
+                    }
+                }
+                prev_dot = false;
+            }
+            c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            _ => {
+                prev_dot = false;
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn read_bounded<R: std::io::Read>(reader: R, max_bytes: usize, message: &str) -> Result<Vec<u8>> {
@@ -3269,6 +3372,83 @@ mod tests {
                 "p1":"edited", "p2":"tpl-default", "sharedAdded":true,
                 "unknownThrew":true, "protoThrew":true
             })
+        );
+    }
+
+    #[test]
+    fn user_edit_and_select_choice_settle_reverse_order_dependent_calculations() {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let page = doc.new_object_id();
+        let pages = doc.new_object_id();
+        let form = doc.new_object_id();
+        let root = doc.new_object_id();
+        let calc_b = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("event.value = getField('C').valueAsString;"),
+        });
+        let calc_c = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("event.value = getField('A').valueAsString;"),
+        });
+        let field_a = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Ch", "Ff" => 131072,
+            "T" => Object::string_literal("A"), "V" => Object::string_literal(""),
+            "Opt" => vec![Object::string_literal(""), Object::string_literal("abc")],
+            "Rect" => vec![0.into(), 0.into(), 50.into(), 20.into()], "P" => page,
+        });
+        let field_b = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("B"), "V" => Object::string_literal(""),
+            "AA" => dictionary! { "C" => calc_b },
+            "Rect" => vec![60.into(), 0.into(), 110.into(), 20.into()], "P" => page,
+        });
+        let field_c = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+            "T" => Object::string_literal("C"), "V" => Object::string_literal(""),
+            "AA" => dictionary! { "C" => calc_c },
+            "Rect" => vec![120.into(), 0.into(), 170.into(), 20.into()], "P" => page,
+        });
+        doc.set_object(
+            page,
+            dictionary! {
+                "Type" => "Page", "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+                "Annots" => vec![field_a.into(), field_b.into(), field_c.into()],
+            },
+        );
+        doc.set_object(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 },
+        );
+        doc.set_object(
+            form,
+            dictionary! {
+                "Fields" => vec![field_a.into(), field_b.into(), field_c.into()],
+                "CO" => vec![field_b.into(), field_c.into()],
+            },
+        );
+        doc.set_object(
+            root,
+            dictionary! { "Type" => "Catalog", "Pages" => pages, "AcroForm" => form },
+        );
+        doc.trailer.set("Root", root);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let pdf = Arc::new(Pdf::open_bytes(PathBuf::from("Cargo.toml"), &raw).unwrap());
+
+        let rt1 = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt1.user_edit("A", &json!("abc")).unwrap();
+        assert_eq!(
+            rt1.eval("[getField('B').value, getField('C').value]").unwrap(),
+            json!(["abc", "abc"])
+        );
+
+        let rt2 = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
+        rt2.select_choice("A", &json!("abc")).unwrap();
+        assert_eq!(
+            rt2.eval("[getField('B').value, getField('C').value]").unwrap(),
+            json!(["abc", "abc"])
         );
     }
 }
