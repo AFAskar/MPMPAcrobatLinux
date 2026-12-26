@@ -30,6 +30,10 @@ if [ -d "%{_pdfium_licenses_dir}" ]; then
 fi
 install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.desktop" \
   "%{buildroot}%{_datadir}/applications/io.github.afaskar.MpmbReader.desktop"
+install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.sheet.desktop" \
+  "%{buildroot}%{_datadir}/applications/io.github.afaskar.MpmbReader.sheet.desktop"
+install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.xml" \
+  "%{buildroot}%{_datadir}/mime/packages/io.github.afaskar.MpmbReader.xml"
 install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.metainfo.xml" \
   "%{buildroot}%{_datadir}/metainfo/io.github.afaskar.MpmbReader.metainfo.xml"
 install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.svg" \
@@ -42,6 +46,8 @@ install -Dm644 "%{_assets_dir}/io.github.afaskar.MpmbReader.svg" \
 %license %{_licensedir}/mpmb-reader/LICENSE-PDFIUM.txt
 %license %{_licensedir}/mpmb-reader/licenses
 %{_datadir}/applications/io.github.afaskar.MpmbReader.desktop
+%{_datadir}/applications/io.github.afaskar.MpmbReader.sheet.desktop
+%{_datadir}/mime/packages/io.github.afaskar.MpmbReader.xml
 %{_datadir}/metainfo/io.github.afaskar.MpmbReader.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.afaskar.MpmbReader.svg
 

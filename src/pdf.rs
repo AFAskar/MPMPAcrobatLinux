@@ -1601,6 +1601,9 @@ impl Pdf {
             bookmark_tree::project(&mut doc, bookmarks)?;
         }
         if compress_streams {
+            // ISO 32000-1 §7.5.2 binary comment: "MPMB" with the high bits set.
+            // Match the Linux MIME rule without adding bytes or patching serialized PDFs.
+            doc.binary_mark = vec![0xCD, 0xD0, 0xCD, 0xC2];
             for object in doc.objects.values_mut() {
                 if let Object::Stream(stream) = object {
                     if stream.allows_compression {
@@ -2133,6 +2136,7 @@ mod projection_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(saved_bytes, compressed_bytes);
+        assert_eq!(&saved_bytes[8..15], b"\n%\xCD\xD0\xCD\xC2\n");
         assert!(saved_bytes.len() < render_bytes.len());
 
         let saved_doc = Document::load_mem(&saved_bytes).unwrap();

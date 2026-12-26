@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-mpmb-sheet">
+    <comment>MPMB character sheet</comment>
+    <sub-class-of type="application/pdf"/>
+    <!-- Keep ordinary PDF (weight 50) first for filename-only lookups. -->
+    <glob pattern="*.pdf" weight="49"/>
+    <magic priority="95">
+      <match type="string" value="%PDF-" offset="0">
+        <match type="string" value="\n%\315\320\315\302\n" offset="8"/>
+      </match>
+    </magic>
+  </mime-type>
+</mime-info>
