@@ -4141,23 +4141,13 @@ impl Reader {
                     }
                 });
 
-                // KDE HIG: right-align the trailing Save group while preserving natural
-                // left-to-right visual and Tab focus order (Save -> Save As…), with
-                // smallSpacing between closely related actions.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.horizontal(|ui| {
+                // KDE HIG: right-align the trailing Save group (visually: Unsaved · Save · Save As…)
+                // with smallSpacing between closely related actions.
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = theme::units::SMALL_SPACING;
                         ui.add_enabled_ui(!busy, |ui| {
-                            if self.unsaved || self.editor.dirty {
-                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
-                                ui.add_space(theme::units::SMALL_SPACING);
-                            }
-                            if theme::accent_button(ui, p, "Save")
-                                .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
-                                .clicked()
-                            {
-                                self.pending_save_in_place = true;
-                            }
                             if theme::secondary_button(ui, p, "Save As…")
                                 .on_hover_text(
                                     "Save character sheet to another PDF file (Ctrl+Shift+S)",
@@ -4166,9 +4156,19 @@ impl Reader {
                             {
                                 self.pending_save_as = Some(false);
                             }
+                            if theme::accent_button(ui, p, "Save")
+                                .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
+                                .clicked()
+                            {
+                                self.pending_save_in_place = true;
+                            }
+                            if self.unsaved || self.editor.dirty {
+                                ui.add_space(theme::units::SMALL_SPACING);
+                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
+                            }
                         });
-                    });
-                });
+                    },
+                );
             });
         });
         self.draw_menu_bar(ctx, p);
