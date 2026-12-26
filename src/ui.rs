@@ -1750,8 +1750,11 @@ impl Reader {
     fn commit_choice(&mut self, value: &str, close_on_ok: bool) {
         let field = self.editor.name.clone();
         let val = value.to_owned();
+        let widget_idx = self.active_widget_index;
         self.rt.start_action(move |rt| {
-            let result = rt.select_choice(&field, &json!(val)).map(|_| ());
+            let result = rt
+                .select_choice_widget(&field, &json!(val), widget_idx)
+                .map(|_| ());
             let ok = result.is_ok();
             ActionCompletion::Standard {
                 result,
@@ -1770,8 +1773,11 @@ impl Reader {
     fn commit_editor(&mut self, close_on_ok: bool) {
         let field = self.editor.name.clone();
         let val = self.editor.value.clone();
+        let widget_idx = self.active_widget_index;
         self.rt.start_action(move |rt| {
-            let result = rt.user_edit(&field, &json!(val)).map(|_| ());
+            let result = rt
+                .user_edit_widget(&field, &json!(val), widget_idx)
+                .map(|_| ());
             let ok = result.is_ok();
             ActionCompletion::Standard {
                 result,
@@ -1801,11 +1807,12 @@ impl Reader {
     fn start_save_in_place(&mut self, close_after: bool) {
         let target = self.current_path.clone();
         let draft = self.pending_draft();
+        let widget_idx = self.active_widget_index;
         let pdf = Arc::clone(&self.pdf);
         if !self.rt.start_action(move |rt| {
             let mut committed_draft = false;
             if let Some((field, val)) = draft {
-                if let Err(err) = rt.user_edit(&field, &json!(val)) {
+                if let Err(err) = rt.user_edit_widget(&field, &json!(val), widget_idx) {
                     return ActionCompletion::SaveCopy {
                         target,
                         result: Err(err),
@@ -1847,11 +1854,12 @@ impl Reader {
             }
         };
         let draft = self.pending_draft();
+        let widget_idx = self.active_widget_index;
         let pdf = Arc::clone(&self.pdf);
         if !self.rt.start_action(move |rt| {
             let mut committed_draft = false;
             if let Some((field, val)) = draft {
-                if let Err(err) = rt.user_edit(&field, &json!(val)) {
+                if let Err(err) = rt.user_edit_widget(&field, &json!(val), widget_idx) {
                     return ActionCompletion::SaveCopy {
                         target,
                         result: Err(err),
@@ -4245,7 +4253,7 @@ impl Reader {
             let mut target_exists = false;
             ui.add_enabled_ui(!busy, |ui| {
                 let had_error = self.save_error.is_some();
-                submit = save_path_input_row(
+                let enter_submitted = save_path_input_row(
                     ui,
                     &mut self.save_path,
                     &mut self.save_error,
@@ -4259,6 +4267,9 @@ impl Reader {
                 let trimmed_target = self.save_path.trim();
                 target_exists =
                     !trimmed_target.is_empty() && std::path::Path::new(trimmed_target).is_file();
+                if enter_submitted && !target_exists {
+                    submit = true;
+                }
                 if target_exists {
                     ui.add_space(6.0);
                     egui::Frame::new()
@@ -4576,6 +4587,19 @@ impl Reader {
         let field_edit_id = ui.make_persistent_id(("field-value", &self.editor.name));
         let search_id = ui.make_persistent_id(("choice-search", &self.editor.name));
         self.active_editor_focus_ids = Some((field_edit_id, search_id));
+        // Lock Tab on the active in-place input so egui's built-in Tab focus
+        // traversal does not surrender focus before same-frame Event::Text runs.
+        ui.ctx().memory_mut(|m| {
+            let filter = egui::EventFilter {
+                tab: true,
+                ..Default::default()
+            };
+            if m.has_focus(field_edit_id) {
+                m.set_focus_lock_filter(field_edit_id, filter);
+            } else if m.has_focus(search_id) {
+                m.set_focus_lock_filter(search_id, filter);
+            }
+        });
         let owns_key_focus = ui.ctx().memory(|m| {
             let f = m.focused();
             reveal || f.is_none() || f == Some(field_edit_id) || f == Some(search_id)
@@ -6189,7 +6213,9 @@ impl Dialog {
                 self.popup_options.insert(k.clone(), v.clone());
             }
         }
-        if data["description"] != self.description {
+        if data["description"] != self.description
+            || data["description"]["name"].as_str() == Some("MPMB menu")
+        {
             self.menu_search.clear();
             self.menu_highlight = 0;
             self.menu_search_focused = false;

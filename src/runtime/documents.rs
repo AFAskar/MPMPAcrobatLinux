@@ -177,6 +177,12 @@ impl Documents {
             .collect()
     }
 
+    pub(super) fn set_root_path(&self, path: &Path) {
+        if let Some(root) = self.open.borrow_mut().first_mut() {
+            root.path = path.to_path_buf();
+        }
+    }
+
     fn resolve<'js>(
         &self,
         ctx: &Ctx<'js>,

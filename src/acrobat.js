@@ -298,8 +298,8 @@ var __host = (function () {
   }
   // Applying the desktop editor completes a user edit, including leaving the
   // field. Programmatic edit/value assignment remains a separate operation.
-  function userEdit(n,v){
-    const index=data.focus===n?(data.focusWidget||0):undefined;
+  function userEdit(n,v,widgetIndex){
+    const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
     focusField(n,index);
     if(!edit(n,v))throw Error('Edit rejected by validation for '+n);
     focusField(null);
@@ -307,16 +307,15 @@ var __host = (function () {
   }
   // Interactive popup selection on combobox/listbox fields fires a non-commit
   // Keystroke carrying change/changeEx before committing the selected export value.
-  function selectChoice(n,v){
+  function selectChoice(n,v,widgetIndex){
     const f=fields[n];if(!f)throw Error('Unknown field '+n);if(f.readonly)throw Error('Read-only field '+n);
     const match=choiceItemMatch(f,v);
     if(!match)throw Error('Choice item not offered by '+n+': '+v);
-    const index=data.focus===n?(data.focusWidget||0):undefined;
+    const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
     focusField(n,index);
     const k=eventRun(f,'K',f.valueAsString,{willCommit:false,change:match.change,changeEx:match.changeEx});
-    if(!k.rc){focusField(null);return false;}
-    f.value=match.changeEx;
-    globalThis.dirty=true;
+    if(!k.rc){focusField(null);throw Error('Choice selection rejected for '+n);}
+    if(!edit(n,match.changeEx)){focusField(null);throw Error('Choice selection rejected by validation for '+n);}
     focusField(null);
     if(globalThis.calculate&&app.calculate)calculateNow();
     return true;

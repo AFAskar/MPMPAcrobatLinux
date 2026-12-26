@@ -1070,19 +1070,34 @@ impl Runtime {
         Ok(())
     }
     pub fn user_edit(&self, n: &str, v: &Value) -> Result<()> {
-        self.eval(&format!(
-            "__host.userEdit({},{})",
-            serde_json::to_string(n)?,
-            v
-        ))?;
+        self.user_edit_widget(n, v, None)
+    }
+    pub fn user_edit_widget(&self, n: &str, v: &Value, widget_index: Option<usize>) -> Result<()> {
+        let script = match widget_index {
+            Some(idx) => format!("__host.userEdit({},{},{idx})", serde_json::to_string(n)?, v),
+            None => format!("__host.userEdit({},{})", serde_json::to_string(n)?, v),
+        };
+        self.eval(&script)?;
         Ok(())
     }
     pub fn select_choice(&self, n: &str, v: &Value) -> Result<()> {
-        self.eval(&format!(
-            "__host.selectChoice({},{})",
-            serde_json::to_string(n)?,
-            v
-        ))?;
+        self.select_choice_widget(n, v, None)
+    }
+    pub fn select_choice_widget(
+        &self,
+        n: &str,
+        v: &Value,
+        widget_index: Option<usize>,
+    ) -> Result<()> {
+        let script = match widget_index {
+            Some(idx) => format!(
+                "__host.selectChoice({},{},{idx})",
+                serde_json::to_string(n)?,
+                v
+            ),
+            None => format!("__host.selectChoice({},{})", serde_json::to_string(n)?, v),
+        };
+        self.eval(&script)?;
         Ok(())
     }
     pub fn advance(&self, ms: u64) -> Result<()> {
@@ -1091,6 +1106,7 @@ impl Runtime {
     }
     pub fn set_document_path(&self, path: &std::path::Path) -> Result<()> {
         *self.current_path.lock().unwrap() = path.to_path_buf();
+        self.documents.set_root_path(path);
         let path_str = path.to_string_lossy();
         let file_name = path
             .file_name()
