@@ -457,6 +457,8 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         pending_close: false,
         pending_save_in_place: false,
         pending_save_as: None,
+        pending_step_field: None,
+        prev_frame_focused: None,
         smoke,
         smoke_phase: 0,
         current_path: pdf.path.clone(),
@@ -1513,6 +1515,8 @@ struct Reader {
     pending_close: bool,
     pending_save_in_place: bool,
     pending_save_as: Option<bool>,
+    pending_step_field: Option<(bool, i32)>,
+    prev_frame_focused: Option<egui::Id>,
     smoke: Option<PathBuf>,
     smoke_phase: u8,
     current_path: PathBuf,
@@ -1831,7 +1835,7 @@ impl Reader {
         }
     }
 
-    fn start_save_copy(&mut self, close_after: bool) {
+    fn start_save_copy(&mut self, close_after: bool, allow_overwrite: bool) {
         let target = match validate_desktop_save_target(&self.save_path) {
             Ok(target) => target,
             Err(err) => {
@@ -1860,7 +1864,12 @@ impl Reader {
             }
             let result = (|| -> Result<()> {
                 rt.ready()?;
-                pdf.save_overwrite(&rt.snapshot()?, &target)
+                let snapshot = rt.snapshot()?;
+                if allow_overwrite {
+                    pdf.save_overwrite(&snapshot, &target)
+                } else {
+                    pdf.save_new(&snapshot, &target)
+                }
             })();
             ActionCompletion::SaveCopy {
                 target,
@@ -1916,16 +1925,17 @@ impl Reader {
                 }
                 self.clear_save_error();
                 self.save_path = path_str;
+                let existed = std::path::Path::new(&self.save_path).exists();
                 // If appending ".pdf" collided with an existing file that the OS dialog
                 // did not prompt about, ask for explicit confirmation in the Save As modal.
-                if appended_pdf && std::path::Path::new(&self.save_path).exists() {
+                if appended_pdf && existed {
                     self.confirm_close = false;
                     self.save_modal_close_after = close_after;
                     self.save_modal_open = true;
                     self.save_modal_focus = true;
                     return;
                 }
-                self.start_save_copy(close_after);
+                self.start_save_copy(close_after, existed);
             }
             Ok(None) => {
                 // User cancelled the native Save As dialog; leave state unchanged.
@@ -2302,6 +2312,11 @@ impl Reader {
                     self.unsaved = true;
                 }
                 self.result_with_selection(result, select_field.as_deref());
+                if self.status_is_error {
+                    self.pending_save_in_place = false;
+                    self.pending_save_as = None;
+                    self.pending_step_field = None;
+                }
                 if !self.status_is_error && select_field.is_some() && !reveal_canvas_editor {
                     self.reveal_editor = true;
                 }
@@ -2338,6 +2353,7 @@ impl Reader {
             ActionCompletion::WorkerStopped => {
                 self.pending_save_in_place = false;
                 self.pending_save_as = None;
+                self.pending_step_field = None;
                 self.save_modal_open = false;
                 self.save_error = None;
                 self.status = "Document worker stopped. Reopen the sheet to continue.".into();
@@ -2381,6 +2397,8 @@ impl Reader {
                             self.status = format!("Saved {file_name}");
                         } else {
                             self.current_path = target.clone();
+                            let rt_target = target.clone();
+                            let _ = self.rt.call(move |rt| rt.set_document_path(&rt_target));
                             let file_name = target
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -2681,6 +2699,7 @@ impl Reader {
         self.save_modal_close_after = false;
         self.pending_save_in_place = false;
         self.pending_save_as = None;
+        self.pending_step_field = None;
         self.save_error = None;
         self.save_path = save_path;
         self.unsaved = false;
@@ -2812,6 +2831,12 @@ impl Reader {
         };
 
         let changed_page = target_page != self.page;
+        let target_widget_idx = self
+            .ensure_page_widgets_for(target_page)
+            .iter()
+            .find(|w| w["name"].as_str() == Some(field_name.as_str()))
+            .and_then(|w| w["index"].as_u64())
+            .map(|i| i as usize);
         let draft = self.pending_draft();
         self.rt.start_action(move |rt| {
             let mut committed_draft = false;
@@ -2834,6 +2859,11 @@ impl Reader {
             if changed_page {
                 let _ = rt.eval(&format!("pageNum={target_page}"));
             }
+            if let (Ok(name_json), Some(idx)) =
+                (serde_json::to_string(&field_name), target_widget_idx)
+            {
+                let _ = rt.eval(&format!("__host.focusField({name_json},{idx})"));
+            }
             ActionCompletion::Standard {
                 result: Ok(()),
                 committed_draft,
@@ -2841,7 +2871,7 @@ impl Reader {
                 refresh_combat: false,
                 reveal_canvas_editor: true,
                 close_canvas_editor: false,
-                target_editor_location: Some((None, Some(target_page))),
+                target_editor_location: Some((target_widget_idx, Some(target_page))),
                 mark_unsaved: committed_draft,
                 target_page: if changed_page {
                     Some(target_page)
@@ -2944,19 +2974,21 @@ impl Reader {
         }
         // Form-field Tab / Shift+Tab switching (Adobe Acrobat & KDE Okular convention)
         if !self.combat_open && !self.menu_nav.open {
-            let editor_owns_focus = ctx.memory(|m| {
-                let f = m.focused();
-                self.reveal_editor
-                    || f.is_none()
-                    || self
-                        .active_editor_focus_ids
-                        .is_some_and(|(a, b)| f == Some(a) || f == Some(b))
-            });
+            // egui clears keyboard focus at the start of an Escape frame, so consult
+            // the previous frame's focused widget ID to avoid stealing Escape from a
+            // focused toolbar control while a canvas draft is open.
+            let current_focus = ctx.memory(|m| m.focused());
+            let effective_focus = current_focus.or(self.prev_frame_focused);
+            let editor_owns_focus = self.reveal_editor
+                || self
+                    .active_editor_focus_ids
+                    .is_some_and(|(a, b)| effective_focus == Some(a) || effective_focus == Some(b))
+                || (current_focus.is_none() && self.prev_frame_focused.is_none());
             if self.active_field_editor_open && editor_owns_focus {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
-                    self.step_editable_field(false, page_count);
+                    self.pending_step_field = Some((false, page_count));
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-                    self.step_editable_field(true, page_count);
+                    self.pending_step_field = Some((true, page_count));
                 } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
                     if self.editor.dirty {
@@ -2974,7 +3006,7 @@ impl Reader {
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
             {
                 self.active_widget_index = None;
-                self.step_editable_field(true, page_count);
+                self.pending_step_field = Some((true, page_count));
             }
         }
 
@@ -4210,6 +4242,7 @@ impl Reader {
             ui.add_space(6.0);
             let busy = self.rt.is_busy();
             let mut submit = false;
+            let mut target_exists = false;
             ui.add_enabled_ui(!busy, |ui| {
                 let had_error = self.save_error.is_some();
                 submit = save_path_input_row(
@@ -4224,7 +4257,7 @@ impl Reader {
                     self.status_is_error = false;
                 }
                 let trimmed_target = self.save_path.trim();
-                let target_exists =
+                target_exists =
                     !trimmed_target.is_empty() && std::path::Path::new(trimmed_target).is_file();
                 if target_exists {
                     ui.add_space(6.0);
@@ -4264,7 +4297,7 @@ impl Reader {
                 });
             });
             if submit && !busy {
-                self.start_save_copy(self.save_modal_close_after);
+                self.start_save_copy(self.save_modal_close_after, target_exists);
             }
             if let Some(error) = &self.save_error {
                 ui.add_space(6.0);
@@ -4506,10 +4539,10 @@ impl Reader {
         };
 
         let viewport_clip = ui.clip_rect();
+        if self.reveal_editor && !viewport_clip.contains_rect(edit_rect) {
+            ui.scroll_to_rect(edit_rect.expand(16.0), Some(egui::Align::Center));
+        }
         if !viewport_clip.intersects(edit_rect) {
-            if self.reveal_editor {
-                ui.scroll_to_rect(edit_rect.expand(16.0), Some(egui::Align::Center));
-            }
             return (edit_rect, None, None);
         }
 
@@ -4762,8 +4795,12 @@ impl Reader {
                                     action = Some(InPlaceAction::SelectChoice(exp.to_owned()));
                                 }
                             } else if !self.editor.editable {
-                                if let Some(&(_, exp, _)) = filtered.first() {
-                                    action = Some(InPlaceAction::SelectChoice(exp.to_owned()));
+                                if !query.trim().is_empty() {
+                                    if let Some(&(_, exp, _)) = filtered.first() {
+                                        action = Some(InPlaceAction::SelectChoice(exp.to_owned()));
+                                    }
+                                } else {
+                                    action = Some(InPlaceAction::CommitText { close: true });
                                 }
                             } else {
                                 action = Some(InPlaceAction::CommitText { close: true });
@@ -6024,14 +6061,19 @@ impl eframe::App for Reader {
         self.draw_save_modal(ctx, &palette);
         self.draw_console(ctx);
         self.draw_active_dialog(ctx, &palette);
-        // Dispatch queued Save / Save As after canvas input so a Ctrl+S, Ctrl+Shift+S,
-        // or toolbar click in the same frame as the final typed character includes it.
+        // Dispatch queued Save / Save As / Tab navigation after canvas input so a
+        // shortcut or toolbar click in the same frame as typed text includes it.
         if self.pending_save_in_place && !self.rt.is_busy() {
             self.pending_save_in_place = false;
             self.start_save_in_place(false);
         } else if let Some(close_after) = self.pending_save_as.filter(|_| !self.rt.is_busy()) {
             self.pending_save_as = None;
             self.trigger_save_as(close_after);
+        } else if let Some((forward, pages)) =
+            self.pending_step_field.filter(|_| !self.rt.is_busy())
+        {
+            self.pending_step_field = None;
+            self.step_editable_field(forward, pages);
         }
         // Process this after text input so a close request in the same frame
         // as the final typed character cannot discard an uncommitted edit.
@@ -6054,6 +6096,7 @@ impl eframe::App for Reader {
                 result: rt.advance(0),
             });
         }
+        self.prev_frame_focused = ctx.memory(|m| m.focused());
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
@@ -6145,6 +6188,11 @@ impl Dialog {
             if v.is_object() {
                 self.popup_options.insert(k.clone(), v.clone());
             }
+        }
+        if data["description"] != self.description {
+            self.menu_search.clear();
+            self.menu_highlight = 0;
+            self.menu_search_focused = false;
         }
         self.description = data["description"].clone();
         self.values = next_values;

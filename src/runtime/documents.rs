@@ -241,7 +241,7 @@ impl Documents {
         });
         let source_ctx = document_context::enter(ctx, &context)?;
         let result = (|| -> Result<()> {
-            Runtime::initialize_document(source_ctx.clone(), &pdf, self)?;
+            Runtime::initialize_document(source_ctx.clone(), &pdf, self, None)?;
             Runtime::eval_in(&source_ctx, "__host.ready()")?;
             Ok(())
         })();
