@@ -427,6 +427,7 @@ fn build_reader(pdf: Arc<Pdf>, reader_theme: ThemeMode, smoke: Option<PathBuf>) 
         cache,
         cached_metadata_rev: Some(initial_rev),
         console_view: Value::Null,
+        console_revision: None,
         theme_mode: reader_theme,
         theme_applied: None,
         sidebar_open: true,
@@ -1516,6 +1517,7 @@ struct Reader {
     cache: ProjectionCache,
     cached_metadata_rev: Option<u64>,
     console_view: Value,
+    console_revision: Option<u64>,
     theme_mode: ThemeMode,
     theme_applied: Option<ThemeMode>,
     sidebar_open: bool,
@@ -2030,11 +2032,6 @@ impl Reader {
     }
 
     fn draw_console(&mut self, ctx: &egui::Context) {
-        if self.rt.is_available() {
-            if let Ok(Ok(state)) = self.rt.call(|rt| rt.eval("__host.consoleView()")) {
-                self.console_view = state;
-            }
-        }
         let state = &self.console_view;
         if state["visible"] != true {
             return;
@@ -2720,6 +2717,7 @@ impl Reader {
         self.cache = cache;
         self.cached_metadata_rev = Some(initial_rev);
         self.console_view = Value::Null;
+        self.console_revision = None;
         self.page = 0;
         self.last_js_page = 0;
         self.scroll_to_page = Some(0);
@@ -5894,17 +5892,31 @@ impl eframe::App for Reader {
         // before resolving a deferred close, preserving any action error.
         let mut timers_due = false;
         if self.rt.is_available() {
-            let (next_rev, next_js_dirty, next_page, due) = self
-                .rt
-                .call(|rt| {
-                    let (rev, dirty) = query_runtime_state(rt);
-                    let frame = rt
-                        .eval("[pageNum, __host.desktopTimersDue()]")
-                        .unwrap_or(Value::Null);
-                    (rev, dirty, frame[0].as_i64(), frame[1] == true)
-                })
-                .unwrap_or((None, None, None, false));
+            let (next_rev, next_js_dirty, next_page, due, next_console_rev, next_console_visible) =
+                self.rt
+                    .call(|rt| {
+                        let poll = rt.eval("__host.desktopFramePoll()").unwrap_or(Value::Null);
+                        (
+                            poll[0].as_u64(),
+                            poll[1].as_bool(),
+                            poll[2].as_i64(),
+                            poll[3] == true,
+                            poll[4].as_u64(),
+                            poll[5] == true,
+                        )
+                    })
+                    .unwrap_or((None, None, None, false, None, false));
             timers_due = due;
+            if next_console_rev != self.console_revision
+                || (next_console_visible && self.console_view["visible"] != true)
+            {
+                if next_console_visible || self.console_view["visible"] == true {
+                    if let Ok(Ok(state)) = self.rt.call(|rt| rt.eval("__host.consoleView()")) {
+                        self.console_view = state;
+                    }
+                }
+                self.console_revision = next_console_rev;
+            }
             if sync_runtime_dirty(
                 &mut self.render_revision,
                 &mut self.last_js_dirty,
@@ -8211,7 +8223,8 @@ mod dialog_tests {
             info: json!({}),
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("Cargo.toml"),
-            templates: BTreeMap::new(),
+            template_names: Vec::new(),
+            caches: Default::default(),
         };
         let rt = Runtime::new(&Arc::new(pdf), vec![], vec![], false, None, None).unwrap();
         rt.eval(TOOLBAR_IMPORT_SCRIPT_ACTION).unwrap();

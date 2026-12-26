@@ -4,10 +4,23 @@
 use super::{appearance::RichFontMetrics, EmbeddedFont};
 use anyhow::Context;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
+
+type ResolvedNameCacheMap = HashMap<(String, Option<String>), Option<EmbeddedFont>>;
+type ResolvedFamilyCacheMap = HashMap<(String, u16, bool, Option<String>), Option<EmbeddedFont>>;
+
+static RESOLVED_NAME_CACHE: LazyLock<Mutex<ResolvedNameCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static RESOLVED_FAMILY_CACHE: LazyLock<Mutex<ResolvedFamilyCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn font_dir_env_key() -> Option<String> {
+    std::env::var("MPMB_FONT_DIR").ok()
+}
 
 fn bundled_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -68,7 +81,7 @@ fn scan_dirs_for_face(
             if let Some(font_name) = matcher(&face) {
                 let metrics = RichFontMetrics::from_face(&face, None);
                 return Some(EmbeddedFont {
-                    bytes,
+                    bytes: Arc::new(bytes),
                     metrics,
                     font_name,
                 });
@@ -81,10 +94,23 @@ fn scan_dirs_for_face(
 /// Preserve explicit overrides, but find the same default face across packaged
 /// bundles and other OS/Linux distributions. Fontconfig's successful exit alone
 /// does not identify a face.
-pub(super) fn fallback_bytes() -> anyhow::Result<Vec<u8>> {
+pub(super) fn fallback_bytes() -> anyhow::Result<Arc<Vec<u8>>> {
     if let Some(path) = std::env::var_os("MPMB_FONT") {
-        return std::fs::read(path).context("read Unicode appearance font (MPMB_FONT)");
+        return Ok(Arc::new(
+            std::fs::read(path).context("read Unicode appearance font (MPMB_FONT)")?,
+        ));
     }
+    static DEFAULT_FALLBACK: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    if let Some(cached) = DEFAULT_FALLBACK.get() {
+        return Ok(Arc::clone(cached));
+    }
+    let resolved = resolve_default_fallback_bytes()?;
+    let arc = Arc::new(resolved);
+    let _ = DEFAULT_FALLBACK.set(Arc::clone(&arc));
+    Ok(arc)
+}
+
+fn resolve_default_fallback_bytes() -> anyhow::Result<Vec<u8>> {
     for path in bundled_font_candidates("DejaVuSans.ttf") {
         if let Some(bytes) = default_font_at(&path) {
             return Ok(bytes);
@@ -157,7 +183,7 @@ impl Resolver {
             let face = ttf_parser::Face::parse(&asset.bytes, 0).ok()?;
             let font_name = matching_family(&face, family, weight, italic)?;
             Some(EmbeddedFont {
-                bytes: asset.bytes.clone(),
+                bytes: Arc::clone(&asset.bytes),
                 metrics: asset.metrics,
                 font_name,
             })
@@ -172,95 +198,104 @@ impl Resolver {
         {
             return;
         }
-        if let Some(asset) = scan_dirs_for_face(&bundled_font_dirs(), |face| {
-            matching_family(face, family, weight, italic)
-        }) {
-            fonts.insert(alias.to_owned(), asset);
+        let cache_key = (family.to_owned(), weight, italic, font_dir_env_key());
+        if let Some(cached) = RESOLVED_FAMILY_CACHE
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .cloned()
+        {
+            if let Some(asset) = cached {
+                fonts.insert(alias.to_owned(), asset);
+            }
             return;
         }
-        let query = format!(
-            "{family}:weight={}:slant={}",
-            if weight == 700 { 200 } else { 80 },
-            if italic { 100 } else { 0 }
-        );
-        let Ok(output) = Command::new("fc-match")
-            .args(["-f", "%{file}", "--", &query])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() {
-            return;
-        }
-        let Ok(path) = std::str::from_utf8(&output.stdout) else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
-            return;
-        };
-        let Some(font_name) = matching_family(&face, family, weight, italic) else {
-            return;
-        };
-        let metrics = RichFontMetrics::from_face(&face, None);
-        fonts.insert(
-            alias.to_owned(),
-            EmbeddedFont {
-                bytes,
+        let resolved = (|| -> Option<EmbeddedFont> {
+            if let Some(asset) = scan_dirs_for_face(&bundled_font_dirs(), |face| {
+                matching_family(face, family, weight, italic)
+            }) {
+                return Some(asset);
+            }
+            let query = format!(
+                "{family}:weight={}:slant={}",
+                if weight == 700 { 200 } else { 80 },
+                if italic { 100 } else { 0 }
+            );
+            let output = Command::new("fc-match")
+                .args(["-f", "%{file}", "--", &query])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = std::str::from_utf8(&output.stdout).ok()?;
+            let bytes = std::fs::read(path).ok()?;
+            let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
+            let font_name = matching_family(&face, family, weight, italic)?;
+            let metrics = RichFontMetrics::from_face(&face, None);
+            Some(EmbeddedFont {
+                bytes: Arc::new(bytes),
                 metrics,
                 font_name,
-            },
-        );
+            })
+        })();
+        RESOLVED_FAMILY_CACHE
+            .lock()
+            .unwrap()
+            .insert(cache_key, resolved.clone());
+        if let Some(asset) = resolved {
+            fonts.insert(alias.to_owned(), asset);
+        }
     }
 
     pub fn resolve(&mut self, name: &str, fonts: &mut BTreeMap<String, EmbeddedFont>) {
         if fonts.contains_key(name) || !self.attempted.insert(name.to_owned()) {
             return;
         }
-        if let Some(asset) =
-            scan_dirs_for_face(&bundled_font_dirs(), |face| matching_name(face, name))
-        {
-            fonts.insert(name.to_owned(), asset);
+        let cache_key = (name.to_owned(), font_dir_env_key());
+        if let Some(cached) = RESOLVED_NAME_CACHE.lock().unwrap().get(&cache_key).cloned() {
+            if let Some(asset) = cached {
+                fonts.insert(name.to_owned(), asset);
+            }
             return;
         }
-        let canonical = name.replace(',', "-");
-        let Ok(output) = Command::new("fc-match")
-            .args([
-                "-f",
-                "%{file}",
-                "--",
-                &format!(":postscriptname={canonical}"),
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() {
-            return;
-        }
-        let Ok(path) = std::str::from_utf8(&output.stdout) else {
-            return;
-        };
-        let Ok(bytes) = std::fs::read(path) else {
-            return;
-        };
-        let Ok(face) = ttf_parser::Face::parse(&bytes, 0) else {
-            return;
-        };
-        let Some(font_name) = matching_name(&face, name) else {
-            return;
-        };
-        let metrics = RichFontMetrics::from_face(&face, None);
-        fonts.insert(
-            name.to_owned(),
-            EmbeddedFont {
-                bytes,
+        let resolved = (|| -> Option<EmbeddedFont> {
+            if let Some(asset) =
+                scan_dirs_for_face(&bundled_font_dirs(), |face| matching_name(face, name))
+            {
+                return Some(asset);
+            }
+            let canonical = name.replace(',', "-");
+            let output = Command::new("fc-match")
+                .args([
+                    "-f",
+                    "%{file}",
+                    "--",
+                    &format!(":postscriptname={canonical}"),
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = std::str::from_utf8(&output.stdout).ok()?;
+            let bytes = std::fs::read(path).ok()?;
+            let face = ttf_parser::Face::parse(&bytes, 0).ok()?;
+            let font_name = matching_name(&face, name)?;
+            let metrics = RichFontMetrics::from_face(&face, None);
+            Some(EmbeddedFont {
+                bytes: Arc::new(bytes),
                 metrics,
                 font_name,
-            },
-        );
+            })
+        })();
+        RESOLVED_NAME_CACHE
+            .lock()
+            .unwrap()
+            .insert(cache_key, resolved.clone());
+        if let Some(asset) = resolved {
+            fonts.insert(name.to_owned(), asset);
+        }
     }
 }
 
@@ -366,7 +401,7 @@ mod tests {
         let mut fonts = BTreeMap::from([(
             "OriginalResource".into(),
             EmbeddedFont {
-                bytes: bytes.clone(),
+                bytes: Arc::new(bytes.clone()),
                 metrics,
                 font_name: "DejaVuSans".into(),
             },
@@ -378,7 +413,7 @@ mod tests {
             .insert(("DejaVu Sans".into(), 400, false));
         resolver.resolve_family("DejaVu Sans", "DejaVu Sans", 400, false, &mut fonts);
         assert_eq!(fonts["DejaVu Sans"].font_name, "DejaVuSans");
-        assert_eq!(fonts["DejaVu Sans"].bytes, bytes);
+        assert_eq!(*fonts["DejaVu Sans"].bytes, bytes);
     }
     #[test]
     fn installed_substitutes_cannot_masquerade_as_requested_faces() {

@@ -35,9 +35,9 @@ fn inherited(doc: &Document, mut page: ObjectId, key: &[u8]) -> Result<Object> {
     }
     bail!("Icon page inheritance exceeds64 levels")
 }
-fn copy_object(
+fn copy_object<D: crate::pdf::fast_write::PdfStore>(
     source: &Document,
-    target: &mut Document,
+    target: &mut D,
     object: &Object,
     ids: &mut HashMap<ObjectId, ObjectId>,
     depth: usize,
@@ -53,7 +53,7 @@ fn copy_object(
             let new = target.add_object(Object::Null);
             ids.insert(*id, new);
             let copied = copy_object(source, target, source.get_object(*id)?, ids, depth + 1)?;
-            target.objects.insert(new, copied);
+            target.set_object(new, copied);
             Object::Reference(new)
         }
         Object::Array(a) => Object::Array(
@@ -363,7 +363,10 @@ pub fn request(request: &Value, interactive: bool, base: &Path) -> Result<Value>
         Err(e) => json!({"code":-1,"reason":format!("{e:#}")}),
     })
 }
-pub fn embed(target: &mut Document, asset: &Value) -> Result<ObjectId> {
+pub(crate) fn embed<D: crate::pdf::fast_write::PdfStore>(
+    target: &mut D,
+    asset: &Value,
+) -> Result<ObjectId> {
     let bytes = unhex(asset["pdf_hex"].as_str().context("Missing icon payload")?)?;
     if asset["id"].as_str() != Some(hex(&Sha256::digest(&bytes)).as_str()) {
         bail!("Icon payload fingerprint differs")
@@ -774,7 +777,8 @@ mod tests {
             info: json!({}),
             bookmarks: json!({"name":"Root","children":[]}),
             path: p.join("sheet.pdf"),
-            templates: std::collections::BTreeMap::new(),
+            template_names: Vec::new(),
+            caches: Default::default(),
         };
         let (w1, bytes1) =
             icon_stream_pdf(&pdf, &json!({"field":"SaveIMG.Patreon","face":0})).unwrap();

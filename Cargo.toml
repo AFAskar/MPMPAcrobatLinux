@@ -7,8 +7,9 @@ repository = "https://github.com/AFAskar/MPMPAcrobatLinux"
 
 [dependencies]
 anyhow = "1"
-lopdf = { version = "0.46", default-features = false }
-rquickjs = "0.14"
+lopdf = { version = "0.46", default-features = false, features = ["rayon"] }
+rayon = "1"
+rquickjs = { version = "0.14", features = ["disable-assertions"] }
 quick-xml = "0.41"
 ttf-parser = "0.25"
 libloading = "0.8"
@@ -33,3 +34,7 @@ opt-level = 2
 
 [profile.dev.package.ttf-parser]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

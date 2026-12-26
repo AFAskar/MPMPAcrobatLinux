@@ -3,18 +3,22 @@ mod bookmark_tree;
 mod buttons;
 mod document_info;
 mod embedded_fonts;
+pub(crate) mod fast_write;
 mod field_style;
 mod installed_fonts;
 mod rich_text;
 mod structure;
 pub(crate) mod xfdf;
 use anyhow::{bail, Context, Result};
+use fast_write::PdfStore;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 use structure::Template;
 
@@ -64,6 +68,18 @@ pub enum CalculationEntry {
     Preserved { reference: ObjectId },
 }
 
+#[derive(Default)]
+pub(crate) struct PdfCaches {
+    raw_bytes: Option<Arc<[u8]>>,
+    raw_spans: OnceLock<HashMap<ObjectId, (usize, usize)>>,
+    embedded_font_index: OnceLock<embedded_fonts::EmbeddedFontIndex>,
+    embedded_font_state: Mutex<(bool, HashMap<String, Option<EmbeddedFont>>)>,
+    existing_unicode_fonts: OnceLock<HashMap<(String, [u8; 32]), ObjectId>>,
+    last_startxref: OnceLock<Option<usize>>,
+    templates: OnceLock<BTreeMap<String, Template>>,
+    icon_keys: Mutex<HashMap<ObjectId, Option<String>>>,
+}
+
 pub struct Pdf {
     pub doc: Document,
     pub fields: BTreeMap<String, Field>,
@@ -72,13 +88,20 @@ pub struct Pdf {
     pub info: Value,
     pub bookmarks: Value,
     pub path: PathBuf,
-    pub templates: BTreeMap<String, Template>,
+    pub template_names: Vec<String>,
+    pub(crate) caches: PdfCaches,
 }
 fn resolved<'a>(d: &'a Document, o: &'a Object) -> Result<&'a Object> {
     Ok(d.dereference(o)?.1)
 }
+fn resolved_in<'a, D: PdfStore>(d: &'a D, o: &'a Object) -> Result<&'a Object> {
+    Ok(d.dereference(o)?.1)
+}
 fn text(d: &Document, o: &Object) -> String {
-    let Ok(o) = resolved(d, o) else {
+    text_in(d, o)
+}
+fn text_in<D: PdfStore>(d: &D, o: &Object) -> String {
+    let Ok(o) = resolved_in(d, o) else {
         return String::new();
     };
     match o {
@@ -140,23 +163,29 @@ fn pdfdoc_char(byte: u8) -> char {
 }
 fn decode_bom(b: &[u8]) -> Option<String> {
     if b.starts_with(&[254, 255]) {
-        Some(String::from_utf16_lossy(
-            &b[2..]
+        let mut out = String::with_capacity(b.len() / 2);
+        for res in char::decode_utf16(
+            b[2..]
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|x| u16::from_be_bytes(*x))
-                .collect::<Vec<_>>(),
-        ))
+                .map(|x| u16::from_be_bytes(*x)),
+        ) {
+            out.push(res.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        Some(out)
     } else if b.starts_with(&[255, 254]) {
-        Some(String::from_utf16_lossy(
-            &b[2..]
+        let mut out = String::with_capacity(b.len() / 2);
+        for res in char::decode_utf16(
+            b[2..]
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|x| u16::from_le_bytes(*x))
-                .collect::<Vec<_>>(),
-        ))
+                .map(|x| u16::from_le_bytes(*x)),
+        ) {
+            out.push(res.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        Some(out)
     } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         Some(String::from_utf8_lossy(&b[3..]).into_owned())
     } else {
@@ -164,7 +193,20 @@ fn decode_bom(b: &[u8]) -> Option<String> {
     }
 }
 fn decode_text_string(b: &[u8]) -> String {
-    decode_bom(b).unwrap_or_else(|| b.iter().map(|&x| pdfdoc_char(x)).collect())
+    if let Some(decoded) = decode_bom(b) {
+        return decoded;
+    }
+    if b.iter()
+        .all(|&x| (0x20..0x80).contains(&x) || matches!(x, b'\n' | b'\r' | b'\t'))
+    {
+        // Fast path: pure ASCII with no PDFDocEncoding control mappings (0x18..=0x1F).
+        return String::from_utf8(b.to_vec()).expect("ASCII bytes are valid UTF-8");
+    }
+    let mut out = String::with_capacity(b.len() + 16);
+    for &x in b {
+        out.push(pdfdoc_char(x));
+    }
+    out
 }
 fn decode_stream(b: &[u8]) -> String {
     decode_bom(b).unwrap_or_else(|| {
@@ -185,26 +227,88 @@ fn action(d: &Document, o: &Object) -> String {
     };
     a.get(b"JS").map(|x| text(d, x)).unwrap_or_default()
 }
-fn names(d: &Document, o: &Object, out: &mut Vec<(String, String)>) -> Result<()> {
+fn collect_name_pairs<'a>(
+    d: &'a Document,
+    o: &'a Object,
+    out: &mut Vec<(String, &'a Object)>,
+) -> Result<()> {
     let n = resolved(d, o)?.as_dict()?;
     if let Ok(a) = n.get(b"Names").and_then(Object::as_array) {
         for p in a.as_chunks::<2>().0 {
-            out.push((text(d, &p[0]), action(d, &p[1])));
+            out.push((text(d, &p[0]), &p[1]));
         }
     }
     if let Ok(a) = n.get(b"Kids").and_then(Object::as_array) {
         for c in a {
-            names(d, c, out)?;
+            collect_name_pairs(d, c, out)?;
         }
     }
     Ok(())
 }
+fn names(d: &Document, o: &Object, out: &mut Vec<(String, String)>) -> Result<()> {
+    let mut pairs = Vec::new();
+    collect_name_pairs(d, o, &mut pairs)?;
+    if pairs.len() >= 4 {
+        let decoded: Vec<(String, String)> = pairs
+            .into_par_iter()
+            .map(|(name, act)| (name, action(d, act)))
+            .collect();
+        out.extend(decoded);
+    } else {
+        for (name, act) in pairs {
+            out.push((name, action(d, act)));
+        }
+    }
+    Ok(())
+}
+fn action_cached(d: &Document, o: &Object, cache: &mut HashMap<ObjectId, String>) -> String {
+    if let Ok(id) = o.as_reference() {
+        if let Some(cached) = cache.get(&id) {
+            return cached.clone();
+        }
+        let code = action(d, o);
+        cache.insert(id, code.clone());
+        return code;
+    }
+    action(d, o)
+}
+#[cfg(test)]
 fn walk(
     d: &Document,
     r: &Object,
     prefix: &str,
     inherited: &Dictionary,
     page_map: &BTreeMap<ObjectId, i32>,
+    out: &mut BTreeMap<String, Field>,
+) -> Result<()> {
+    let mut stack = Vec::with_capacity(8);
+    if !inherited.is_empty() {
+        stack.push(inherited);
+    }
+    let mut action_cache = HashMap::new();
+    let hash_page_map: HashMap<ObjectId, i32> = page_map.iter().map(|(&k, &v)| (k, v)).collect();
+    walk_inner(
+        d,
+        r,
+        prefix,
+        &mut stack,
+        &hash_page_map,
+        &mut action_cache,
+        true,
+        true,
+        out,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn walk_inner<'a>(
+    d: &'a Document,
+    r: &'a Object,
+    prefix: &str,
+    inherited: &mut Vec<&'a Dictionary>,
+    page_map: &HashMap<ObjectId, i32>,
+    action_cache: &mut HashMap<ObjectId, String>,
+    compute_icon_keys: bool,
+    eager_rich_defaults: bool,
     out: &mut BTreeMap<String, Field>,
 ) -> Result<()> {
     let id = r.as_reference()?;
@@ -222,30 +326,70 @@ fn walk(
         .and_then(Object::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let named: Vec<_> = kids
-        .iter()
-        .filter(|k| {
-            resolved(d, k)
+    if !kids.is_empty() {
+        let mut named: Vec<&'a Object> = Vec::new();
+        for k in kids {
+            if resolved(d, k)
                 .and_then(|v| Ok(v.as_dict()?.has(b"T")))
                 .unwrap_or(false)
-        })
-        .collect();
-    if !named.is_empty() {
-        let mut attrs = inherited.clone();
-        for (k, v) in obj {
-            if k != b"Kids" {
-                attrs.set(k.clone(), v.clone());
+            {
+                named.push(k);
             }
         }
-        for k in named {
-            walk(d, k, &name, &attrs, page_map, out)?;
+        if !named.is_empty() {
+            inherited.push(obj);
+            if named.len() >= 4 && inherited.len() <= 3 {
+                let parent_slice: &[&Dictionary] = inherited.as_slice();
+                let chunks: Result<Vec<BTreeMap<String, Field>>> = named
+                    .par_iter()
+                    .map(|k| {
+                        let mut local_fields = BTreeMap::new();
+                        let mut local_inherited = parent_slice.to_vec();
+                        let mut local_actions = HashMap::new();
+                        walk_inner(
+                            d,
+                            k,
+                            &name,
+                            &mut local_inherited,
+                            page_map,
+                            &mut local_actions,
+                            compute_icon_keys,
+                            eager_rich_defaults,
+                            &mut local_fields,
+                        )?;
+                        Ok(local_fields)
+                    })
+                    .collect();
+                for chunk in chunks? {
+                    out.extend(chunk);
+                }
+            } else {
+                for k in named {
+                    walk_inner(
+                        d,
+                        k,
+                        &name,
+                        inherited,
+                        page_map,
+                        action_cache,
+                        compute_icon_keys,
+                        eager_rich_defaults,
+                        out,
+                    )?;
+                }
+            }
+            inherited.pop();
+            return Ok(());
         }
-        return Ok(());
     }
     if name.is_empty() {
         return Ok(());
     }
-    let get_attr = |key: &[u8]| obj.get(key).ok().or_else(|| inherited.get(key).ok());
+    let get_attr = |key: &[u8]| {
+        obj.get(key)
+            .ok()
+            .or_else(|| inherited.iter().rev().find_map(|dict| dict.get(key).ok()))
+    };
     let val = |key: &[u8]| get_attr(key).map(|x| text(d, x)).unwrap_or_default();
     let mut actions = BTreeMap::new();
     // Preserve legacy semantics where a leaf's /AA dictionary (even if null or
@@ -256,7 +400,10 @@ fn walk(
         .and_then(|v| v.as_dict().ok())
     {
         for (k, v) in aa {
-            actions.insert(String::from_utf8_lossy(k).into(), action(d, v));
+            actions.insert(
+                String::from_utf8_lossy(k).into(),
+                action_cached(d, v, action_cache),
+            );
         }
     }
     let mut export_values = Vec::new();
@@ -303,7 +450,7 @@ fn walk(
         {
             for (k, v) in aa {
                 let key = String::from_utf8_lossy(k).into_owned();
-                let code = action(d, v);
+                let code = action_cached(d, v, action_cache);
                 if matches!(key.as_str(), "K" | "F" | "V" | "C") {
                     actions.entry(key).or_insert(code);
                 } else {
@@ -312,7 +459,7 @@ fn walk(
             }
         }
         if let Ok(a) = wd.get(b"A") {
-            let code = action(d, a);
+            let code = action_cached(d, a, action_cache);
             if !code.is_empty() {
                 widget_actions.entry("U".into()).or_insert(code);
             }
@@ -371,34 +518,52 @@ fn walk(
         .and_then(|widget| widget.get(b"Q").ok())
         .and_then(|q| q.as_i64().ok())
         .unwrap_or_else(|| get_attr(b"Q").and_then(|v| v.as_i64().ok()).unwrap_or(0));
-    let tokens: Vec<_> = da.split_whitespace().collect();
+    let mut stack_tokens = [""; 16];
+    let mut stack_len = 0usize;
+    let mut overflow_tokens: Vec<&str> = Vec::new();
+    for tok in da.split_whitespace() {
+        if overflow_tokens.is_empty() && stack_len < stack_tokens.len() {
+            stack_tokens[stack_len] = tok;
+            stack_len += 1;
+        } else {
+            if overflow_tokens.is_empty() {
+                overflow_tokens.extend_from_slice(&stack_tokens[..stack_len]);
+            }
+            overflow_tokens.push(tok);
+        }
+    }
+    let tokens: &[&str] = if overflow_tokens.is_empty() {
+        &stack_tokens[..stack_len]
+    } else {
+        &overflow_tokens
+    };
     let font_pos = tokens.iter().position(|t| *t == "Tf");
     let text_size = font_pos
         .and_then(|i| i.checked_sub(1))
         .and_then(|i| tokens[i].parse::<f64>().ok())
         .unwrap_or(0.);
-    let text_font = font_pos
+    let text_font_raw = font_pos
         .and_then(|i| i.checked_sub(2))
-        .map(|i| tokens[i].trim_start_matches('/').to_owned())
-        .unwrap_or_else(|| "Helvetica".into());
+        .map(|i| tokens[i].trim_start_matches('/'))
+        .unwrap_or("Helvetica");
     // DA names address font resources. Reader's getter exposes the standard
     // font name, rather than aliases such as ZaDb, Helv or HeBo.
-    let text_font = match text_font.as_str() {
-        "Helv" => "Helvetica".into(),
-        "HeBo" => "Helvetica-Bold".into(),
-        "Cour" => "Courier".into(),
-        "Symb" => "Symbol".into(),
-        "ZaDb" => "ZapfDingbats".into(),
-        _ => text_font,
+    let text_font = match text_font_raw {
+        "Helv" => "Helvetica".to_owned(),
+        "HeBo" => "Helvetica-Bold".to_owned(),
+        "Cour" => "Courier".to_owned(),
+        "Symb" => "Symbol".to_owned(),
+        "ZaDb" => "ZapfDingbats".to_owned(),
+        other => other.to_owned(),
     };
-    let text_color = field_style::color_tokens(&tokens)
+    let text_color = field_style::color_tokens(tokens)
         .with_context(|| format!("Default appearance color in {name}"))?;
     let fill_color = style_widget
         .and_then(|wd| widget_mk_color(d, wd, b"BG"))
-        .unwrap_or_else(|| json!(["T"]));
+        .unwrap_or_else(|| Value::Array(vec![Value::String("T".to_owned())]));
     let stroke_color = style_widget
         .and_then(|wd| widget_mk_color(d, wd, b"BC"))
-        .unwrap_or_else(|| json!(["T"]));
+        .unwrap_or_else(|| Value::Array(vec![Value::String("T".to_owned())]));
     let (line_width, border_style) = style_widget
         .map(|wd| widget_border(d, wd))
         .unwrap_or_else(|| (1.0, "solid".into()));
@@ -419,12 +584,20 @@ fn walk(
         if kind == "Btn" && flags & 65536 == 0 && s.is_empty() {
             s = "Off".into();
         }
-        json!(s)
+        Value::String(s)
     };
-    let icon_key = if kind == "Btn" && flags & 65536 != 0 {
+    let icon_key = if compute_icon_keys && kind == "Btn" && flags & 65536 != 0 {
         widget_icon_key(d, &widgets)
     } else {
         None
+    };
+    let ds = val(b"DS");
+    let rv = val(b"RV");
+    let rich_metadata = if eager_rich_defaults || !ds.is_empty() || !rv.is_empty() {
+        rich_text::metadata(&ds, &rv, &text_font, text_size, alignment)
+            .with_context(|| format!("Rich-text metadata in {name}"))?
+    } else {
+        Value::Null
     };
     out.insert(
         name.clone(),
@@ -432,7 +605,7 @@ fn walk(
             name: name.clone(),
             id,
             value,
-            default_value: json!(val(b"DV")),
+            default_value: Value::String(val(b"DV")),
             kind,
             user_name: val(b"TU"),
             submit_name: val(b"TM"),
@@ -440,14 +613,7 @@ fn walk(
             alignment,
             display,
             text_size,
-            rich_metadata: rich_text::metadata(
-                &val(b"DS"),
-                &val(b"RV"),
-                &text_font,
-                text_size,
-                alignment,
-            )
-            .with_context(|| format!("Rich-text metadata in {name}"))?,
+            rich_metadata,
             text_font,
             text_color,
             fill_color,
@@ -749,20 +915,113 @@ fn bookmarks(
     }
     Ok(result)
 }
-fn find_existing_unicode_font(
-    doc: &Document,
-    name: &str,
-    expected_bytes: &[u8],
-) -> Option<ObjectId> {
+struct CachedUnicodeFont {
+    bbox: [f32; 4],
+    ascent: f32,
+    descent: f32,
+    cap_height: f32,
+    widths: Vec<Object>,
+    raw_file: Stream,
+    compressed_file: Stream,
+    raw_gidmap: Stream,
+    compressed_gidmap: Stream,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn get_or_build_unicode_font_spec(bytes: &[u8]) -> Result<Arc<CachedUnicodeFont>> {
+    static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<CachedUnicodeFont>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = sha256_bytes(bytes);
+    if let Some(cached) = CACHE.lock().unwrap().get(&key) {
+        return Ok(Arc::clone(cached));
+    }
+    let face = ttf_parser::Face::parse(bytes, 0)?;
+    let units = face.units_per_em() as f32;
+    let scale = |n: i16| n as f32 * 1000. / units;
+    let bbox = face.global_bounding_box();
+    let mut gids = vec![0u8; 65536 * 2];
+    // Encode CID widths in ISO 32000-1 §9.7.4.3 contiguous range form `start [w0 w1 ...]`
+    // instead of one 1-element array per glyph.
+    let mut widths = Vec::<Object>::new();
+    let mut run_start: Option<u32> = None;
+    let mut run_widths: Vec<Object> = Vec::new();
+    let flush_run = |widths: &mut Vec<Object>, start: &mut Option<u32>, run: &mut Vec<Object>| {
+        if let Some(c0) = start.take() {
+            widths.push((c0 as i64).into());
+            widths.push(Object::Array(std::mem::take(run)));
+        }
+    };
+    let mut prev_code = 0u32;
+    for code in 0..65536u32 {
+        if let Some(ch) = char::from_u32(code) {
+            if let Some(gid) = face.glyph_index(ch) {
+                gids[code as usize * 2..code as usize * 2 + 2]
+                    .copy_from_slice(&gid.0.to_be_bytes());
+                let w = ((face.glyph_hor_advance(gid).unwrap_or(0) as f32 * 1000. / units) as i64)
+                    .into();
+                if run_start.is_some() && code == prev_code + 1 {
+                    run_widths.push(w);
+                } else {
+                    flush_run(&mut widths, &mut run_start, &mut run_widths);
+                    run_start = Some(code);
+                    run_widths.push(w);
+                }
+                prev_code = code;
+            }
+        }
+    }
+    flush_run(&mut widths, &mut run_start, &mut run_widths);
+
+    let raw_file = Stream::new(
+        dictionary! {"Length1" => bytes.len() as i64},
+        bytes.to_vec(),
+    );
+    let mut compressed_file = raw_file.clone();
+    compressed_file.compress()?;
+    let raw_gidmap = Stream::new(dictionary! {}, gids);
+    let mut compressed_gidmap = raw_gidmap.clone();
+    compressed_gidmap.compress()?;
+
+    let spec = Arc::new(CachedUnicodeFont {
+        bbox: [
+            scale(bbox.x_min),
+            scale(bbox.y_min),
+            scale(bbox.x_max),
+            scale(bbox.y_max),
+        ],
+        ascent: scale(face.ascender()),
+        descent: scale(face.descender()),
+        cap_height: scale(face.capital_height().unwrap_or(face.ascender())),
+        widths,
+        raw_file,
+        compressed_file,
+        raw_gidmap,
+        compressed_gidmap,
+    });
+    CACHE.lock().unwrap().insert(key, Arc::clone(&spec));
+    Ok(spec)
+}
+
+fn collect_existing_unicode_fonts(doc: &Document) -> HashMap<(String, [u8; 32]), ObjectId> {
+    let mut map = HashMap::new();
     for (&id, obj) in &doc.objects {
         let Ok(dict) = obj.as_dict() else {
             continue;
         };
         if dict.get(b"Type").and_then(Object::as_name).ok() != Some(b"Font")
             || dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Type0")
-            || dict.get(b"BaseFont").and_then(Object::as_name).ok() != Some(name.as_bytes())
             || dict.get(b"Encoding").and_then(Object::as_name).ok() != Some(b"Identity-H")
         {
+            continue;
+        }
+        let Ok(base_font) = dict.get(b"BaseFont").and_then(Object::as_name) else {
+            continue;
+        };
+        if !base_font.starts_with(b"MPMB") {
             continue;
         }
         let Ok(descendants) = dict.get(b"DescendantFonts").and_then(Object::as_array) else {
@@ -789,59 +1048,84 @@ fn find_existing_unicode_font(
         let raw = stream
             .decompressed_content()
             .unwrap_or_else(|_| stream.content.clone());
-        if raw.as_slice() == expected_bytes {
-            return Some(id);
-        }
+        let name = String::from_utf8_lossy(base_font).into_owned();
+        map.entry((name, sha256_bytes(&raw))).or_insert(id);
     }
-    None
+    map
 }
 
-fn ensure_unicode_font(
-    doc: &mut Document,
-    bytes: Vec<u8>,
+fn ensure_unicode_font<D: PdfStore>(
+    doc: &mut D,
+    existing_fonts: &HashMap<(String, [u8; 32]), ObjectId>,
+    bytes: Arc<Vec<u8>>,
     name: &str,
-) -> Result<(ObjectId, Vec<u8>)> {
-    if let Some(existing) = find_existing_unicode_font(doc, name, &bytes) {
+    compress_streams: bool,
+) -> Result<(ObjectId, Arc<Vec<u8>>)> {
+    let hash = sha256_bytes(&bytes);
+    if let Some(&existing) = existing_fonts.get(&(name.to_owned(), hash)) {
         return Ok((existing, bytes));
     }
-    unicode_font(doc, bytes, name)
+    unicode_font(doc, bytes, name, compress_streams)
 }
 
-fn unicode_font(doc: &mut Document, bytes: Vec<u8>, name: &str) -> Result<(ObjectId, Vec<u8>)> {
-    let face = ttf_parser::Face::parse(&bytes, 0)?;
-    let units = face.units_per_em() as f32;
-    let scale = |n: i16| n as f32 * 1000. / units;
-    let bbox = face.global_bounding_box();
-    let mut gids = vec![0u8; 65536 * 2];
-    let mut widths = Vec::<Object>::new();
-    for code in 0..65536u32 {
-        if let Some(ch) = char::from_u32(code) {
-            if let Some(gid) = face.glyph_index(ch) {
-                gids[code as usize * 2..code as usize * 2 + 2]
-                    .copy_from_slice(&gid.0.to_be_bytes());
-                widths.push((code as i64).into());
-                widths.push(Object::Array(vec![
-                    ((face.glyph_hor_advance(gid).unwrap_or(0) as f32 * 1000. / units) as i64)
-                        .into(),
-                ]));
-            }
-        }
-    }
-    let file = doc.add_object(Stream::new(
-        dictionary! {"Length1"=>bytes.len() as i64},
-        bytes.clone(),
-    ));
-    let descriptor=doc.add_object(dictionary!{"Type"=>"FontDescriptor","FontName"=>name,"Flags"=>32,"FontBBox"=>vec![scale(bbox.x_min).into(),scale(bbox.y_min).into(),scale(bbox.x_max).into(),scale(bbox.y_max).into()],"ItalicAngle"=>0,"Ascent"=>scale(face.ascender()),"Descent"=>scale(face.descender()),"CapHeight"=>scale(face.capital_height().unwrap_or(face.ascender())),"StemV"=>80,"FontFile2"=>file});
-    let gidmap = doc.add_object(Stream::new(dictionary! {}, gids));
-    let cid=doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>name,"CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},"FontDescriptor"=>descriptor,"DW"=>1000,"W"=>widths,"CIDToGIDMap"=>gidmap});
-    let cmap=b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
+fn unicode_font<D: PdfStore>(
+    doc: &mut D,
+    bytes: Arc<Vec<u8>>,
+    name: &str,
+    compress_streams: bool,
+) -> Result<(ObjectId, Arc<Vec<u8>>)> {
+    let spec = get_or_build_unicode_font_spec(&bytes)?;
+    let file = doc.add_object(if compress_streams {
+        spec.compressed_file.clone()
+    } else {
+        spec.raw_file.clone()
+    });
+    let descriptor = doc.add_object(dictionary! {
+        "Type"=>"FontDescriptor",
+        "FontName"=>name,
+        "Flags"=>32,
+        "FontBBox"=>vec![spec.bbox[0].into(),spec.bbox[1].into(),spec.bbox[2].into(),spec.bbox[3].into()],
+        "ItalicAngle"=>0,
+        "Ascent"=>spec.ascent,
+        "Descent"=>spec.descent,
+        "CapHeight"=>spec.cap_height,
+        "StemV"=>80,
+        "FontFile2"=>file
+    });
+    let gidmap = doc.add_object(if compress_streams {
+        spec.compressed_gidmap.clone()
+    } else {
+        spec.raw_gidmap.clone()
+    });
+    let cid = doc.add_object(dictionary! {
+        "Type"=>"Font",
+        "Subtype"=>"CIDFontType2",
+        "BaseFont"=>name,
+        "CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+        "FontDescriptor"=>descriptor,
+        "DW"=>1000,
+        "W"=>spec.widths.clone(),
+        "CIDToGIDMap"=>gidmap
+    });
+    let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /MPMBIdentity def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap CMapName currentdict /CMap defineresource pop end end";
     let unicode = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
-    Ok((doc.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type0","BaseFont"=>name,"Encoding"=>"Identity-H","DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode}),bytes))
+    Ok((
+        doc.add_object(dictionary! {
+            "Type"=>"Font",
+            "Subtype"=>"Type0",
+            "BaseFont"=>name,
+            "Encoding"=>"Identity-H",
+            "DescendantFonts"=>vec![cid.into()],
+            "ToUnicode"=>unicode
+        }),
+        bytes,
+    ))
 }
 // Reuse embedded TrueType faces and their actual metrics when the field's
 // requested font covers its text. Paid font bytes stay inside disposable PDFs.
+#[derive(Clone)]
 struct EmbeddedFont {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     metrics: appearance::RichFontMetrics,
     font_name: String,
 }
@@ -849,35 +1133,131 @@ struct EmbeddedFont {
 impl Pdf {
     pub fn open(path: &Path) -> Result<Self> {
         eprintln!("PDF: loading {}", path.display());
-        let doc = Document::load_with_options(
-            path,
+        let raw: Arc<[u8]> = std::fs::read(path)
+            .with_context(|| format!("read PDF {}", path.display()))?
+            .into();
+        let doc = Document::load_mem_with_options(
+            &raw,
             lopdf::LoadOptions {
                 strict: true,
                 ..Default::default()
             },
         )
         .context("read PDF")?;
-        Self::from_document(path.to_owned(), doc, true)
+        Self::from_document(path.to_owned(), doc, true, Some(raw))
     }
 
     pub fn open_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self> {
         eprintln!("PDF: loading {} ({} bytes)", path.display(), bytes.len());
+        let raw: Arc<[u8]> = Arc::from(bytes);
         let doc = Document::load_mem_with_options(
-            bytes,
+            &raw,
             lopdf::LoadOptions {
                 strict: true,
                 ..Default::default()
             },
         )
         .context("read PDF")?;
-        Self::from_document(path, doc, false)
+        Self::from_document(path, doc, false, Some(raw))
     }
 
-    fn from_document(path: PathBuf, doc: Document, canonicalize_path: bool) -> Result<Self> {
+    pub fn templates(&self) -> Result<&BTreeMap<String, Template>> {
+        if let Some(t) = self.caches.templates.get() {
+            return Ok(t);
+        }
+        let built = structure::templates(&self.doc, &self.fields)?;
+        let _ = self.caches.templates.set(built);
+        Ok(self.caches.templates.get().unwrap())
+    }
+
+    pub fn icon_key(&self, field_name: &str) -> Option<String> {
+        let field = self.fields.get(field_name)?;
+        if field.icon_key.is_some() {
+            return field.icon_key.clone();
+        }
+        if field.kind != "Btn" || field.flags & 65536 == 0 {
+            return None;
+        }
+        let wid = field.widgets.first()?.id;
+        {
+            let guard = self.caches.icon_keys.lock().unwrap();
+            if let Some(cached) = guard.get(&wid) {
+                return cached.clone();
+            }
+        }
+        let computed = widget_icon_key(&self.doc, &field.widgets);
+        self.caches
+            .icon_keys
+            .lock()
+            .unwrap()
+            .insert(wid, computed.clone());
+        computed
+    }
+
+    fn cached_embedded_font_index(&self) -> Result<&embedded_fonts::EmbeddedFontIndex> {
+        if let Some(index) = self.caches.embedded_font_index.get() {
+            return Ok(index);
+        }
+        let built = embedded_fonts::EmbeddedFontIndex::build(&self.doc)?;
+        let _ = self.caches.embedded_font_index.set(built);
+        Ok(self.caches.embedded_font_index.get().unwrap())
+    }
+
+    fn resolve_embedded_font(&self, name: &str) -> Result<Option<EmbeddedFont>> {
+        let index = self.cached_embedded_font_index()?;
+        let mut state = self.caches.embedded_font_state.lock().unwrap();
+        let (scanned_all, cache) = &mut *state;
+        index.resolve(&self.doc, name, scanned_all, cache)
+    }
+
+    fn load_all_dr_embedded_fonts(&self, out: &mut BTreeMap<String, EmbeddedFont>) -> Result<()> {
+        let index = self.cached_embedded_font_index()?;
+        let mut state = self.caches.embedded_font_state.lock().unwrap();
+        let (_, cache) = &mut *state;
+        index.load_all_dr(&self.doc, cache, out)
+    }
+
+    fn cached_existing_unicode_fonts(&self) -> &HashMap<(String, [u8; 32]), ObjectId> {
+        self.caches
+            .existing_unicode_fonts
+            .get_or_init(|| collect_existing_unicode_fonts(&self.doc))
+    }
+
+    fn cached_last_startxref(&self) -> Option<usize> {
+        *self.caches.last_startxref.get_or_init(|| {
+            if self.doc.is_encrypted()
+                || self.doc.was_encrypted()
+                || self.doc.trailer.has(b"XRefStm")
+            {
+                return None;
+            }
+            let raw = self.caches.raw_bytes.as_deref()?;
+            fast_write::find_last_startxref(raw, self.doc.reference_table.cross_reference_type)
+        })
+    }
+
+    fn cached_raw_spans(&self) -> Option<&HashMap<ObjectId, (usize, usize)>> {
+        if self.doc.is_encrypted() || self.doc.was_encrypted() {
+            return None;
+        }
+        let raw = self.caches.raw_bytes.as_deref()?;
+        Some(
+            self.caches
+                .raw_spans
+                .get_or_init(|| fast_write::index_raw_object_spans(&self.doc, raw)),
+        )
+    }
+
+    fn from_document(
+        path: PathBuf,
+        doc: Document,
+        canonicalize_path: bool,
+        raw_bytes: Option<Arc<[u8]>>,
+    ) -> Result<Self> {
         let path = path.as_path();
         eprintln!("PDF: parsed {} objects", doc.objects.len());
         let pages = doc.get_pages();
-        let mut page_map = BTreeMap::new();
+        let mut page_map = HashMap::with_capacity(doc.objects.len() / 3);
         let mut page_index = HashMap::with_capacity(pages.len());
         for (pos, (n, id)) in pages.into_iter().enumerate() {
             page_index.entry(id).or_insert(pos);
@@ -896,19 +1276,105 @@ impl Pdf {
         }
         let cat = doc.catalog()?;
         let form = resolved(&doc, cat.get(b"AcroForm")?)?.as_dict()?;
-        let mut fields = BTreeMap::new();
-        for f in form.get(b"Fields")?.as_array()? {
-            walk(&doc, f, "", &Dictionary::new(), &page_map, &mut fields)?;
-        }
-        let mut scripts = Vec::new();
-        if let Ok(js) = cat
-            .get(b"Names")
-            .and_then(|v| resolved(&doc, v).map_err(|_| lopdf::Error::DictKey("Names".into())))
-            .and_then(Object::as_dict)
-            .and_then(|v| v.get(b"JavaScript"))
-        {
-            names(&doc, js, &mut scripts)?;
-        }
+        let form_fields = form.get(b"Fields")?.as_array()?;
+
+        let walk_fields = || -> Result<BTreeMap<String, Field>> {
+            let mut fields = BTreeMap::new();
+            if form_fields.len() >= 4 {
+                let chunks: Result<Vec<BTreeMap<String, Field>>> = form_fields
+                    .par_iter()
+                    .map(|f| {
+                        let mut local_fields = BTreeMap::new();
+                        let mut inherited = Vec::with_capacity(8);
+                        let mut action_cache = HashMap::new();
+                        walk_inner(
+                            &doc,
+                            f,
+                            "",
+                            &mut inherited,
+                            &page_map,
+                            &mut action_cache,
+                            false,
+                            false,
+                            &mut local_fields,
+                        )?;
+                        Ok(local_fields)
+                    })
+                    .collect();
+                for chunk in chunks? {
+                    fields.extend(chunk);
+                }
+            } else {
+                let mut inherited = Vec::with_capacity(8);
+                let mut action_cache = HashMap::new();
+                for f in form_fields {
+                    walk_inner(
+                        &doc,
+                        f,
+                        "",
+                        &mut inherited,
+                        &page_map,
+                        &mut action_cache,
+                        false,
+                        false,
+                        &mut fields,
+                    )?;
+                }
+            }
+            Ok(fields)
+        };
+
+        type AuxMetadata = (
+            Vec<(String, String)>,
+            serde_json::Map<String, Value>,
+            Value,
+            Vec<String>,
+        );
+        let load_aux = || -> Result<AuxMetadata> {
+            let mut scripts = Vec::new();
+            if let Ok(js) = cat
+                .get(b"Names")
+                .and_then(|v| resolved(&doc, v).map_err(|_| lopdf::Error::DictKey("Names".into())))
+                .and_then(Object::as_dict)
+                .and_then(|v| v.get(b"JavaScript"))
+            {
+                names(&doc, js, &mut scripts)?;
+            }
+            let mut info = serde_json::Map::new();
+            if let Ok(i) = doc
+                .trailer
+                .get(b"Info")
+                .and_then(|v| doc.get_dictionary(v.as_reference()?))
+            {
+                for (k, v) in i {
+                    let value = match resolved(&doc, v)? {
+                        Object::Integer(value) => json!(value),
+                        Object::Real(value) => json!(value),
+                        Object::Boolean(value) => json!(value),
+                        _ => json!(text(&doc, v)),
+                    };
+                    info.insert(String::from_utf8_lossy(k).into(), value);
+                }
+            }
+            document_info::overlay(&doc, cat, &mut info)?;
+            let bkm = cat
+                .get(b"Outlines")
+                .ok()
+                .and_then(|v| resolved(&doc, v).ok())
+                .and_then(|v| v.as_dict().ok());
+            let bookmarks = json!({"name":"Root","children":bookmarks(&doc,bkm.and_then(|v|v.get(b"First").ok()),0,&page_index)?});
+            let template_names = structure::template_names(&doc)?;
+            Ok((scripts, info, bookmarks, template_names))
+        };
+
+        let (fields_res, aux_res) = if form_fields.len() >= 4 {
+            rayon::join(walk_fields, load_aux)
+        } else {
+            (walk_fields(), load_aux())
+        };
+        let fields = fields_res?;
+        let (scripts, info, bookmarks, template_names) = aux_res?;
+
         let id_names: HashMap<ObjectId, &str> = fields
             .values()
             .flat_map(|f| {
@@ -942,32 +1408,6 @@ impl Pdf {
                 }
             }
         }
-        let mut info = serde_json::Map::new();
-        if let Ok(i) = doc
-            .trailer
-            .get(b"Info")
-            .and_then(|v| doc.get_dictionary(v.as_reference()?))
-        {
-            for (k, v) in i {
-                // Preserve PDF scalar types instead of forcing every Info
-                // entry to text. XMP supplements these values; custom scalar
-                // coercion is applied by the JavaScript info getters.
-                let value = match resolved(&doc, v)? {
-                    Object::Integer(value) => json!(value),
-                    Object::Real(value) => json!(value),
-                    Object::Boolean(value) => json!(value),
-                    _ => json!(text(&doc, v)),
-                };
-                info.insert(String::from_utf8_lossy(k).into(), value);
-            }
-        }
-        document_info::overlay(&doc, cat, &mut info)?;
-        let bkm = cat
-            .get(b"Outlines")
-            .ok()
-            .and_then(|v| resolved(&doc, v).ok())
-            .and_then(|v| v.as_dict().ok());
-        let bookmarks = json!({"name":"Root","children":bookmarks(&doc,bkm.and_then(|v|v.get(b"First").ok()),0,&page_index)?});
         eprintln!(
             "PDF: {} fields, {} original scripts",
             fields.len(),
@@ -980,9 +1420,8 @@ impl Pdf {
                 }
             }
         }
-        let templates = structure::templates(&doc, &fields)?;
         Ok(Self {
-            templates,
+            template_names,
             doc,
             fields,
             scripts,
@@ -993,6 +1432,10 @@ impl Pdf {
                 path.canonicalize()?
             } else {
                 path.to_owned()
+            },
+            caches: PdfCaches {
+                raw_bytes,
+                ..Default::default()
             },
         })
     }
@@ -1007,44 +1450,85 @@ impl Pdf {
         self.project_with_compression(state, false)
     }
 
-    fn project_with_compression(&self, state: &Value, compress_streams: bool) -> Result<Vec<u8>> {
-        let (mut doc, fields) = self.structure_projection(state)?;
+    fn build_projection_overlay<'a>(
+        &'a self,
+        state: &Value,
+        compress_streams: bool,
+    ) -> Result<fast_write::OverlayDoc<'a>> {
+        let (mut doc, fields) = self.structure_projection_overlay(state)?;
+        let structure_empty = state["__structure"].as_array().is_none_or(|a| a.is_empty());
         if let Some(order) = state["__order"].as_array() {
-            let mut ids = Vec::with_capacity(order.len());
-            for entry in order {
-                let entry: CalculationEntry = serde_json::from_value(entry.clone())
-                    .context("Invalid calculation order entry")?;
-                let id = match &entry {
-                    CalculationEntry::Field(name) => {
-                        fields
-                            .get(name)
-                            .with_context(|| format!("Missing calculation field {name}"))?
-                            .id
-                    }
-                    CalculationEntry::Preserved { reference } => {
-                        if !self.order.contains(&entry) {
-                            bail!("Unrecognized preserved calculation reference")
+            let order_unchanged = structure_empty
+                && order.len() == self.order.len()
+                && order.iter().zip(&self.order).all(|(val, orig)| match orig {
+                    CalculationEntry::Field(name) => val.as_str() == Some(name.as_str()),
+                    CalculationEntry::Preserved { reference } => val
+                        .get("reference")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| {
+                            a.len() == 2
+                                && a[0].as_u64() == Some(u64::from(reference.0))
+                                && a[1].as_u64() == Some(u64::from(reference.1))
+                        }),
+                });
+            if !order_unchanged {
+                let mut ids = Vec::with_capacity(order.len());
+                for entry in order {
+                    let entry: CalculationEntry = serde_json::from_value(entry.clone())
+                        .context("Invalid calculation order entry")?;
+                    let id = match &entry {
+                        CalculationEntry::Field(name) => {
+                            fields
+                                .get(name)
+                                .with_context(|| format!("Missing calculation field {name}"))?
+                                .id
                         }
-                        doc.get_dictionary(*reference)
-                            .context("Missing preserved calculation object")?;
-                        *reference
-                    }
-                };
-                ids.push(Object::Reference(id));
+                        CalculationEntry::Preserved { reference } => {
+                            if !self.order.contains(&entry) {
+                                bail!("Unrecognized preserved calculation reference")
+                            }
+                            doc.get_dictionary(*reference)
+                                .context("Missing preserved calculation object")?;
+                            *reference
+                        }
+                    };
+                    ids.push(Object::Reference(id));
+                }
+                let root = doc.trailer().get(b"Root")?.as_reference()?;
+                let form = doc.get_dictionary(root)?.get(b"AcroForm")?.as_reference()?;
+                doc.get_dictionary_mut(form)?.set("CO", ids);
             }
-            let root = doc.trailer.get(b"Root")?.as_reference()?;
-            let form = doc.get_dictionary(root)?.get(b"AcroForm")?.as_reference()?;
-            doc.get_dictionary_mut(form)?.set("CO", ids);
         }
-        let icon_source = doc.clone();
-        let mut embedded = embedded_fonts::collect(&doc)?;
+        let pre_button_overlay = if structure_empty {
+            None
+        } else {
+            Some((doc.objects.clone(), doc.max_id))
+        };
+        let mut embedded: Option<BTreeMap<String, EmbeddedFont>> = None;
         let mut installed_fonts = installed_fonts::Resolver::default();
-        let mut font_cache = BTreeMap::new();
-        let mut fallback_font: Option<(ObjectId, Vec<u8>)> = None;
-        for (name, f) in &fields {
+        let mut font_cache: BTreeMap<String, (ObjectId, Arc<Vec<u8>>)> = BTreeMap::new();
+        let mut fallback_font: Option<(ObjectId, Arc<Vec<u8>>)> = None;
+        // When `__dirtyFields` is provided and no structural ops ran, only visit
+        // fields whose live state diverged from the base PDF.
+        let dirty_subset: Option<Vec<&str>> = if structure_empty {
+            state
+                .get("__dirtyFields")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        } else {
+            None
+        };
+        let field_iter: Box<dyn Iterator<Item = (&String, &Field)> + '_> = match &dirty_subset {
+            Some(dirty) => Box::new(dirty.iter().filter_map(|&name| fields.get_key_value(name))),
+            None => Box::new(fields.iter()),
+        };
+        for (name, f) in field_iter {
             let Some(s) = state.get(name) else {
                 bail!("state lost field {name}")
             };
+            if s.get("__unchanged").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             let is_multiselect = f.kind == "Ch" && f.flags & 2097152 != 0;
             let value = s["value"]
                 .as_str()
@@ -1114,138 +1598,187 @@ impl Pdf {
                 None
             };
             let visual_box_changed = fill_changed || stroke_changed || border_changed;
-            let dict = doc.get_dictionary_mut(f.id)?;
-            if f.kind == "Tx"
-                && rich_enabled
-                && !field_style::same(&s["defaultStyle"], &f.rich_metadata["defaultStyle"])
-            {
-                let css = rich_text::style_css(&s["defaultStyle"])
-                    .with_context(|| format!("Persist default style in {name}"))?;
-                dict.set("DS", pdf_string(&css));
-            }
-            if changed {
-                if f.kind == "Btn" {
-                    if f.flags & (65536 | 32768) == 0 && value == "Off" {
-                        // Reader clears a checkbox's canonical value while its
-                        // widgets retain /AS /Off. Runtime still reads Off.
-                        dict.remove(b"V");
-                    } else {
-                        dict.set("V", Object::Name(value.as_bytes().to_vec()));
-                    }
-                } else if is_multiselect {
-                    if let Some(arr) = s["value"].as_array() {
-                        if arr.is_empty() {
+            let ds_changed = if f.kind == "Tx" && rich_enabled {
+                if let Some(orig_ds) = f.rich_metadata.get("defaultStyle") {
+                    !field_style::same(&s["defaultStyle"], orig_ds)
+                } else {
+                    let default_meta =
+                        rich_text::metadata("", "", &f.text_font, f.text_size, f.alignment)?;
+                    !field_style::same(&s["defaultStyle"], &default_meta["defaultStyle"])
+                }
+            } else {
+                false
+            };
+            let items_changed = f.kind == "Ch"
+                && s["items"]
+                    .as_array()
+                    .is_some_and(|items| items.as_slice() != f.items.as_slice());
+            let readonly_changed = s["readonly"]
+                .as_bool()
+                .is_some_and(|ro| ro != (f.flags & 1 != 0));
+            let editable_changed = f.kind == "Ch"
+                && s["editable"]
+                    .as_bool()
+                    .is_some_and(|ed| ed != (f.flags & 262144 != 0));
+            let multiline_changed = f.kind == "Tx"
+                && s["multiline"]
+                    .as_bool()
+                    .is_some_and(|ml| ml != (f.flags & 4096 != 0));
+            let submit_changed = s["submitName"].as_str().is_some_and(|v| v != f.submit_name);
+            let user_changed = s["userName"].as_str().is_some_and(|v| v != f.user_name);
+            let has_modified_actions = s["actions"].as_object().is_some_and(|a| !a.is_empty());
+            let need_field_dict_mut = ds_changed
+                || changed
+                || items_changed
+                || (is_multiselect && s["currentValueIndices"].is_array())
+                || readonly_changed
+                || editable_changed
+                || rich_mode_changed
+                || multiline_changed
+                || (f.kind == "Tx" && rich_enabled && rich_changed)
+                || submit_changed
+                || user_changed;
+            if need_field_dict_mut {
+                let dict = doc.get_dictionary_mut(f.id)?;
+                if ds_changed {
+                    let css = rich_text::style_css(&s["defaultStyle"])
+                        .with_context(|| format!("Persist default style in {name}"))?;
+                    dict.set("DS", pdf_string(&css));
+                }
+                if changed {
+                    if f.kind == "Btn" {
+                        if f.flags & (65536 | 32768) == 0 && value == "Off" {
+                            // Reader clears a checkbox's canonical value while its
+                            // widgets retain /AS /Off. Runtime still reads Off.
                             dict.remove(b"V");
                         } else {
-                            dict.set(
-                                "V",
-                                Object::Array(
-                                    arr.iter()
-                                        .map(|v| pdf_string(v.as_str().unwrap_or("")))
-                                        .collect(),
-                                ),
-                            );
+                            dict.set("V", Object::Name(value.as_bytes().to_vec()));
+                        }
+                    } else if is_multiselect {
+                        if let Some(arr) = s["value"].as_array() {
+                            if arr.is_empty() {
+                                dict.remove(b"V");
+                            } else {
+                                dict.set(
+                                    "V",
+                                    Object::Array(
+                                        arr.iter()
+                                            .map(|v| pdf_string(v.as_str().unwrap_or("")))
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                        } else {
+                            dict.set("V", pdf_string(&value));
                         }
                     } else {
                         dict.set("V", pdf_string(&value));
                     }
-                } else {
-                    dict.set("V", pdf_string(&value));
                 }
-            }
-            if f.kind == "Ch" {
-                if let Some(items) = s["items"].as_array() {
-                    dict.set(
-                        "Opt",
-                        items
-                            .iter()
-                            .map(|v| {
-                                if let Some(pair) = v.as_array() {
-                                    Object::Array(
-                                        pair.iter()
-                                            .map(|x| pdf_string(x.as_str().unwrap_or("")))
-                                            .collect(),
-                                    )
-                                } else {
-                                    pdf_string(v.as_str().unwrap_or(""))
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                    dict.remove(b"I");
-                }
-                if is_multiselect {
-                    if let Some(indices) = s["currentValueIndices"].as_array() {
-                        let ints: Vec<Object> = indices
-                            .iter()
-                            .filter_map(|v| v.as_i64().map(Object::Integer))
-                            .collect();
-                        if ints.is_empty() {
+                if f.kind == "Ch" {
+                    if items_changed {
+                        if let Some(items) = s["items"].as_array() {
+                            dict.set(
+                                "Opt",
+                                items
+                                    .iter()
+                                    .map(|v| {
+                                        if let Some(pair) = v.as_array() {
+                                            Object::Array(
+                                                pair.iter()
+                                                    .map(|x| pdf_string(x.as_str().unwrap_or("")))
+                                                    .collect(),
+                                            )
+                                        } else {
+                                            pdf_string(v.as_str().unwrap_or(""))
+                                        }
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
                             dict.remove(b"I");
+                        }
+                    }
+                    if is_multiselect {
+                        if let Some(indices) = s["currentValueIndices"].as_array() {
+                            let ints: Vec<Object> = indices
+                                .iter()
+                                .filter_map(|v| v.as_i64().map(Object::Integer))
+                                .collect();
+                            if ints.is_empty() {
+                                dict.remove(b"I");
+                            } else {
+                                dict.set("I", Object::Array(ints));
+                            }
+                        }
+                    } else if changed {
+                        dict.remove(b"I");
+                    }
+                }
+                if readonly_changed {
+                    if let Some(readonly) = s["readonly"].as_bool() {
+                        dict.set("Ff", if readonly { f.flags | 1 } else { f.flags & !1 });
+                    }
+                }
+                if editable_changed {
+                    if let Some(editable) = s["editable"].as_bool() {
+                        let flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                        let next = if editable {
+                            flags | 262144
                         } else {
-                            dict.set("I", Object::Array(ints));
+                            flags & !262144
+                        };
+                        if next != flags {
+                            dict.set("Ff", next);
                         }
                     }
                 }
-            }
-            if let Some(readonly) = s["readonly"].as_bool() {
-                dict.set("Ff", if readonly { f.flags | 1 } else { f.flags & !1 });
-            }
-            if f.kind == "Ch" {
-                if let Some(editable) = s["editable"].as_bool() {
-                    let flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
-                    let next = if editable {
-                        flags | 262144
-                    } else {
-                        flags & !262144
-                    };
-                    if next != flags {
-                        dict.set("Ff", next);
-                    }
-                }
-            }
-            if f.kind == "Tx" {
-                let mut flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
-                for (property, mask) in [("richText", 33554432), ("multiline", 4096)] {
-                    if let Some(enabled) = s[property].as_bool() {
-                        flags = if enabled { flags | mask } else { flags & !mask };
-                    }
-                }
-                dict.set("Ff", flags);
-                if !rich_enabled && rich_mode_changed {
-                    dict.remove(b"RV");
-                } else if rich_enabled && (rich_changed || changed || rich_mode_changed) {
-                    let spans = s["rawRichValue"]
-                        .as_array()
-                        .context("Missing raw rich spans")?;
-                    let xml = rich_text::serialize(spans, &s["defaultStyle"])
-                        .with_context(|| format!("Serialize rich field {name}"))?;
-                    dict.set("RV", pdf_string(&xml));
-                }
-            }
-            if let Some(v) = s["submitName"].as_str() {
-                if v != f.submit_name {
-                    dict.set("TM", pdf_string(v));
-                }
-            }
-            if let Some(v) = s["userName"].as_str() {
-                if v != f.user_name {
-                    dict.set("TU", pdf_string(v));
-                }
-            }
-            if let Some(actions) = s["actions"].as_object() {
-                for (key, code) in actions {
-                    let code = code
-                        .as_str()
-                        .context("Field action must be JavaScript text")?;
-                    if ["C", "V", "K", "F"].contains(&key.as_str()) {
-                        update_action(&mut doc, f.id, key, code)?;
-                    } else if ["U", "D", "Fo", "Bl"].contains(&key.as_str()) {
-                        for w in &f.widgets {
-                            update_action(&mut doc, w.id, key, code)?;
+                if f.kind == "Tx" {
+                    if rich_mode_changed || multiline_changed {
+                        let mut flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                        for (property, mask) in [("richText", 33554432), ("multiline", 4096)] {
+                            if let Some(enabled) = s[property].as_bool() {
+                                flags = if enabled { flags | mask } else { flags & !mask };
+                            }
                         }
-                    } else {
-                        bail!("Unsupported persisted field action {key}")
+                        dict.set("Ff", flags);
+                    }
+                    if !rich_enabled && rich_mode_changed {
+                        dict.remove(b"RV");
+                    } else if rich_enabled && (rich_changed || changed || rich_mode_changed) {
+                        let spans = s["rawRichValue"]
+                            .as_array()
+                            .context("Missing raw rich spans")?;
+                        let xml = rich_text::serialize(spans, &s["defaultStyle"])
+                            .with_context(|| format!("Serialize rich field {name}"))?;
+                        dict.set("RV", pdf_string(&xml));
+                    }
+                }
+                if submit_changed {
+                    if let Some(v) = s["submitName"].as_str() {
+                        dict.set("TM", pdf_string(v));
+                    }
+                }
+                if user_changed {
+                    if let Some(v) = s["userName"].as_str() {
+                        dict.set("TU", pdf_string(v));
+                    }
+                }
+            }
+            if has_modified_actions {
+                if let Some(actions) = s["actions"].as_object() {
+                    for (key, code) in actions {
+                        let code = code
+                            .as_str()
+                            .context("Field action must be JavaScript text")?;
+                        if ["C", "V", "K", "F"].contains(&key.as_str()) {
+                            update_action(&mut doc, f.id, key, code)?;
+                        } else if ["U", "D", "Fo", "Bl"].contains(&key.as_str()) {
+                            for w in &f.widgets {
+                                update_action(&mut doc, w.id, key, code)?;
+                            }
+                        } else {
+                            bail!("Unsupported persisted field action {key}")
+                        }
                     }
                 }
             }
@@ -1273,24 +1806,32 @@ impl Pdf {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_else(|| w.rect.clone());
-                let wd = doc.get_dictionary_mut(w.id)?;
-                if rect != w.rect {
-                    wd.set(
-                        "Rect",
-                        rect.iter()
-                            .map(|v| Object::Real(*v as f32))
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                // Base style assignments target widget zero in Reader, including
-                // inactive template widgets. Other widgets retain their defaults.
-                if widget_index == 0 {
-                    if let Some(da) = &da {
-                        // DA is PDF content, not a Unicode PDF text string.
-                        wd.set("DA", Object::string_literal(da.as_bytes().to_vec()));
+                let rect_changed = rect != w.rect;
+                let flags_changed = flags != w.flags;
+                let widget_style_changed = widget_index == 0 && (da.is_some() || alignment_changed);
+                if rect_changed || flags_changed || widget_style_changed {
+                    let wd = doc.get_dictionary_mut(w.id)?;
+                    if rect_changed {
+                        wd.set(
+                            "Rect",
+                            rect.iter()
+                                .map(|v| Object::Real(*v as f32))
+                                .collect::<Vec<_>>(),
+                        );
                     }
-                    if alignment_changed {
-                        wd.set("Q", alignment);
+                    // Base style assignments target widget zero in Reader, including
+                    // inactive template widgets. Other widgets retain their defaults.
+                    if widget_index == 0 {
+                        if let Some(da) = &da {
+                            // DA is PDF content, not a Unicode PDF text string.
+                            wd.set("DA", Object::string_literal(da.as_bytes().to_vec()));
+                        }
+                        if alignment_changed {
+                            wd.set("Q", alignment);
+                        }
+                    }
+                    if flags_changed {
+                        wd.set("F", flags);
                     }
                 }
                 if fill_changed || stroke_changed {
@@ -1298,7 +1839,7 @@ impl Pdf {
                         .get_dictionary(w.id)?
                         .get(b"MK")
                         .ok()
-                        .and_then(|v| resolved(&doc, v).ok())
+                        .and_then(|v| resolved_in(&doc, v).ok())
                         .and_then(|v| v.as_dict().ok())
                         .cloned()
                         .unwrap_or_default();
@@ -1319,7 +1860,7 @@ impl Pdf {
                         .get_dictionary(w.id)?
                         .get(b"BS")
                         .ok()
-                        .and_then(|v| resolved(&doc, v).ok())
+                        .and_then(|v| resolved_in(&doc, v).ok())
                         .and_then(|v| v.as_dict().ok())
                         .cloned()
                         .unwrap_or_default();
@@ -1334,8 +1875,6 @@ impl Pdf {
                     bs.set("S", Object::Name(code.as_bytes().to_vec()));
                     doc.get_dictionary_mut(w.id)?.set("BS", bs);
                 }
-                let wd = doc.get_dictionary_mut(w.id)?;
-                wd.set("F", flags);
                 if f.kind == "Btn" && f.flags & 65536 != 0 {
                     let button_dirty = s["icon"]["field"].is_string()
                         || s["icon"]["asset"].is_string()
@@ -1347,23 +1886,42 @@ impl Pdf {
                             let fallback_bytes = installed_fonts::fallback_bytes()?;
                             fallback_font = Some(ensure_unicode_font(
                                 &mut doc,
+                                self.cached_existing_unicode_fonts(),
                                 fallback_bytes,
                                 "MPMBDejaVuSans",
+                                compress_streams,
                             )?);
                         }
                         let (font_id, font_bytes) = fallback_font
                             .as_ref()
                             .expect("fallback font initialized for dirty button");
                         let face = ttf_parser::Face::parse(font_bytes, 0)?;
-                        buttons::project(
-                            &mut doc,
-                            &icon_source,
-                            &fields,
-                            w,
-                            &rect,
-                            (s, &state["__iconAssets"], visual_box_changed || da_changed),
-                            (&face, *font_id),
-                        )?;
+                        if let Some((ref orig_objects, orig_max_id)) = pre_button_overlay {
+                            let icon_source = fast_write::OverlayDoc {
+                                base: &self.doc,
+                                objects: orig_objects.clone(),
+                                max_id: orig_max_id,
+                            };
+                            buttons::project(
+                                &mut doc,
+                                &icon_source,
+                                &fields,
+                                w,
+                                &rect,
+                                (s, &state["__iconAssets"], visual_box_changed || da_changed),
+                                (&face, *font_id),
+                            )?;
+                        } else {
+                            buttons::project(
+                                &mut doc,
+                                &self.doc,
+                                &fields,
+                                w,
+                                &rect,
+                                (s, &state["__iconAssets"], visual_box_changed || da_changed),
+                                (&face, *font_id),
+                            )?;
+                        }
                     }
                     continue;
                 }
@@ -1377,7 +1935,8 @@ impl Pdf {
                     continue;
                 }
                 if f.kind == "Btn" {
-                    wd.set("AS", Object::Name(value.as_bytes().to_vec()));
+                    doc.get_dictionary_mut(w.id)?
+                        .set("AS", Object::Name(value.as_bytes().to_vec()));
                     continue;
                 }
                 if f.kind != "Tx" && f.kind != "Ch" {
@@ -1390,10 +1949,34 @@ impl Pdf {
                 if rect.len() != 4 {
                     continue;
                 }
+                let embedded = embedded.get_or_insert_with(BTreeMap::new);
+                let ensure_embedded = |pdf: &Self,
+                                       map: &mut BTreeMap<String, EmbeddedFont>,
+                                       name: &str|
+                 -> Result<()> {
+                    if !map.contains_key(name) {
+                        if let Some(asset) = pdf.resolve_embedded_font(name)? {
+                            map.insert(name.to_owned(), asset);
+                        }
+                    }
+                    Ok(())
+                };
                 let width = (rect[2] - rect[0]).abs() as f32;
                 let height = (rect[3] - rect[1]).abs() as f32;
                 let rich_fonts = appearance::rich_font_candidates(s);
+                for name in &rich_fonts {
+                    ensure_embedded(self, embedded, name)?;
+                }
+                ensure_embedded(
+                    self,
+                    embedded,
+                    s["textFont"].as_str().unwrap_or(&f.text_font),
+                )?;
                 if s["richRenderActive"] == true {
+                    // Load all `/DR/Font` embedded faces first so embedded
+                    // bold/italic faces under arbitrary aliases (e.g. `F2`)
+                    // always take priority over installed or base fallback faces.
+                    self.load_all_dr_embedded_fonts(embedded)?;
                     let mut requested_faces = vec![rich_fonts.clone()];
                     if let Some(name) = s["textFont"].as_str() {
                         requested_faces.push(vec![name.to_owned()]);
@@ -1405,11 +1988,14 @@ impl Pdf {
                         }
                     }
                     for candidates in requested_faces {
+                        for candidate in &candidates {
+                            ensure_embedded(self, embedded, candidate)?;
+                        }
                         if candidates.iter().any(|name| embedded.contains_key(name)) {
                             continue;
                         }
                         for candidate in candidates {
-                            installed_fonts.resolve(&candidate, &mut embedded);
+                            installed_fonts.resolve(&candidate, embedded);
                             if embedded.contains_key(&candidate) {
                                 break;
                             }
@@ -1441,12 +2027,7 @@ impl Pdf {
                             }
                         };
                     if let Some(alias) = s["textFont"].as_str() {
-                        resolve_family(
-                            alias,
-                            &s["defaultStyle"],
-                            &mut installed_fonts,
-                            &mut embedded,
-                        );
+                        resolve_family(alias, &s["defaultStyle"], &mut installed_fonts, embedded);
                     }
                     if let Some(spans) = s["richValue"].as_array() {
                         for span in spans {
@@ -1454,12 +2035,7 @@ impl Pdf {
                             let candidates = appearance::rich_font_candidates(&span_state);
                             if !candidates.iter().any(|name| embedded.contains_key(name)) {
                                 if let Some(alias) = candidates.first() {
-                                    resolve_family(
-                                        alias,
-                                        span,
-                                        &mut installed_fonts,
-                                        &mut embedded,
-                                    );
+                                    resolve_family(alias, span, &mut installed_fonts, embedded);
                                 }
                             }
                         }
@@ -1496,10 +2072,26 @@ impl Pdf {
                     .as_array()
                     .filter(|spans| !spans.is_empty() || s["richRenderActive"] == true)
                 {
+                    let mut span_candidates: Vec<(&str, Vec<String>)> =
+                        Vec::with_capacity(spans.len());
                     for span in spans {
                         let text = span["text"].as_str().unwrap_or("");
                         let span_state = json!({"richRenderActive":true,"richValue":[span],"defaultStyle":s["defaultStyle"]});
                         let candidates = appearance::rich_font_candidates(&span_state);
+                        for name in &candidates {
+                            ensure_embedded(self, embedded, name)?;
+                        }
+                        span_candidates.push((text, candidates));
+                    }
+                    let covers = |name: &str, text: &str| {
+                        embedded.get(name).is_some_and(|font| {
+                            ttf_parser::Face::parse(&font.bytes, 0).is_ok_and(|face| {
+                                text.chars()
+                                    .all(|c| c.is_control() || face.glyph_index(c).is_some())
+                            })
+                        })
+                    };
+                    for (text, candidates) in span_candidates {
                         let chosen = candidates
                             .into_iter()
                             .find(|name| covers(name, text))
@@ -1519,8 +2111,10 @@ impl Pdf {
                         let asset = &embedded[key];
                         let mapped = ensure_unicode_font(
                             &mut doc,
-                            asset.bytes.clone(),
+                            self.cached_existing_unicode_fonts(),
+                            Arc::clone(&asset.bytes),
                             &format!("MPMB{}", asset.font_name),
+                            compress_streams,
                         )?;
                         font_cache.insert(key.clone(), mapped);
                     }
@@ -1531,12 +2125,19 @@ impl Pdf {
                     let fallback_bytes = installed_fonts::fallback_bytes()?;
                     fallback_font = Some(ensure_unicode_font(
                         &mut doc,
+                        self.cached_existing_unicode_fonts(),
                         fallback_bytes,
                         "MPMBDejaVuSans",
+                        compress_streams,
                     )?);
                 }
-                let default_metrics = field_style::widget_font(&doc, w.id)?
-                    .and_then(|name| embedded.get(&name).map(|font| font.metrics));
+                let default_metrics = match field_style::widget_font(&doc, w.id)? {
+                    Some(name) => {
+                        ensure_embedded(self, embedded, &name)?;
+                        embedded.get(&name).map(|font| font.metrics)
+                    }
+                    None => None,
+                };
                 let metrics = if let Some(key) = base.as_ref() {
                     embedded[key].metrics
                 } else {
@@ -1592,34 +2193,95 @@ impl Pdf {
                 let inset = field_style::plain_text_inset(&doc, w.id)?;
                 let content =
                     appearance::content_with_fonts(&layout, width, height, f, s, &value, inset)?;
-                let ap=doc.add_object(Stream::new(dictionary!{"Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),width.into(),height.into()],"Resources"=>dictionary!{"Font"=>font_resources}},content));
+                let ap = doc.add_object(Stream::new(
+                    dictionary! {"Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),width.into(),height.into()],"Resources"=>dictionary!{"Font"=>font_resources}},
+                    content,
+                ));
                 doc.get_dictionary_mut(w.id)?
                     .set("AP", dictionary! {"N"=>ap});
             }
         }
-        if let Some(bookmarks) = state.get("__bookmarks") {
-            bookmark_tree::project(&mut doc, bookmarks)?;
-        }
-        if compress_streams {
-            // ISO 32000-1 §7.5.2 binary comment: "MPMB" with the high bits set.
-            // Match the Linux MIME rule without adding bytes or patching serialized PDFs.
-            doc.binary_mark = vec![0xCD, 0xD0, 0xCD, 0xC2];
-            for object in doc.objects.values_mut() {
-                if let Object::Stream(stream) = object {
-                    if stream.allows_compression {
-                        stream.compress()?;
-                    }
+        if state.get("__bookmarksUnchanged").and_then(Value::as_bool) != Some(true) {
+            if let Some(bookmarks) = state.get("__bookmarks") {
+                if bookmarks != &self.bookmarks {
+                    bookmark_tree::project(&mut doc, bookmarks)?;
                 }
             }
         }
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes)?;
-        Ok(bytes)
+        Ok(doc)
     }
+
+    fn project_with_compression(&self, state: &Value, compress_streams: bool) -> Result<Vec<u8>> {
+        let mut doc = self.build_projection_overlay(state, compress_streams)?;
+        if let (Some(raw), Some(orig_startxref)) = (
+            self.caches.raw_bytes.as_deref(),
+            self.cached_last_startxref(),
+        ) {
+            let header_patch = if compress_streams {
+                mpmb_header_patch_end(raw)
+            } else {
+                Some(0)
+            };
+            if let Some(patch_end) = header_patch {
+                // Append a minimal ISO 32000-1 §7.5.6 incremental update without
+                // rewriting untouched base objects or unpacking object streams.
+                let mut out = fast_write::write_incremental_pdf(
+                    &self.doc,
+                    raw,
+                    orig_startxref,
+                    &mut doc,
+                    compress_streams,
+                )?;
+                if patch_end >= 15 {
+                    out[8..15].copy_from_slice(b"\n%\xCD\xD0\xCD\xC2\n");
+                    out[15..patch_end].fill(b'\n');
+                }
+                return Ok(out);
+            }
+        }
+        let raw_bytes = self.caches.raw_bytes.as_deref();
+        let raw_spans = self.cached_raw_spans();
+        fast_write::write_projected_pdf(&self.doc, raw_bytes, raw_spans, &mut doc, compress_streams)
+    }
+
     pub fn save_new(&self, state: &Value, path: &Path) -> Result<()> {
         // Refuse overwrites, including originals, aliases, and existing generated outputs.
         if path.exists() {
             bail!("save requires a new disposable path");
+        }
+        if let (Some(raw), Some(orig_startxref)) = (
+            self.caches.raw_bytes.as_deref(),
+            self.cached_last_startxref(),
+        ) {
+            if let Some(patch_end) = mpmb_header_patch_end(raw) {
+                let mut doc = self.build_projection_overlay(state, true)?;
+                let tail = fast_write::build_incremental_pdf_tail(
+                    &self.doc,
+                    raw.len(),
+                    raw.ends_with(b"\n"),
+                    orig_startxref,
+                    &mut doc,
+                    true,
+                )?;
+                return write_bytes_atomic_new(raw, path, |file, base| {
+                    use std::io::Write;
+                    if patch_end >= 15 {
+                        file.write_all(&base[..8])?;
+                        file.write_all(b"\n%\xCD\xD0\xCD\xC2\n")?;
+                        for _ in 15..patch_end {
+                            file.write_all(b"\n")?;
+                        }
+                        file.write_all(&base[patch_end..])?;
+                    } else {
+                        file.write_all(base)?;
+                    }
+                    if let Some(ref extra) = tail {
+                        file.write_all(extra)?;
+                    }
+                    file.sync_all()?;
+                    Ok(())
+                });
+            }
         }
         let bytes = self.project(state)?;
         write_bytes_atomic_new(&bytes, path, |file, data| {
@@ -1732,13 +2394,59 @@ where
         let _ = std::fs::remove_file(&tmp);
         return Err(err).context("failed to write staged PDF");
     }
-    let publish_res = publish_new_file(&tmp, path, bytes);
+    let publish_res = publish_new_file(&tmp, path);
     let _ = std::fs::remove_file(&tmp);
     publish_res?;
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Check whether `raw` can carry the MPMB MIME magic (`\n%\xCD\xD0\xCD\xC2\n` at
+/// offset 8) without shifting any PDF byte offsets.
+/// - Returns `Some(0)` when `raw` already matches the MPMB MIME magic.
+/// - Returns `Some(end)` (`>= 15`) when `raw` has a `%PDF-x.y` header followed
+///   by a comment line ending at `end` that can be rewritten in-place to the
+///   7-byte MPMB marker plus `(end - 15)` newline bytes.
+/// - Returns `None` when a full serialization is required to emit the marker.
+fn mpmb_header_patch_end(raw: &[u8]) -> Option<usize> {
+    if !raw.starts_with(b"%PDF-") || raw.len() < 15 {
+        return None;
+    }
+    if raw.get(8..15) == Some(b"\n%\xCD\xD0\xCD\xC2\n") {
+        return Some(0);
+    }
+    // Header line must be 8 bytes (`%PDF-1.7`) followed by `\n`, `\r`, or `\r\n`.
+    let eol1 = match raw[8] {
+        b'\n' => 9,
+        b'\r' => {
+            if raw.get(9) == Some(&b'\n') {
+                10
+            } else {
+                9
+            }
+        }
+        _ => return None,
+    };
+    if raw.get(eol1) != Some(&b'%') {
+        return None;
+    }
+    // Scan to the end of the comment line (bounded to a short header line).
+    let limit = raw.len().min(64);
+    let mut i = eol1 + 1;
+    while i < limit && raw[i] != b'\n' && raw[i] != b'\r' {
+        i += 1;
+    }
+    if i >= limit {
+        return None;
+    }
+    let eol2 = if raw[i] == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+        i + 2
+    } else {
+        i + 1
+    };
+    (eol2 >= 15).then_some(eol2)
 }
 
 fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
@@ -1764,22 +2472,22 @@ fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
         .is_some_and(|code| fallback_codes.contains(&code))
 }
 
-fn publish_new_file(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+fn publish_new_file(tmp: &Path, path: &Path) -> Result<()> {
     match std::fs::hard_link(tmp, path) {
         Ok(()) => Ok(()),
-        Err(err) if is_hard_link_unsupported(&err) => create_new_fallback(path, bytes),
+        Err(err) if is_hard_link_unsupported(&err) => create_new_fallback_from_file(tmp, path),
         Err(err) => Err(err).context("save requires a new disposable path"),
     }
 }
 
-fn create_new_fallback(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
+fn create_new_fallback_from_file(src_path: &Path, path: &Path) -> Result<()> {
+    let mut src = std::fs::File::open(src_path).context("failed to read staged PDF")?;
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .context("save requires a new disposable path")?;
-    if let Err(err) = dst.write_all(bytes).and_then(|_| dst.sync_all()) {
+    if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
         drop(dst);
         let _ = std::fs::remove_file(path);
         return Err(err).context("failed to write new PDF");
@@ -1787,12 +2495,12 @@ fn create_new_fallback(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn update_action(doc: &mut Document, id: ObjectId, key: &str, code: &str) -> Result<()> {
+fn update_action<D: PdfStore>(doc: &mut D, id: ObjectId, key: &str, code: &str) -> Result<()> {
     let mut aa = doc
         .get_dictionary(id)?
         .get(b"AA")
         .ok()
-        .and_then(|v| resolved(doc, v).ok())
+        .and_then(|v| resolved_in(doc, v).ok())
         .and_then(|v| v.as_dict().ok())
         .cloned()
         .unwrap_or_default();
@@ -2058,23 +2766,35 @@ mod projection_tests {
             assert_eq!(dct.content, fx.dct_bytes);
         }
 
-        assert_eq!(
-            compressed_pdf.doc.objects.len(),
-            render_pdf.doc.objects.len()
-        );
-        for (id, compressed_obj) in &compressed_pdf.doc.objects {
-            let render_obj = render_pdf.doc.objects.get(id).unwrap();
+        let is_xref_stream = |obj: &Object| {
+            obj.as_stream()
+                .ok()
+                .and_then(|s| s.dict.get(b"Type").and_then(Object::as_name).ok())
+                == Some(b"XRef")
+        };
+        let compressed_non_xref: BTreeMap<ObjectId, &Object> = compressed_pdf
+            .doc
+            .objects
+            .iter()
+            .filter(|(_, obj)| !is_xref_stream(obj))
+            .map(|(id, obj)| (*id, obj))
+            .collect();
+        let render_non_xref: BTreeMap<ObjectId, &Object> = render_pdf
+            .doc
+            .objects
+            .iter()
+            .filter(|(_, obj)| !is_xref_stream(obj))
+            .map(|(id, obj)| (*id, obj))
+            .collect();
+        assert_eq!(compressed_non_xref.len(), render_non_xref.len());
+        for (id, compressed_obj) in compressed_non_xref {
+            let render_obj = render_non_xref[&id];
             match (compressed_obj, render_obj) {
                 (Object::Stream(cs), Object::Stream(rs)) => {
                     assert_eq!(
                         strip_stream_encoding(&cs.dict),
                         strip_stream_encoding(&rs.dict)
                     );
-                    // Cross-reference entries encode byte offsets, which necessarily
-                    // change with compression. Both files already reopened above.
-                    if rs.dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"XRef") {
-                        continue;
-                    }
                     if stream_filter_name(rs) == Some(b"DCTDecode".as_slice()) {
                         assert_eq!(cs.dict, rs.dict);
                         assert_eq!(cs.content, rs.content);
@@ -2267,7 +2987,8 @@ mod action_tests {
             info: json!({}),
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
-            templates: BTreeMap::new(),
+            template_names: Vec::new(),
+            caches: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -2337,7 +3058,8 @@ mod action_tests {
             info: json!({}),
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic.pdf"),
-            templates: BTreeMap::new(),
+            template_names: Vec::new(),
+            caches: Default::default(),
         };
         let bold_hi = "\u{1D407}\u{1D422} \u{1F525}";
         let bytes = pdf
@@ -2487,7 +3209,8 @@ mod action_tests {
             info: json!({}),
             bookmarks: json!({"name":"Root","children":[]}),
             path: PathBuf::from("synthetic-icons.pdf"),
-            templates: BTreeMap::new(),
+            template_names: Vec::new(),
+            caches: Default::default(),
         };
         let bytes = pdf
             .project(&json!({
@@ -2894,13 +3617,18 @@ mod action_tests {
         let dir = std::env::temp_dir().join(format!("mpmb-create-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("staged.pdf");
         let target = dir.join("out.pdf");
+        let edited = b"%PDF-1.7\n%\xCD\xD0\xCD\xC2\n% edited payload\n";
+        std::fs::write(&staged, edited).unwrap();
 
-        create_new_fallback(&target, b"%PDF-1.7\n").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\n");
+        create_new_fallback_from_file(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), edited);
         // Must never overwrite an existing file.
-        assert!(create_new_fallback(&target, b"overwrite").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\n");
+        let overwrite_staged = dir.join("staged2.pdf");
+        std::fs::write(&overwrite_staged, b"overwrite").unwrap();
+        assert!(create_new_fallback_from_file(&overwrite_staged, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), edited);
         assert!(!is_hard_link_unsupported(&std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "exists"
@@ -3090,7 +3818,7 @@ mod action_tests {
             "Outlines"=>dictionary! {"First"=>first},
         });
         doc.trailer.set("Root", root);
-        let pdf = Pdf::from_document("bookmarks.pdf".into(), doc, false).unwrap();
+        let pdf = Pdf::from_document("bookmarks.pdf".into(), doc, false, None).unwrap();
         let parent = &pdf.bookmarks["children"][0];
         assert_eq!(parent["destinationPage"], json!(0));
         assert_eq!(parent["children"][0]["destinationPage"], json!(1));

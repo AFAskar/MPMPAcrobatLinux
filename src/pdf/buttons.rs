@@ -1,9 +1,10 @@
+use super::fast_write::PdfStore;
 use super::*;
 // Button icons refer to immutable original resources or imported media assets.
 // The live JavaScript field owns the selection; projections own no form state.
-pub(super) fn project(
-    doc: &mut Document,
-    source_doc: &Document,
+pub(super) fn project<D: PdfStore, S: PdfStore>(
+    doc: &mut D,
+    source_doc: &S,
     fields: &BTreeMap<String, Field>,
     widget: &Widget,
     rect: &[f64],
@@ -27,7 +28,7 @@ pub(super) fn project(
         .get_dictionary(widget.id)?
         .get(b"MK")
         .ok()
-        .and_then(|v| resolved(doc, v).ok())
+        .and_then(|v| resolved_in(doc, v).ok())
         .and_then(|v| v.as_dict().ok())
         .cloned()
         .unwrap_or_default();
@@ -53,20 +54,20 @@ pub(super) fn project(
             let wd = source_doc.get_dictionary(source.id)?;
             wd.get(b"MK")
                 .ok()
-                .and_then(|v| resolved(source_doc, v).ok())
+                .and_then(|v| resolved_in(source_doc, v).ok())
                 .and_then(|v| v.as_dict().ok())
                 .and_then(|v| v.get(b"I").ok())
                 .or_else(|| {
                     wd.get(b"AP")
                         .ok()
-                        .and_then(|v| resolved(source_doc, v).ok())
+                        .and_then(|v| resolved_in(source_doc, v).ok())
                         .and_then(|v| v.as_dict().ok())
                         .and_then(|v| v.get(b"N").ok())
                 })
                 .cloned()
         };
         if let Some(source_icon) = source_icon {
-            let stream = resolved(doc, &source_icon)?.as_stream()?;
+            let stream = resolved_in(doc, &source_icon)?.as_stream()?;
             let bounds = stream.dict.get(b"BBox")?.as_array()?;
             let b: Vec<f32> = bounds.iter().map(|x| x.as_float().unwrap_or(0.)).collect();
             if b.len() != 4 || b[2] <= b[0] || b[3] <= b[1] {
@@ -115,7 +116,7 @@ pub(super) fn project(
     }
     let effective_caption = caption.map(str::to_owned).or_else(|| {
         if rebuild_style {
-            mk.get(b"CA").ok().map(|v| text(doc, v))
+            mk.get(b"CA").ok().map(|v| text_in(doc, v))
         } else {
             None
         }
