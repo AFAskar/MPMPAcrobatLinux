@@ -1673,18 +1673,19 @@ fn write_bytes_atomic_overwrite(bytes: &[u8], path: &Path) -> Result<()> {
         file.sync_all()?;
         Ok(())
     })();
+    let perm_res = match existing_perms {
+        Some(perms) => file.set_permissions(perms),
+        None => Ok(()),
+    };
     drop(file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).context("failed to write staged PDF");
     }
-    if let Some(perms) = existing_perms {
-        if let Err(err) = std::fs::set_permissions(&tmp, perms) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| {
-                format!("failed to preserve permissions for {}", target.display())
-            });
-        }
+    if let Err(err) = perm_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("failed to preserve permissions for {}", target.display()));
     }
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);

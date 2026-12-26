@@ -2867,13 +2867,16 @@ impl Reader {
             if changed_page {
                 let _ = rt.eval(&format!("pageNum={target_page}"));
             }
-            if let (Ok(name_json), Some(idx)) =
+            let focus_res = if let (Ok(name_json), Some(idx)) =
                 (serde_json::to_string(&field_name), target_widget_idx)
             {
-                let _ = rt.eval(&format!("__host.focusField({name_json},{idx})"));
-            }
+                rt.eval(&format!("__host.focusField({name_json},{idx})"))
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
             ActionCompletion::Standard {
-                result: Ok(()),
+                result: focus_res,
                 committed_draft,
                 select_field: Some(field_name),
                 refresh_combat: false,

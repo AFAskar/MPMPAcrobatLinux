@@ -208,7 +208,7 @@ pub fn save_file_dialog(
         };
         let run_zenity = || {
             let mut cmd = std::process::Command::new("zenity");
-            cmd.args(["--file-selection", "--save"])
+            cmd.args(["--file-selection", "--save", "--confirm-overwrite"])
                 .arg(format!("--title={title}"));
             if let Some((label, patterns)) = filter_label {
                 cmd.arg(format!("--file-filter={label} | {}", patterns.join(" ")));
