@@ -3725,17 +3725,28 @@ mod action_tests {
                 "Subtype" => "Widget",
                 "FT" => "Tx",
                 "T" => Object::string_literal("Extra"),
-                "V" => Object::string_literal("keep"),
+                "V" => Object::string_literal("keep-secret-sentinel"),
                 "DA" => Object::string_literal("/Helv 10 Tf 0 g"),
                 "P" => page,
                 "F" => 4,
                 "Rect" => vec![10.into(), 40.into(), 150.into(), 60.into()],
             });
-            doc.get_dictionary_mut(page)
-                .unwrap()
-                .set("Annots", vec![field_a.into(), field_b.into()]);
+            let icon_btn = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Btn",
+                "Ff" => 65536,
+                "T" => Object::string_literal("Portrait"),
+                "P" => page,
+                "F" => 4,
+                "Rect" => vec![160.into(), 10.into(), 195.into(), 60.into()],
+            });
+            doc.get_dictionary_mut(page).unwrap().set(
+                "Annots",
+                vec![field_a.into(), field_b.into(), icon_btn.into()],
+            );
             let form = doc.add_object(dictionary! {
-                "Fields" => vec![field_a.into(), field_b.into()],
+                "Fields" => vec![field_a.into(), field_b.into(), icon_btn.into()],
             });
             let root = doc.add_object(dictionary! {
                 "Type" => "Catalog",
@@ -3751,8 +3762,10 @@ mod action_tests {
             let mut current_path = dir.join("rev0.pdf");
             doc.save(&current_path).unwrap();
 
+            let cycle = MAX_INCREMENTAL_REVISIONS + 1;
             let mut peak_incremental_len = 0usize;
-            for rev in 1..=(MAX_INCREMENTAL_REVISIONS + 2) {
+            let mut first_compacted_objs = 0usize;
+            for rev in 1..=(cycle * 2 + 1) {
                 let pdf = Pdf::open(&current_path).unwrap();
                 let val = format!("value-{rev}");
                 let state = json!({
@@ -3761,7 +3774,7 @@ mod action_tests {
                     "__bookmarksUnchanged": true,
                 });
                 // Render projection must always stay incremental, even at the cap.
-                if rev == MAX_INCREMENTAL_REVISIONS + 1 {
+                if rev == cycle {
                     assert_eq!(
                         pdf.cached_incremental_revision_count(),
                         MAX_INCREMENTAL_REVISIONS,
@@ -3793,19 +3806,13 @@ mod action_tests {
                 let reloaded = Pdf::open(&next_path).unwrap();
                 assert_eq!(reloaded.fields["Name"].value, json!(val));
 
-                if rev <= MAX_INCREMENTAL_REVISIONS {
-                    assert_eq!(
-                        reloaded.cached_incremental_revision_count(),
-                        rev,
-                        "{label}: revision {rev} should stay incremental"
-                    );
-                    peak_incremental_len = peak_incremental_len.max(saved_bytes.len());
-                } else if rev == MAX_INCREMENTAL_REVISIONS + 1 {
-                    assert_eq!(
-                        reloaded.cached_incremental_revision_count(),
-                        0,
-                        "{label}: save after reaching MAX_INCREMENTAL_REVISIONS should compact"
-                    );
+                let expected_revs = rev % cycle;
+                assert_eq!(
+                    reloaded.cached_incremental_revision_count(),
+                    expected_revs,
+                    "{label}: revision {rev} unexpected incremental count"
+                );
+                if expected_revs == 0 {
                     assert!(
                         saved_bytes.len() < peak_incremental_len,
                         "{label}: compacted PDF ({}) should be smaller than {}-revision chain ({})",
@@ -3813,40 +3820,138 @@ mod action_tests {
                         MAX_INCREMENTAL_REVISIONS,
                         peak_incremental_len
                     );
+                    if rev == cycle {
+                        first_compacted_objs = reloaded.doc.objects.len();
+                    } else {
+                        // Reachability GC must drop superseded appearance streams so
+                        // object count does not grow across compaction cycles.
+                        assert_eq!(
+                            reloaded.doc.objects.len(),
+                            first_compacted_objs,
+                            "{label}: object count grew across compaction cycles"
+                        );
+                    }
+                    peak_incremental_len = 0;
                 } else {
-                    assert_eq!(
-                        reloaded.cached_incremental_revision_count(),
-                        1,
-                        "{label}: save after compaction should resume incremental mode"
-                    );
+                    peak_incremental_len = peak_incremental_len.max(saved_bytes.len());
                 }
                 current_path = next_path;
             }
 
-            // Structural deletion (`removeField`) and icon updates trigger immediate compaction.
+            // Structural deletion (`removeField`) compacts immediately and drops unreachable objects.
             let pdf = Pdf::open(&current_path).unwrap();
             assert_eq!(pdf.cached_incremental_revision_count(), 1);
             let removed_path = dir.join("removed.pdf");
             let remove_state = json!({
                 "Name": { "value": "after-remove", "formatted": "after-remove", "appearanceDirty": true },
+                "Portrait": { "__unchanged": true },
                 "__structure": [{ "op": "removeField", "name": "Extra" }],
                 "__bookmarksUnchanged": true,
             });
             pdf.save_new(&remove_state, &removed_path).unwrap();
+            let removed_bytes = std::fs::read(&removed_path).unwrap();
+            assert!(
+                !removed_bytes
+                    .windows(b"keep-secret-sentinel".len())
+                    .any(|w| w == b"keep-secret-sentinel"),
+                "{label}: removed field payload must be pruned on compaction"
+            );
             let after_remove = Pdf::open(&removed_path).unwrap();
             assert_eq!(after_remove.cached_incremental_revision_count(), 0);
             assert!(!after_remove.fields.contains_key("Extra"));
             assert_eq!(after_remove.fields["Name"].value, json!("after-remove"));
 
-            let icon_state = json!({
-                "Name": { "value": "with-icon", "formatted": "with-icon" },
-                "__dirtyFields": ["Name"],
-                "__iconAssets": { "k1": { "mime": "image/png", "dataBase64": "" } },
-                "__bookmarksUnchanged": true,
-            });
-            assert!(pdf.should_compact_save(&icon_state));
+            // Repeated icon replacements must compact and keep only 1 live Image XObject.
+            let mut icon_path = removed_path;
+            let mut first_icon_len = 0usize;
+            for step in 0..4u8 {
+                let mut img = image::RgbaImage::new(32, 32);
+                for (x, y, px) in img.enumerate_pixels_mut() {
+                    *px = image::Rgba([
+                        (x as u8).wrapping_mul(7).wrapping_add(step * 40),
+                        (y as u8).wrapping_mul(11),
+                        step.wrapping_mul(60),
+                        255,
+                    ]);
+                }
+                let png_path = dir.join(format!("icon-{step}.png"));
+                image::DynamicImage::ImageRgba8(img)
+                    .save(&png_path)
+                    .unwrap();
+                let imported = crate::icon_import::request(
+                    &json!({ "path": png_path.to_string_lossy(), "page": 0 }),
+                    false,
+                    &dir,
+                )
+                .unwrap();
+                assert_eq!(imported["code"], json!(0));
+                let asset = imported["asset"].clone();
+                let key = format!("icon-{step}");
+                let icon_state = json!({
+                    "Portrait": { "icon": { "asset": key }, "appearanceDirty": true },
+                    "__dirtyFields": ["Portrait"],
+                    "__iconAssets": { key: asset },
+                    "__bookmarksUnchanged": true,
+                });
+                let cur = Pdf::open(&icon_path).unwrap();
+                let next_icon_path = dir.join(format!("icon{step}.pdf"));
+                cur.save_new(&icon_state, &next_icon_path).unwrap();
+                let bytes = std::fs::read(&next_icon_path).unwrap();
+                let reloaded = Pdf::open(&next_icon_path).unwrap();
+                assert_eq!(reloaded.cached_incremental_revision_count(), 0);
+                let image_xobjects = reloaded
+                    .doc
+                    .objects
+                    .values()
+                    .filter(|obj| {
+                        obj.as_stream()
+                            .ok()
+                            .and_then(|s| s.dict.get(b"Subtype").ok())
+                            .and_then(|v| v.as_name().ok())
+                            == Some(b"Image")
+                    })
+                    .count();
+                assert_eq!(
+                    image_xobjects, 1,
+                    "{label}: step {step} retained unreachable icon images"
+                );
+                if step == 0 {
+                    first_icon_len = bytes.len();
+                } else {
+                    assert!(
+                        bytes.len() <= first_icon_len + 2048,
+                        "{label}: icon replacement {step} grew from {first_icon_len} to {}",
+                        bytes.len()
+                    );
+                }
+                icon_path = next_icon_path;
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        // Edge-case checks for `count_incremental_revisions`: escaped `/Pr#65v`,
+        // explicit `+` offset, `/Custom /Prev` name value, and non-XRef `/Type /Page`.
+        let base_xref = b"xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1/Custom /Prev>>\n";
+        assert_eq!(
+            fast_write::count_incremental_revisions(base_xref, 0, 8),
+            0,
+            "name value `/Prev` must not be mistaken for a `/Prev` key"
+        );
+        let mut chained = base_xref.to_vec();
+        let second_off = chained.len();
+        chained
+            .extend_from_slice(b"xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1/Pr#65v +0>>\n");
+        assert_eq!(
+            fast_write::count_incremental_revisions(&chained, second_off, 8),
+            1,
+            "escaped `/Pr#65v` with `+0` offset should be followed"
+        );
+        let non_xref = b"1 0 obj\n<</Type /Page/Size 1>>\nstream\n\nendstream\nendobj\n";
+        assert_eq!(
+            fast_write::count_incremental_revisions(non_xref, 0, 8),
+            8,
+            "non-XRef indirect stream must conservatively trigger compaction"
+        );
     }
 
     #[test]

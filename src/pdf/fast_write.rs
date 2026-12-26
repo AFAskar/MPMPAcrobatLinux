@@ -6,7 +6,7 @@ use anyhow::Result;
 use lopdf::xref::{Xref, XrefEntry, XrefSection, XrefType};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Read/write PDF object store implemented for both `lopdf::Document` and
 /// copy-on-write `OverlayDoc`.
@@ -898,121 +898,284 @@ fn skip_ws_and_comments(raw: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Parse a non-negative ASCII decimal integer token at `i`, returning `(value, next_pos)`.
-fn parse_usize_token(raw: &[u8], i: usize) -> Option<(usize, usize)> {
-    let mut end = i;
+/// Parse a non-negative ASCII decimal integer token at `i` (optionally prefixed
+/// with `+` when `allow_plus` is true), returning `(value, next_pos)`.
+fn parse_usize_token(raw: &[u8], i: usize, allow_plus: bool) -> Option<(usize, usize)> {
+    let mut digits_start = i;
+    if allow_plus && raw.get(digits_start) == Some(&b'+') {
+        digits_start += 1;
+    }
+    let mut end = digits_start;
     while end < raw.len() && raw[end].is_ascii_digit() {
         end += 1;
     }
-    if end == i || (end < raw.len() && !is_pdf_boundary(raw[end])) {
+    if end == digits_start || (end < raw.len() && !is_pdf_boundary(raw[end])) {
         return None;
     }
-    let val = std::str::from_utf8(&raw[i..end]).ok()?.parse().ok()?;
+    let val = std::str::from_utf8(&raw[digits_start..end])
+        .ok()?
+        .parse()
+        .ok()?;
     Some((val, end))
 }
 
-/// Parse the top-level `/Prev <offset>` integer entry from a PDF dictionary
-/// starting at `<<`. Returns `Ok(Some(offset))` when found, `Ok(None)` when
-/// absent, or `Err(())` if the dictionary or `/Prev` entry is malformed.
-fn parse_dict_prev(raw: &[u8], start: usize) -> std::result::Result<Option<usize>, ()> {
-    if raw.get(start..start + 2) != Some(b"<<") {
+/// Decode a hex nibble (`0-9`, `a-f`, `A-F`).
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Compare a raw PDF name body (after `/`) against `expected`, decoding ISO 32000-1
+/// §7.3.5 `#XX` hex escapes when present.
+fn pdf_name_matches(raw_name: &[u8], expected: &[u8]) -> bool {
+    if !raw_name.contains(&b'#') {
+        return raw_name == expected;
+    }
+    let mut decoded = Vec::with_capacity(raw_name.len());
+    let mut i = 0;
+    while i < raw_name.len() {
+        if raw_name[i] == b'#' {
+            let (Some(hi), Some(lo)) = (
+                raw_name.get(i + 1).copied().and_then(hex_nibble),
+                raw_name.get(i + 2).copied().and_then(hex_nibble),
+            ) else {
+                return false;
+            };
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(raw_name[i]);
+            i += 1;
+        }
+    }
+    decoded.as_slice() == expected
+}
+
+/// Skip a PDF literal string starting at `(` (returning the position after `)`).
+fn skip_literal_string(raw: &[u8], mut i: usize) -> std::result::Result<usize, ()> {
+    if raw.get(i) != Some(&b'(') {
         return Err(());
     }
-    let mut i = start + 2;
-    let mut dict_depth = 1usize;
-    let mut array_depth = 0usize;
-    while i < raw.len() && dict_depth > 0 {
-        i = skip_ws_and_comments(raw, i);
-        if i >= raw.len() {
-            return Err(());
-        }
+    i += 1;
+    let mut paren_depth = 1usize;
+    while i < raw.len() && paren_depth > 0 {
         match raw[i] {
-            b'<' if raw.get(i + 1) == Some(&b'<') => {
-                dict_depth += 1;
+            b'\\' => {
                 i += 2;
-            }
-            b'>' if raw.get(i + 1) == Some(&b'>') => {
-                dict_depth -= 1;
-                i += 2;
-            }
-            b'[' => {
-                array_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                array_depth = array_depth.checked_sub(1).ok_or(())?;
-                i += 1;
+                if i > raw.len() {
+                    return Err(());
+                }
             }
             b'(' => {
-                i += 1;
-                let mut paren_depth = 1usize;
-                while i < raw.len() && paren_depth > 0 {
-                    match raw[i] {
-                        b'\\' => {
-                            i += 2;
-                            if i > raw.len() {
-                                return Err(());
-                            }
-                        }
-                        b'(' => {
-                            paren_depth += 1;
-                            i += 1;
-                        }
-                        b')' => {
-                            paren_depth -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                if paren_depth != 0 {
-                    return Err(());
-                }
-            }
-            b'<' => {
-                i += 1;
-                while i < raw.len() && raw[i] != b'>' {
-                    i += 1;
-                }
-                if i >= raw.len() {
-                    return Err(());
-                }
+                paren_depth += 1;
                 i += 1;
             }
-            b'/' => {
-                let name_start = i + 1;
-                i = name_start;
-                while i < raw.len() && !is_pdf_boundary(raw[i]) {
-                    i += 1;
-                }
-                if dict_depth == 1 && array_depth == 0 && &raw[name_start..i] == b"Prev" {
-                    let val_start = skip_ws_and_comments(raw, i);
-                    let (prev, after_prev) = parse_usize_token(raw, val_start).ok_or(())?;
-                    // ISO 32000-1 Table 15: /Prev shall not be an indirect reference.
-                    let maybe_gen = skip_ws_and_comments(raw, after_prev);
-                    if let Some((_, after_gen)) = parse_usize_token(raw, maybe_gen) {
-                        let maybe_r = skip_ws_and_comments(raw, after_gen);
-                        if raw.get(maybe_r) == Some(&b'R')
-                            && raw.get(maybe_r + 1).is_none_or(|&b| is_pdf_boundary(b))
-                        {
-                            return Err(());
-                        }
-                    }
-                    return Ok(Some(prev));
-                }
+            b')' => {
+                paren_depth -= 1;
+                i += 1;
             }
             _ => i += 1,
         }
     }
-    if dict_depth == 0 {
-        Ok(None)
+    if paren_depth == 0 {
+        Ok(i)
     } else {
         Err(())
     }
 }
 
+/// Skip a PDF hex string starting at `<` (not `<<`), returning the position after `>`.
+fn skip_hex_string(raw: &[u8], mut i: usize) -> std::result::Result<usize, ()> {
+    if raw.get(i) != Some(&b'<') || raw.get(i + 1) == Some(&b'<') {
+        return Err(());
+    }
+    i += 1;
+    while i < raw.len() && raw[i] != b'>' {
+        i += 1;
+    }
+    if i < raw.len() {
+        Ok(i + 1)
+    } else {
+        Err(())
+    }
+}
+
+/// Skip a single PDF value (dictionary, array, string, name, indirect reference,
+/// or scalar token) starting at `start`.
+fn skip_pdf_value(raw: &[u8], start: usize) -> std::result::Result<usize, ()> {
+    let mut i = skip_ws_and_comments(raw, start);
+    if i >= raw.len() {
+        return Err(());
+    }
+    match raw[i] {
+        b'(' => skip_literal_string(raw, i),
+        b'<' if raw.get(i + 1) != Some(&b'<') => skip_hex_string(raw, i),
+        b'/' => {
+            i += 1;
+            while i < raw.len() && !is_pdf_boundary(raw[i]) {
+                i += 1;
+            }
+            Ok(i)
+        }
+        b'<' | b'[' => {
+            let mut dict_depth = 0usize;
+            let mut array_depth = 0usize;
+            if raw[i] == b'<' {
+                dict_depth = 1;
+                i += 2;
+            } else {
+                array_depth = 1;
+                i += 1;
+            }
+            while i < raw.len() && (dict_depth > 0 || array_depth > 0) {
+                i = skip_ws_and_comments(raw, i);
+                if i >= raw.len() {
+                    return Err(());
+                }
+                match raw[i] {
+                    b'<' if raw.get(i + 1) == Some(&b'<') => {
+                        dict_depth += 1;
+                        i += 2;
+                    }
+                    b'>' if raw.get(i + 1) == Some(&b'>') => {
+                        dict_depth = dict_depth.checked_sub(1).ok_or(())?;
+                        i += 2;
+                    }
+                    b'[' => {
+                        array_depth += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        array_depth = array_depth.checked_sub(1).ok_or(())?;
+                        i += 1;
+                    }
+                    b'(' => i = skip_literal_string(raw, i)?,
+                    b'<' => i = skip_hex_string(raw, i)?,
+                    b'/' => {
+                        i += 1;
+                        while i < raw.len() && !is_pdf_boundary(raw[i]) {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            if dict_depth == 0 && array_depth == 0 {
+                Ok(i)
+            } else {
+                Err(())
+            }
+        }
+        b if is_pdf_boundary(b) => Err(()),
+        _ => {
+            let tok_start = i;
+            while i < raw.len() && !is_pdf_boundary(raw[i]) {
+                i += 1;
+            }
+            // If this is the first integer of an indirect reference (`<id> <gen> R`),
+            // consume all three tokens so the caller stays aligned on the next key.
+            if parse_usize_token(raw, tok_start, false).is_some() {
+                let gen_start = skip_ws_and_comments(raw, i);
+                if let Some((_, after_gen)) = parse_usize_token(raw, gen_start, false) {
+                    let r_pos = skip_ws_and_comments(raw, after_gen);
+                    if raw.get(r_pos) == Some(&b'R')
+                        && raw.get(r_pos + 1).is_none_or(|&b| is_pdf_boundary(b))
+                    {
+                        return Ok(r_pos + 1);
+                    }
+                }
+            }
+            Ok(i)
+        }
+    }
+}
+
+/// Parse a trailer or cross-reference stream dictionary starting at `<<`,
+/// strictly alternating top-level keys and values. When `require_xref_stream`
+/// is true, requires `/Type /XRef` inside the dictionary and a `stream` keyword
+/// immediately following `>>`.
+fn parse_xref_dict(
+    raw: &[u8],
+    start: usize,
+    require_xref_stream: bool,
+) -> std::result::Result<Option<usize>, ()> {
+    if raw.get(start..start + 2) != Some(b"<<") {
+        return Err(());
+    }
+    let mut i = start + 2;
+    let mut prev_offset: Option<usize> = None;
+    let mut saw_type_xref = false;
+    loop {
+        i = skip_ws_and_comments(raw, i);
+        if i >= raw.len() {
+            return Err(());
+        }
+        if raw.get(i..i + 2) == Some(b">>") {
+            i += 2;
+            break;
+        }
+        if raw[i] != b'/' {
+            return Err(());
+        }
+        let key_start = i + 1;
+        i = key_start;
+        while i < raw.len() && !is_pdf_boundary(raw[i]) {
+            i += 1;
+        }
+        let key = &raw[key_start..i];
+        let val_start = skip_ws_and_comments(raw, i);
+        if pdf_name_matches(key, b"Prev") {
+            let (prev, after_prev) = parse_usize_token(raw, val_start, true).ok_or(())?;
+            // ISO 32000-1 Table 15: /Prev shall not be an indirect reference.
+            let maybe_gen = skip_ws_and_comments(raw, after_prev);
+            if let Some((_, after_gen)) = parse_usize_token(raw, maybe_gen, false) {
+                let maybe_r = skip_ws_and_comments(raw, after_gen);
+                if raw.get(maybe_r) == Some(&b'R')
+                    && raw.get(maybe_r + 1).is_none_or(|&b| is_pdf_boundary(b))
+                {
+                    return Err(());
+                }
+            }
+            prev_offset = Some(prev);
+            i = after_prev;
+        } else if require_xref_stream && pdf_name_matches(key, b"Type") {
+            if raw.get(val_start) != Some(&b'/') {
+                return Err(());
+            }
+            let type_start = val_start + 1;
+            let mut type_end = type_start;
+            while type_end < raw.len() && !is_pdf_boundary(raw[type_end]) {
+                type_end += 1;
+            }
+            if !pdf_name_matches(&raw[type_start..type_end], b"XRef") {
+                return Err(());
+            }
+            saw_type_xref = true;
+            i = type_end;
+        } else {
+            i = skip_pdf_value(raw, val_start)?;
+        }
+    }
+    if require_xref_stream {
+        if !saw_type_xref {
+            return Err(());
+        }
+        let stream_pos = skip_ws_and_comments(raw, i);
+        if raw.get(stream_pos..stream_pos + 6) != Some(b"stream")
+            || !matches!(raw.get(stream_pos + 6), Some(b'\n' | b'\r'))
+        {
+            return Err(());
+        }
+    }
+    Ok(prev_offset)
+}
+
 /// Read the `/Prev` offset from the cross-reference section (either an `xref`
-/// table's `trailer` dictionary or an indirect XRef stream dictionary) at `offset`.
+/// table's `trailer` dictionary or an indirect `/Type /XRef` stream) at `offset`.
 fn read_xref_prev(raw: &[u8], offset: usize) -> std::result::Result<Option<usize>, ()> {
     const MAX_XREF_ENTRIES: usize = 2_000_000;
     let probe = skip_ws_and_comments(raw, offset);
@@ -1030,20 +1193,20 @@ fn read_xref_prev(raw: &[u8], offset: usize) -> std::result::Result<Option<usize
                 && raw.get(i + 7).is_some_and(|&b| is_pdf_boundary(b))
             {
                 let dict_start = skip_ws_and_comments(raw, i + 7);
-                return parse_dict_prev(raw, dict_start);
+                return parse_xref_dict(raw, dict_start, false);
             }
-            let (_, after_first) = parse_usize_token(raw, i).ok_or(())?;
+            let (_, after_first) = parse_usize_token(raw, i, false).ok_or(())?;
             let count_start = skip_ws_and_comments(raw, after_first);
-            let (count, mut pos) = parse_usize_token(raw, count_start).ok_or(())?;
+            let (count, mut pos) = parse_usize_token(raw, count_start, false).ok_or(())?;
             total_entries = total_entries.checked_add(count).ok_or(())?;
             if total_entries > MAX_XREF_ENTRIES {
                 return Err(());
             }
             for _ in 0..count {
                 pos = skip_ws_and_comments(raw, pos);
-                let (_, after_off) = parse_usize_token(raw, pos).ok_or(())?;
+                let (_, after_off) = parse_usize_token(raw, pos, false).ok_or(())?;
                 pos = skip_ws_and_comments(raw, after_off);
-                let (_, after_gen) = parse_usize_token(raw, pos).ok_or(())?;
+                let (_, after_gen) = parse_usize_token(raw, pos, false).ok_or(())?;
                 pos = skip_ws_and_comments(raw, after_gen);
                 let flag = *raw.get(pos).ok_or(())?;
                 if (flag != b'n' && flag != b'f')
@@ -1057,10 +1220,10 @@ fn read_xref_prev(raw: &[u8], offset: usize) -> std::result::Result<Option<usize
         }
     }
 
-    // Indirect cross-reference stream: `<id> <gen> obj << ... >>`.
-    let (_, after_id) = parse_usize_token(raw, probe).ok_or(())?;
+    // Indirect cross-reference stream: `<id> <gen> obj << /Type /XRef ... >> stream`.
+    let (_, after_id) = parse_usize_token(raw, probe, false).ok_or(())?;
     let gen_start = skip_ws_and_comments(raw, after_id);
-    let (_, after_gen) = parse_usize_token(raw, gen_start).ok_or(())?;
+    let (_, after_gen) = parse_usize_token(raw, gen_start, false).ok_or(())?;
     let obj_kw = skip_ws_and_comments(raw, after_gen);
     if raw.get(obj_kw..obj_kw + 3) != Some(b"obj")
         || !raw.get(obj_kw + 3).is_some_and(|&b| is_pdf_boundary(b))
@@ -1068,7 +1231,7 @@ fn read_xref_prev(raw: &[u8], offset: usize) -> std::result::Result<Option<usize
         return Err(());
     }
     let dict_start = skip_ws_and_comments(raw, obj_kw + 3);
-    parse_dict_prev(raw, dict_start)
+    parse_xref_dict(raw, dict_start, true)
 }
 
 /// Count the number of `/Prev` incremental revisions chained from `startxref`,
@@ -1307,8 +1470,81 @@ pub(crate) fn write_incremental_pdf(
     Ok(out)
 }
 
+/// Collect all indirect object IDs reachable from `base.trailer` across the
+/// merged `(base, overlay)` object graph so compaction drops superseded
+/// appearance streams, replaced icons, and deleted fields/pages.
+fn collect_reachable_objects(
+    base: &Document,
+    overlay: &OverlayDoc<'_>,
+) -> Option<HashSet<ObjectId>> {
+    if !base.trailer.has(b"Root") {
+        return None;
+    }
+    let mut reachable = HashSet::with_capacity(base.objects.len().min(65536));
+    let mut stack: Vec<ObjectId> = Vec::with_capacity(256);
+
+    fn push_refs(obj: &Object, reachable: &mut HashSet<ObjectId>, stack: &mut Vec<ObjectId>) {
+        let mut work: Vec<&Object> = vec![obj];
+        while let Some(cur) = work.pop() {
+            match cur {
+                Object::Reference(id) => {
+                    if reachable.insert(*id) {
+                        stack.push(*id);
+                    }
+                }
+                Object::Array(arr) => {
+                    for item in arr {
+                        work.push(item);
+                    }
+                }
+                Object::Dictionary(dict) => {
+                    for (_, val) in dict.iter() {
+                        work.push(val);
+                    }
+                }
+                Object::Stream(stream) => {
+                    for (_, val) in stream.dict.iter() {
+                        work.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (key, val) in base.trailer.iter() {
+        if matches!(
+            key.as_slice(),
+            b"Prev"
+                | b"XRefStm"
+                | b"Length"
+                | b"Filter"
+                | b"DecodeParms"
+                | b"W"
+                | b"Index"
+                | b"Type"
+                | b"Size"
+        ) {
+            continue;
+        }
+        push_refs(val, &mut reachable, &mut stack);
+    }
+
+    while let Some(id) = stack.pop() {
+        let Some(obj) = overlay.objects.get(&id).or_else(|| base.objects.get(&id)) else {
+            continue;
+        };
+        if is_regenerated_on_save(obj) {
+            continue;
+        }
+        push_refs(obj, &mut reachable, &mut stack);
+    }
+    Some(reachable)
+}
+
 /// Serialize `base` merged with `overlay` into a complete single-revision PDF,
-/// copying untouched indirect objects directly from `raw_bytes` when available.
+/// pruning unreachable objects and copying untouched indirect objects directly
+/// from `raw_bytes` when available.
 pub(crate) fn write_projected_pdf(
     base: &Document,
     raw_bytes: Option<&[u8]>,
@@ -1333,21 +1569,43 @@ pub(crate) fn write_projected_pdf(
         out.push(b'\n');
     }
 
-    let mut max_id = overlay.max_id.max(base.max_id);
+    let reachable = collect_reachable_objects(base, overlay);
+    let is_live = |id: &ObjectId| reachable.as_ref().is_none_or(|live| live.contains(id));
+
+    let mut max_id = match &reachable {
+        Some(live) => live
+            .iter()
+            .filter(|id| {
+                overlay
+                    .objects
+                    .get(id)
+                    .or_else(|| base.objects.get(id))
+                    .is_some_and(|obj| !is_regenerated_on_save(obj))
+            })
+            .map(|&(id, _)| id)
+            .max()
+            .unwrap_or(0),
+        None => overlay.max_id.max(base.max_id),
+    };
     let xref_type = base.reference_table.cross_reference_type;
     let mut xref = Xref::new(max_id.saturating_add(1), xref_type);
     let can_copy_raw =
         !base.is_encrypted() && !base.was_encrypted() && raw_bytes.is_some() && raw_spans.is_some();
 
     // Merge-iterate `base.objects` and `overlay.objects` in ascending ObjectId order.
-    // Pre-compress uncompressed overlay and base streams in parallel when saving.
+    // Pre-compress uncompressed live overlay and base streams in parallel when saving.
     let compressed_base: HashMap<ObjectId, Stream> = if compress_streams {
         let mut overlay_streams: Vec<&mut Stream> = overlay
             .objects
-            .values_mut()
-            .filter_map(|obj| match obj {
-                Object::Stream(s) if s.allows_compression && !s.dict.has(b"Filter") => Some(s),
-                _ => None,
+            .iter_mut()
+            .filter_map(|(id, obj)| {
+                if !is_live(id) {
+                    return None;
+                }
+                match obj {
+                    Object::Stream(s) if s.allows_compression && !s.dict.has(b"Filter") => Some(s),
+                    _ => None,
+                }
             })
             .collect();
         if overlay_streams.len() >= 8 {
@@ -1363,7 +1621,8 @@ pub(crate) fn write_projected_pdf(
             .objects
             .iter()
             .filter_map(|(&id, obj)| {
-                if overlay.objects.contains_key(&id) || is_regenerated_on_save(obj) {
+                if !is_live(&id) || overlay.objects.contains_key(&id) || is_regenerated_on_save(obj)
+                {
                     return None;
                 }
                 match obj {
@@ -1404,17 +1663,34 @@ pub(crate) fn write_projected_pdf(
         match (base_iter.peek(), over_iter.peek()) {
             (Some(&(bk, bv)), Some(&(ok, ov))) => {
                 if ok < bk {
-                    if !is_regenerated_on_save(ov) {
+                    if is_live(ok) && !is_regenerated_on_save(ov) {
                         write_indirect_object(&mut out, ok.0, ok.1, ov, &mut xref);
                     }
                     over_iter.next();
                 } else if ok == bk {
-                    if !is_regenerated_on_save(ov) {
+                    if is_live(ok) && !is_regenerated_on_save(ov) {
                         write_indirect_object(&mut out, ok.0, ok.1, ov, &mut xref);
                     }
                     base_iter.next();
                     over_iter.next();
                 } else {
+                    if is_live(bk) {
+                        emit_base_object(
+                            &mut out,
+                            *bk,
+                            bv,
+                            can_copy_raw,
+                            raw_bytes,
+                            raw_spans,
+                            compressed_base.get(bk),
+                            &mut xref,
+                        );
+                    }
+                    base_iter.next();
+                }
+            }
+            (Some(&(bk, bv)), None) => {
+                if is_live(bk) {
                     emit_base_object(
                         &mut out,
                         *bk,
@@ -1425,24 +1701,11 @@ pub(crate) fn write_projected_pdf(
                         compressed_base.get(bk),
                         &mut xref,
                     );
-                    base_iter.next();
                 }
-            }
-            (Some(&(bk, bv)), None) => {
-                emit_base_object(
-                    &mut out,
-                    *bk,
-                    bv,
-                    can_copy_raw,
-                    raw_bytes,
-                    raw_spans,
-                    compressed_base.get(bk),
-                    &mut xref,
-                );
                 base_iter.next();
             }
             (None, Some(&(ok, ov))) => {
-                if !is_regenerated_on_save(ov) {
+                if is_live(ok) && !is_regenerated_on_save(ov) {
                     write_indirect_object(&mut out, ok.0, ok.1, ov, &mut xref);
                 }
                 over_iter.next();
