@@ -137,8 +137,8 @@ var __host = (function () {
     let s;
     if(Array.isArray(v)){
       const parts=new Array(v.length);
-      for(let i=0;i<v.length;i++)parts[i]=sourceJs(v[i],seen);
-      s='['+parts.join(',')+']';
+      for(let i=0;i<v.length;i++)parts[i]=(i in v)?sourceJs(v[i],seen):'';
+      s='['+parts.join(',')+(v.length&&!((v.length-1) in v)?',':'')+']';
     }else{
       const keys=Object.keys(v);
       const parts=new Array(keys.length);
@@ -1272,7 +1272,25 @@ var __host = (function () {
     let proxy=prefixProxyCache.get(n);
     if(!proxy){
       proxy=new Proxy({name:n,getArray(){const arr=new Array(childNames.length);for(let i=0;i<childNames.length;i++)arr[i]=ensureField(childNames[i]);return arr;}},{
-        get(o,k){return k in o?o[k]:ensureField(childNames[0])[k];},
+        get(o,k){
+          if(k in o)return o[k];
+          const first=ensureField(childNames[0]);
+          const val=first[k];
+          if(typeof val==='function'){
+            if(k==='setFocus'||k==='isBoxChecked'||k==='defaultIsChecked'||k==='getItemAt'||k==='buttonGetCaption'||k==='buttonGetIcon'||k==='buttonImportIcon'||k==='browseForFileToSubmit'){
+              return val.bind(first);
+            }
+            return function(...args){
+              const ret=val.apply(first,args);
+              for(let i=1;i<childNames.length;i++){
+                const ch=ensureField(childNames[i]);
+                if(typeof ch[k]==='function')ch[k].apply(ch,args);
+              }
+              return ret;
+            };
+          }
+          return val;
+        },
         set(o,k,v){for(let i=0;i<childNames.length;i++)ensureField(childNames[i])[k]=v;return true;}
       });
       prefixProxyCache.set(n,proxy);

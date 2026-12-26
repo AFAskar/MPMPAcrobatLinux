@@ -17,16 +17,83 @@ struct CachedParsedFont {
     base_metrics: RichFontMetrics,
 }
 
-type ParsedFontCacheMap = HashMap<([u8; 32], bool), Option<CachedParsedFont>>;
+type ParsedFontCacheMap = HashMap<[u8; 32], Option<CachedParsedFont>>;
 
 static PARSED_FONT_CACHE: LazyLock<Mutex<ParsedFontCacheMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const MAX_CACHED_FONTS: usize = 128;
 
+fn hash_pdf_object(hasher: &mut Sha256, obj: &Object) {
+    match obj {
+        Object::Null => hasher.update(b"0"),
+        Object::Boolean(v) => {
+            hasher.update(b"B");
+            hasher.update([u8::from(*v)]);
+        }
+        Object::Integer(v) => {
+            hasher.update(b"I");
+            hasher.update(v.to_le_bytes());
+        }
+        Object::Real(v) => {
+            hasher.update(b"R");
+            hasher.update(v.to_bits().to_le_bytes());
+        }
+        Object::Name(bytes) => {
+            hasher.update(b"N");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        Object::String(bytes, _) => {
+            hasher.update(b"S");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        Object::Array(items) => {
+            hasher.update(b"A");
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_pdf_object(hasher, item);
+            }
+        }
+        Object::Dictionary(dict) => {
+            hasher.update(b"D");
+            hasher.update((dict.len() as u64).to_le_bytes());
+            for (k, v) in dict {
+                hasher.update((k.len() as u64).to_le_bytes());
+                hasher.update(k);
+                hash_pdf_object(hasher, v);
+            }
+        }
+        Object::Reference((id, gen)) => {
+            hasher.update(b"P");
+            hasher.update(id.to_le_bytes());
+            hasher.update(gen.to_le_bytes());
+        }
+        Object::Stream(stream) => {
+            hasher.update(b"X");
+            hasher.update((stream.content.len() as u64).to_le_bytes());
+            hasher.update(&stream.content);
+        }
+    }
+}
+
 fn load_parsed_font(stream: &lopdf::Stream) -> Result<Option<CachedParsedFont>> {
     let filtered = stream.dict.has(b"Filter");
-    let hash: [u8; 32] = Sha256::digest(&stream.content).into();
-    let cache_key = (hash, filtered);
+    let mut hasher = Sha256::new();
+    hasher.update((stream.content.len() as u64).to_le_bytes());
+    hasher.update(&stream.content);
+    hasher.update([u8::from(filtered)]);
+    if filtered {
+        if let Ok(filter_obj) = stream.dict.get(b"Filter") {
+            hasher.update(b"F");
+            hash_pdf_object(&mut hasher, filter_obj);
+        }
+        if let Ok(parms_obj) = stream.dict.get(b"DecodeParms") {
+            hasher.update(b"P");
+            hash_pdf_object(&mut hasher, parms_obj);
+        }
+    }
+    let cache_key: [u8; 32] = hasher.finalize().into();
     if let Some(hit) = PARSED_FONT_CACHE.lock().unwrap().get(&cache_key).cloned() {
         return Ok(hit);
     }
@@ -361,6 +428,52 @@ impl EmbeddedFontIndex {
         }
         resolved_cache.insert(name.to_owned(), None);
         Ok(None)
+    }
+
+    /// Load all `/DR/Font` embedded TrueType faces into `out` so rich-text
+    /// family/style matching can find embedded faces regardless of `/DR/Font`
+    /// resource alias name (e.g. `F1`/`F2`).
+    pub(super) fn load_all_dr(
+        &self,
+        doc: &Document,
+        resolved_cache: &mut HashMap<String, Option<EmbeddedFont>>,
+        out: &mut std::collections::BTreeMap<String, EmbeddedFont>,
+    ) -> Result<()> {
+        let insert_with_ps_name = |out: &mut std::collections::BTreeMap<String, EmbeddedFont>,
+                                   alias: &str,
+                                   asset: EmbeddedFont| {
+            if let Ok(face) = ttf_parser::Face::parse(&asset.bytes, 0) {
+                if let Some(ps_name) = face
+                    .names()
+                    .into_iter()
+                    .filter(|entry| entry.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+                    .find_map(|entry| entry.to_string())
+                {
+                    if !ps_name.is_empty() && ps_name != alias {
+                        out.entry(ps_name).or_insert_with(|| asset.clone());
+                    }
+                }
+            }
+            out.insert(alias.to_owned(), asset);
+        };
+        let mut stream_cache: HashMap<ObjectId, Option<EmbeddedFont>> = HashMap::new();
+        for (alias, val) in &self.dr {
+            if let Some(hit) = resolved_cache.get(alias) {
+                if let Some(asset) = hit {
+                    insert_with_ps_name(out, alias, asset.clone());
+                }
+                continue;
+            }
+            let dict = resolved(doc, val)?.as_dict()?;
+            if let Some(found) = read(doc, dict, Some(alias.clone()), &mut stream_cache)? {
+                // Only cache positive `/DR` hits; negative misses must remain
+                // uncached so subsequent `resolve()` calls can still recover
+                // saved Type0 appearance fonts with the same name.
+                resolved_cache.insert(alias.clone(), Some(found.clone()));
+                insert_with_ps_name(out, alias, found);
+            }
+        }
+        Ok(())
     }
 }
 

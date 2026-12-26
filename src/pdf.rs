@@ -1210,6 +1210,13 @@ impl Pdf {
         index.resolve(&self.doc, name, scanned_all, cache)
     }
 
+    fn load_all_dr_embedded_fonts(&self, out: &mut BTreeMap<String, EmbeddedFont>) -> Result<()> {
+        let index = self.cached_embedded_font_index()?;
+        let mut state = self.caches.embedded_font_state.lock().unwrap();
+        let (_, cache) = &mut *state;
+        index.load_all_dr(&self.doc, cache, out)
+    }
+
     fn cached_existing_unicode_fonts(&self) -> &HashMap<(String, [u8; 32]), ObjectId> {
         self.caches
             .existing_unicode_fonts
@@ -1966,6 +1973,10 @@ impl Pdf {
                     s["textFont"].as_str().unwrap_or(&f.text_font),
                 )?;
                 if s["richRenderActive"] == true {
+                    // Load all `/DR/Font` embedded faces first so embedded
+                    // bold/italic faces under arbitrary aliases (e.g. `F2`)
+                    // always take priority over installed or base fallback faces.
+                    self.load_all_dr_embedded_fonts(embedded)?;
                     let mut requested_faces = vec![rich_fonts.clone()];
                     if let Some(name) = s["textFont"].as_str() {
                         requested_faces.push(vec![name.to_owned()]);

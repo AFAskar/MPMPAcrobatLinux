@@ -339,6 +339,7 @@ unsafe fn write_raw_value<'js>(
                     state.seen.pop();
                     return Err(e);
                 }
+                let mut last_present = true;
                 for i in 0..len {
                     if i > 0 {
                         if let Err(e) = state.push_char(ctx, ',') {
@@ -346,6 +347,22 @@ unsafe fn write_raw_value<'js>(
                             return Err(e);
                         }
                     }
+                    let atom = qjs::JS_NewAtomUInt32(raw_ctx, i);
+                    let has = qjs::JS_HasProperty(raw_ctx, raw, atom);
+                    qjs::JS_FreeAtom(raw_ctx, atom);
+                    if has < 0 {
+                        state.seen.pop();
+                        return Err(rquickjs::Error::Exception);
+                    }
+                    if has == 0 {
+                        if let Err(e) = state.check_step(ctx) {
+                            state.seen.pop();
+                            return Err(e);
+                        }
+                        last_present = false;
+                        continue;
+                    }
+                    last_present = true;
                     let item = qjs::JS_GetPropertyUint32(raw_ctx, raw, i);
                     if qjs::JS_IsException(item) {
                         state.seen.pop();
@@ -356,6 +373,12 @@ unsafe fn write_raw_value<'js>(
                     if res.is_err() {
                         state.seen.pop();
                         return res;
+                    }
+                }
+                if len > 0 && !last_present {
+                    if let Err(e) = state.push_char(ctx, ',') {
+                        state.seen.pop();
+                        return Err(e);
                     }
                 }
                 state.seen.pop();
@@ -686,6 +709,18 @@ mod tests {
                 )
                 .unwrap();
             assert!(lone_surrogate_ok);
+
+            let holes_ok: bool = ctx
+                .eval(
+                    r#"
+                    __toSource([,1]) === '[,1]'
+                        && __toSource([,]) === '[,]'
+                        && __toSource([1,,]) === '[1,,]'
+                        && !(0 in eval(__toSource([,1])))
+                    "#,
+                )
+                .unwrap();
+            assert!(holes_ok);
         });
     }
 }

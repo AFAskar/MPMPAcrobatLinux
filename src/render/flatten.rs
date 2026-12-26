@@ -1131,6 +1131,17 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
         let sy = (ry1 - ry0) / th;
         let tx = rx0 - sx * tx0;
         let ty = ry0 - sy * ty0;
+        // Decline fast flattening if fixed-precision formatting would collapse
+        // a tiny nonzero scale or emit non-finite coordinates.
+        if !sx.is_finite()
+            || !sy.is_finite()
+            || !tx.is_finite()
+            || !ty.is_finite()
+            || sx.abs() < 1e-5
+            || sy.abs() < 1e-5
+        {
+            return None;
+        }
 
         let res_name = loop {
             let cand = format!("MPMBW{xobj_seq}");
