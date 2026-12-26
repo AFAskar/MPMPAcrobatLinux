@@ -580,54 +580,16 @@ fn next_unused_save_path(
     first.to_string_lossy().into_owned()
 }
 
-fn same_existing_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn validate_desktop_save_target(raw_path: &str, source_pdf: &std::path::Path) -> Result<PathBuf> {
+fn validate_desktop_save_target(raw_path: &str) -> Result<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        bail!("Enter a new PDF file path to save a copy.");
+        bail!("Enter a PDF file path to save.");
     }
     let target = PathBuf::from(trimmed);
     if target.is_dir() {
-        bail!("That path is a folder. Choose a new .pdf filename instead.");
-    }
-    if target.exists() {
-        if same_existing_path(&target, source_pdf) {
-            bail!("Cannot overwrite the original PDF. Choose a new filename for the copy.");
-        }
-        bail!(
-            "File already exists: {}. Existing files are never overwritten — choose a new filename.",
-            target.display()
-        );
+        bail!("That path is a folder. Choose a .pdf filename instead.");
     }
     Ok(target)
-}
-
-fn friendly_save_error(
-    target: &std::path::Path,
-    source_pdf: &std::path::Path,
-    err: anyhow::Error,
-) -> anyhow::Error {
-    if format!("{err:#}").contains("save requires a new disposable path") {
-        if same_existing_path(target, source_pdf) {
-            return anyhow::anyhow!(
-                "Cannot overwrite the original PDF. Choose a new filename for the copy."
-            );
-        }
-        return anyhow::anyhow!(
-            "File already exists: {}. Existing files are never overwritten — choose a new filename.",
-            target.display()
-        );
-    }
-    err
 }
 
 fn now_millis() -> u128 {
@@ -1864,7 +1826,7 @@ impl Reader {
     }
 
     fn start_save_copy(&mut self, close_after: bool) {
-        let target = match validate_desktop_save_target(&self.save_path, &self.pdf.path) {
+        let target = match validate_desktop_save_target(&self.save_path) {
             Ok(target) => target,
             Err(err) => {
                 let message = format!("{err:#}");
@@ -1892,8 +1854,7 @@ impl Reader {
             }
             let result = (|| -> Result<()> {
                 rt.ready()?;
-                pdf.save_new(&rt.snapshot()?, &target)
-                    .map_err(|err| friendly_save_error(&target, &pdf.path, err))
+                pdf.save_overwrite(&rt.snapshot()?, &target)
             })();
             ActionCompletion::SaveCopy {
                 target,
@@ -2366,7 +2327,7 @@ impl Reader {
                         } else {
                             self.save_path =
                                 next_unused_save_path(&saved_display, &self.pdf.path, now_millis());
-                            self.status = format!("Saved copy to {saved_display}");
+                            self.status = format!("Saved to {saved_display}");
                         }
                         self.status_is_error = false;
                         self.save_modal_open = false;
@@ -4159,61 +4120,59 @@ impl Reader {
         if !self.save_modal_open || !self.dialog_stack.is_empty() {
             return;
         }
-        let modal = egui::Modal::new("save-copy".into())
-            .show(ctx, |ui| {
-                ui.set_width(448.0);
-                ui.heading("Save a copy");
-                ui.label(
-                    egui::RichText::new(
-                        "Saves a new interactive PDF preserving all original MPMB scripts. Existing files are never overwritten.",
-                    )
-                    .color(p.text_secondary),
+        let modal = egui::Modal::new("save-copy".into()).show(ctx, |ui| {
+            ui.set_width(448.0);
+            ui.heading("Save As");
+            ui.label(
+                egui::RichText::new(
+                    "Saves an interactive PDF preserving all original MPMB scripts.",
+                )
+                .color(p.text_secondary),
+            );
+            ui.add_space(6.0);
+            let busy = self.rt.is_busy();
+            let mut submit = false;
+            ui.add_enabled_ui(!busy, |ui| {
+                let had_error = self.save_error.is_some();
+                submit = save_path_input_row(
+                    ui,
+                    &mut self.save_path,
+                    &mut self.save_error,
+                    &mut self.save_modal_focus,
+                    340.0,
                 );
-                ui.add_space(6.0);
-                let busy = self.rt.is_busy();
-                let mut submit = false;
-                ui.add_enabled_ui(!busy, |ui| {
-                    let had_error = self.save_error.is_some();
-                    submit = save_path_input_row(
-                        ui,
-                        &mut self.save_path,
-                        &mut self.save_error,
-                        &mut self.save_modal_focus,
-                        340.0,
-                    );
-                    if had_error && self.save_error.is_none() && self.status_is_error {
-                        self.status = "Ready".into();
-                        self.status_is_error = false;
+                if had_error && self.save_error.is_none() && self.status_is_error {
+                    self.status = "Ready".into();
+                    self.status_is_error = false;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::accent_button(ui, p, if busy { "Saving…" } else { "Save" }).clicked()
+                    {
+                        submit = true;
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if theme::accent_button(ui, p, if busy { "Saving…" } else { "Save Copy" })
-                            .clicked()
-                        {
-                            submit = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.save_modal_open = false;
-                            self.save_modal_close_after = false;
-                            self.pending_open_path = None;
-                            self.clear_save_error();
-                        }
-                    });
+                    if ui.button("Cancel").clicked() {
+                        self.save_modal_open = false;
+                        self.save_modal_close_after = false;
+                        self.pending_open_path = None;
+                        self.clear_save_error();
+                    }
                 });
-                if submit && !busy {
-                    self.start_save_copy(self.save_modal_close_after);
-                }
-                if let Some(error) = &self.save_error {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(p.err_bg)
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(error).color(p.err));
-                        });
-                }
             });
+            if submit && !busy {
+                self.start_save_copy(self.save_modal_close_after);
+            }
+            if let Some(error) = &self.save_error {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(p.err_bg)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(error).color(p.err));
+                    });
+            }
+        });
         if modal.should_close() && !self.rt.is_busy() {
             self.save_modal_open = false;
             self.save_modal_close_after = false;
@@ -8672,27 +8631,18 @@ mod dialog_tests {
         let third = PathBuf::from(next_unused_save_path(&custom.to_string_lossy(), &src, 2000));
         assert_eq!(third, sub.join("hero-copy-2000.pdf"));
 
-        // Friendly errors for original, existing copy, directory, empty, and race fallback.
-        let orig_err = validate_desktop_save_target(&src.to_string_lossy(), &src)
-            .unwrap_err()
-            .to_string();
-        assert!(orig_err.contains("original PDF"), "{orig_err}");
-
-        let exist_err = validate_desktop_save_target(&first.to_string_lossy(), &src)
-            .unwrap_err()
-            .to_string();
-        assert!(exist_err.contains("File already exists"), "{exist_err}");
-        assert!(!exist_err.contains("disposable"), "{exist_err}");
-
-        let race_err = friendly_save_error(
-            &first,
-            &src,
-            anyhow::anyhow!("save requires a new disposable path"),
-        )
-        .to_string();
-        assert!(race_err.contains("File already exists"), "{race_err}");
-        assert!(validate_desktop_save_target(&dir.to_string_lossy(), &src).is_err());
-        assert!(validate_desktop_save_target("   ", &src).is_err());
+        // Existing targets (including the current PDF) are allowed so Save As can overwrite
+        // after OS confirmation, while directories and blank paths are still rejected.
+        assert_eq!(
+            validate_desktop_save_target(&src.to_string_lossy()).unwrap(),
+            src
+        );
+        assert_eq!(
+            validate_desktop_save_target(&first.to_string_lossy()).unwrap(),
+            first
+        );
+        assert!(validate_desktop_save_target(&dir.to_string_lossy()).is_err());
+        assert!(validate_desktop_save_target("   ").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
