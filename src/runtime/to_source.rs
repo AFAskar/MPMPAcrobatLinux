@@ -11,17 +11,34 @@ use std::ptr;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Append a JSON/JS string literal with all non-ASCII UTF-16 code units escaped
-/// as `\uXXXX` (protecting NBSP and line separators across PDF text transport),
-/// enforcing output byte limits on actual emitted bytes and checking the
-/// execution budget during long strings.
-fn push_source_string<'js>(
+#[inline]
+fn push_u16_escape<'js>(
     ctx: &Ctx<'js>,
     state: &mut SourceState<'_>,
-    s: &str,
+    u: u16,
+) -> rquickjs::Result<()> {
+    let esc = [
+        b'\\',
+        b'u',
+        HEX_LOWER[((u >> 12) & 0xF) as usize],
+        HEX_LOWER[((u >> 8) & 0xF) as usize],
+        HEX_LOWER[((u >> 4) & 0xF) as usize],
+        HEX_LOWER[(u & 0xF) as usize],
+    ];
+    // Safety: pure ASCII.
+    state.push_str(ctx, unsafe { std::str::from_utf8_unchecked(&esc) })
+}
+
+/// Append a JSON/JS string literal from QuickJS's WTF-8/CESU-8 bytes with all
+/// non-ASCII UTF-16 code units (including unpaired surrogates) escaped as
+/// `\uXXXX`, enforcing output byte limits on actual emitted bytes and checking
+/// the execution budget during long strings.
+fn push_source_bytes<'js>(
+    ctx: &Ctx<'js>,
+    state: &mut SourceState<'_>,
+    bytes: &[u8],
 ) -> rquickjs::Result<()> {
     state.push_char(ctx, '"')?;
-    let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut next_budget_check = 4096usize;
@@ -36,7 +53,9 @@ fn push_source_string<'js>(
             continue;
         }
         if start < i {
-            state.push_str(ctx, &s[start..i])?;
+            // Safety: bytes[start..i] are all ASCII 0x20..0x7F.
+            let chunk = unsafe { std::str::from_utf8_unchecked(&bytes[start..i]) };
+            state.push_str(ctx, chunk)?;
         }
         if b < 0x80 {
             match b {
@@ -47,52 +66,71 @@ fn push_source_string<'js>(
                 b'\n' => state.push_str(ctx, "\\n")?,
                 b'\r' => state.push_str(ctx, "\\r")?,
                 b'\t' => state.push_str(ctx, "\\t")?,
-                _ => {
-                    let esc = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX_LOWER[(b >> 4) as usize],
-                        HEX_LOWER[(b & 0x0F) as usize],
-                    ];
-                    // Safety: pure ASCII.
-                    state.push_str(ctx, unsafe { std::str::from_utf8_unchecked(&esc) })?;
-                }
+                _ => push_u16_escape(ctx, state, u16::from(b))?,
             }
             i += 1;
             start = i;
-        } else {
-            let ch = s[i..].chars().next().expect("valid UTF-8 char");
-            let mut units = [0u16; 2];
-            for u in ch.encode_utf16(&mut units) {
-                let u = *u;
-                let esc = [
-                    b'\\',
-                    b'u',
-                    HEX_LOWER[((u >> 12) & 0xF) as usize],
-                    HEX_LOWER[((u >> 8) & 0xF) as usize],
-                    HEX_LOWER[((u >> 4) & 0xF) as usize],
-                    HEX_LOWER[(u & 0xF) as usize],
-                ];
-                // Safety: pure ASCII.
-                state.push_str(ctx, unsafe { std::str::from_utf8_unchecked(&esc) })?;
+        } else if b & 0xE0 == 0xC0 && i + 1 < bytes.len() && (bytes[i + 1] & 0xC0) == 0x80 {
+            let cp = ((u32::from(b & 0x1F)) << 6) | u32::from(bytes[i + 1] & 0x3F);
+            push_u16_escape(ctx, state, cp as u16)?;
+            i += 2;
+            start = i;
+        } else if b & 0xF0 == 0xE0
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80
+        {
+            // Decodes both BMP scalar values and WTF-8/CESU-8 lone surrogates (0xD800..=0xDFFF).
+            let cp = ((u32::from(b & 0x0F)) << 12)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 6)
+                | u32::from(bytes[i + 2] & 0x3F);
+            push_u16_escape(ctx, state, cp as u16)?;
+            i += 3;
+            start = i;
+        } else if b & 0xF8 == 0xF0
+            && i + 3 < bytes.len()
+            && (bytes[i + 1] & 0xC0) == 0x80
+            && (bytes[i + 2] & 0xC0) == 0x80
+            && (bytes[i + 3] & 0xC0) == 0x80
+        {
+            let cp = ((u32::from(b & 0x07)) << 18)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 12)
+                | ((u32::from(bytes[i + 2] & 0x3F)) << 6)
+                | u32::from(bytes[i + 3] & 0x3F);
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                let adj = cp - 0x10000;
+                push_u16_escape(ctx, state, (0xD800 + (adj >> 10)) as u16)?;
+                push_u16_escape(ctx, state, (0xDC00 + (adj & 0x3FF)) as u16)?;
+            } else {
+                push_u16_escape(ctx, state, 0xFFFD)?;
             }
-            i += ch.len_utf8();
+            i += 4;
+            start = i;
+        } else {
+            push_u16_escape(ctx, state, 0xFFFD)?;
+            i += 1;
             start = i;
         }
     }
     if start < bytes.len() {
-        state.push_str(ctx, &s[start..])?;
+        let chunk = unsafe { std::str::from_utf8_unchecked(&bytes[start..]) };
+        state.push_str(ctx, chunk)?;
     }
     state.push_char(ctx, '"')
 }
 
+fn push_source_string<'js>(
+    ctx: &Ctx<'js>,
+    state: &mut SourceState<'_>,
+    s: &str,
+) -> rquickjs::Result<()> {
+    push_source_bytes(ctx, state, s.as_bytes())
+}
+
 #[inline]
-fn push_i64(out: &mut String, n: i64) {
+fn push_i64<'js>(ctx: &Ctx<'js>, state: &mut SourceState<'_>, n: i64) -> rquickjs::Result<()> {
     if n == 0 {
-        out.push('0');
-        return;
+        return state.push_char(ctx, '0');
     }
     let mut buf = [0u8; 24];
     let neg = n < 0;
@@ -111,9 +149,9 @@ fn push_i64(out: &mut String, n: i64) {
         idx -= 1;
         buf[idx] = b'-';
     }
-    let _ = n;
     // Safety: ASCII digits and optional '-'.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[idx..]) });
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[idx..]) };
+    state.push_str(ctx, s)
 }
 
 struct Protos<'js> {
@@ -214,37 +252,27 @@ unsafe fn write_raw_value<'js>(
     state: &mut SourceState<'_>,
 ) -> rquickjs::Result<()> {
     state.check_step(ctx)?;
-    let out = &mut state.out;
     let tag = qjs::JS_VALUE_GET_NORM_TAG(raw);
     match tag {
-        qjs::JS_TAG_UNINITIALIZED | qjs::JS_TAG_UNDEFINED => {
-            out.push_str("undefined");
-            Ok(())
-        }
-        qjs::JS_TAG_NULL => {
-            out.push_str("null");
-            Ok(())
-        }
-        qjs::JS_TAG_BOOL => {
-            out.push_str(if qjs::JS_VALUE_GET_BOOL(raw) {
+        qjs::JS_TAG_UNINITIALIZED | qjs::JS_TAG_UNDEFINED => state.push_str(ctx, "undefined"),
+        qjs::JS_TAG_NULL => state.push_str(ctx, "null"),
+        qjs::JS_TAG_BOOL => state.push_str(
+            ctx,
+            if qjs::JS_VALUE_GET_BOOL(raw) {
                 "true"
             } else {
                 "false"
-            });
-            Ok(())
-        }
-        qjs::JS_TAG_INT => {
-            push_i64(out, i64::from(qjs::JS_VALUE_GET_INT(raw)));
-            Ok(())
-        }
+            },
+        ),
+        qjs::JS_TAG_INT => push_i64(ctx, state, i64::from(qjs::JS_VALUE_GET_INT(raw))),
         qjs::JS_TAG_FLOAT64 => {
             let f = qjs::JS_VALUE_GET_FLOAT64(raw);
             if !f.is_finite() {
-                out.push_str("null");
+                state.push_str(ctx, "null")
             } else if f == 0.0 {
-                out.push('0');
+                state.push_char(ctx, '0')
             } else if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                push_i64(out, f as i64);
+                push_i64(ctx, state, f as i64)
             } else {
                 let mut len: qjs::size_t = 0;
                 let cstr = qjs::JS_ToCStringLen2(raw_ctx, &mut len, raw, false);
@@ -252,14 +280,15 @@ unsafe fn write_raw_value<'js>(
                     return Err(rquickjs::Error::Exception);
                 }
                 let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-                if let Ok(s) = std::str::from_utf8(slice) {
-                    out.push_str(s);
+                let res = if let Ok(s) = std::str::from_utf8(slice) {
+                    state.push_str(ctx, s)
                 } else {
-                    out.push_str(&String::from_utf8_lossy(slice));
-                }
+                    let owned = String::from_utf8_lossy(slice);
+                    state.push_str(ctx, &owned)
+                };
                 qjs::JS_FreeCString(raw_ctx, cstr);
+                res
             }
-            Ok(())
         }
         qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => {
             let mut len: qjs::size_t = 0;
@@ -268,12 +297,7 @@ unsafe fn write_raw_value<'js>(
                 return Err(rquickjs::Error::Exception);
             }
             let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-            let res = if let Ok(s) = std::str::from_utf8(slice) {
-                push_source_string(ctx, state, s)
-            } else {
-                let owned = String::from_utf8_lossy(slice);
-                push_source_string(ctx, state, &owned)
-            };
+            let res = push_source_bytes(ctx, state, slice);
             qjs::JS_FreeCString(raw_ctx, cstr);
             res
         }
@@ -285,13 +309,14 @@ unsafe fn write_raw_value<'js>(
                     return Err(rquickjs::Error::Exception);
                 }
                 let slice = std::slice::from_raw_parts(cstr.cast::<u8>(), len as usize);
-                if state.check_bytes(ctx, slice.len()).is_err() {
-                    qjs::JS_FreeCString(raw_ctx, cstr);
-                    return Err(Exception::throw_range(ctx, "toSource output size limit exceeded"));
-                }
-                state.out.push_str(&String::from_utf8_lossy(slice));
+                let res = if let Ok(s) = std::str::from_utf8(slice) {
+                    state.push_str(ctx, s)
+                } else {
+                    let owned = String::from_utf8_lossy(slice);
+                    state.push_str(ctx, &owned)
+                };
                 qjs::JS_FreeCString(raw_ctx, cstr);
-                return Ok(());
+                return res;
             }
             let ptr_id = qjs::JS_VALUE_GET_PTR(raw) as usize;
             if qjs::JS_IsArray(raw) {
@@ -312,10 +337,16 @@ unsafe fn write_raw_value<'js>(
                     return Err(Exception::throw_range(ctx, "toSource array length limit exceeded"));
                 }
                 let len = arr_len as u32;
-                state.out.push('[');
+                if let Err(e) = state.push_char(ctx, '[') {
+                    state.seen.pop();
+                    return Err(e);
+                }
                 for i in 0..len {
                     if i > 0 {
-                        state.out.push(',');
+                        if let Err(e) = state.push_char(ctx, ',') {
+                            state.seen.pop();
+                            return Err(e);
+                        }
                     }
                     let item = qjs::JS_GetPropertyUint32(raw_ctx, raw, i);
                     if qjs::JS_IsException(item) {
@@ -329,9 +360,8 @@ unsafe fn write_raw_value<'js>(
                         return res;
                     }
                 }
-                state.out.push(']');
                 state.seen.pop();
-                return Ok(());
+                return state.push_char(ctx, ']');
             }
 
             let proto = qjs::JS_GetPrototype(raw_ctx, raw);
@@ -357,14 +387,12 @@ unsafe fn write_raw_value<'js>(
                             get_time.call((rquickjs::function::This(obj.clone()),))?;
                         state.push_str(ctx, "(new Date(")?;
                         if let Some(i) = t.as_int() {
-                            state.check_bytes(ctx, 24)?;
-                            push_i64(&mut state.out, i64::from(i));
+                            push_i64(ctx, state, i64::from(i))?;
                         } else if let Some(f) = t.as_float() {
                             if f.is_nan() {
                                 state.push_str(ctx, "NaN")?;
                             } else if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                                state.check_bytes(ctx, 24)?;
-                                push_i64(&mut state.out, f as i64);
+                                push_i64(ctx, state, f as i64)?;
                             } else {
                                 let formatted = format!("{f}");
                                 state.push_str(ctx, &formatted)?;
@@ -408,9 +436,15 @@ unsafe fn write_raw_value<'js>(
             let is_root = state.seen.is_empty();
             state.seen.push(ptr_id);
             if is_root {
-                state.out.push('(');
+                if let Err(e) = state.push_char(ctx, '(') {
+                    state.seen.pop();
+                    return Err(e);
+                }
             }
-            state.out.push('{');
+            if let Err(e) = state.push_char(ctx, '{') {
+                state.seen.pop();
+                return Err(e);
+            }
             let mut ptab: *mut qjs::JSPropertyEnum = ptr::null_mut();
             let mut plen: u32 = 0;
             if qjs::JS_GetOwnPropertyNames(
@@ -432,7 +466,10 @@ unsafe fn write_raw_value<'js>(
             let mut res: rquickjs::Result<()> = Ok(());
             for (i, prop) in props.iter().enumerate() {
                 if i > 0 {
-                    state.out.push(',');
+                    if let Err(e) = state.push_char(ctx, ',') {
+                        res = Err(e);
+                        break;
+                    }
                 }
                 let mut klen: qjs::size_t = 0;
                 let kptr = qjs::JS_AtomToCStringLen(raw_ctx, &mut klen, prop.atom);
@@ -441,18 +478,16 @@ unsafe fn write_raw_value<'js>(
                     break;
                 }
                 let kslice = std::slice::from_raw_parts(kptr.cast::<u8>(), klen as usize);
-                let kres = if let Ok(ks) = std::str::from_utf8(kslice) {
-                    push_source_string(ctx, state, ks)
-                } else {
-                    let owned = String::from_utf8_lossy(kslice);
-                    push_source_string(ctx, state, &owned)
-                };
+                let kres = push_source_bytes(ctx, state, kslice);
                 qjs::JS_FreeCString(raw_ctx, kptr);
                 if kres.is_err() {
                     res = kres;
                     break;
                 }
-                state.out.push(':');
+                if let Err(e) = state.push_char(ctx, ':') {
+                    res = Err(e);
+                    break;
+                }
                 let v = qjs::JS_GetProperty(raw_ctx, raw, prop.atom);
                 if qjs::JS_IsException(v) {
                     res = Err(rquickjs::Error::Exception);
@@ -470,9 +505,9 @@ unsafe fn write_raw_value<'js>(
             }
             state.seen.pop();
             res?;
-            state.out.push('}');
+            state.push_char(ctx, '}')?;
             if is_root {
-                state.out.push(')');
+                state.push_char(ctx, ')')?;
             }
             Ok(())
         }
@@ -481,12 +516,10 @@ unsafe fn write_raw_value<'js>(
             let val = Value::from_raw(ctx.clone(), dup);
             if let Some(s) = ctx.json_stringify(val)? {
                 let text = s.to_string()?;
-                state.check_bytes(ctx, text.len())?;
-                state.out.push_str(&text);
+                state.push_str(ctx, &text)
             } else {
-                state.out.push_str("undefined");
+                state.push_str(ctx, "undefined")
             }
-            Ok(())
         }
     }
 }
@@ -624,6 +657,18 @@ mod tests {
                 )
                 .unwrap();
             assert!(deep_guarded);
+
+            let lone_surrogate_ok: bool = ctx
+                .eval(
+                    r#"
+                    var s = "😀".slice(0, 1);
+                    var src = __toSource([s]);
+                    var round = eval(src);
+                    src === '["\\ud83d"]' && round[0] === s
+                    "#,
+                )
+                .unwrap();
+            assert!(lone_surrogate_ok);
         });
     }
 }

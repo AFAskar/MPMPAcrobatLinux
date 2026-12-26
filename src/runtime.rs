@@ -1253,7 +1253,7 @@ impl Runtime {
         remove_fast_replace?;
         remove_icon_key?;
         for (name, code) in &pdf.scripts {
-            Self::exec_cached_script_in(&ctx, name, code)
+            Self::exec_script_in(&ctx, name, code)
                 .with_context(|| format!("original document script {name}"))?;
         }
         Self::exec_script_in(&ctx, "finishStartupLoad", "__host.finishStartupLoad()")?;
@@ -1297,14 +1297,11 @@ impl Runtime {
         }
         anyhow!("JavaScript engine: {err}: {caught:?}")
     }
+    /// Compile-and-cache the trusted internal host script (`acrobat.js`) using
+    /// QuickJS's public global bytecode serialization API. Document scripts use
+    /// `exec_script_in` (indirect `eval`) to preserve exact Acrobat script
+    /// isolation, strict-mode scoping, and deletable global `var` semantics.
     fn exec_cached_script_in(ctx: &Ctx<'_>, filename: &str, code: &str) -> Result<()> {
-        // QuickJS's public `JS_Eval(..., JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY)`
-        // shares top-level lexical bindings (`let`/`const`/`class`) across scripts,
-        // whereas indirect `eval` isolates them per script. Only use the global
-        // bytecode cache for scripts without top-level lexical declarations.
-        if filename != "acrobat.js" && may_have_top_level_lexical(code) {
-            return Self::exec_script_in(ctx, filename, code);
-        }
         let Ok(code_cstr) = std::ffi::CString::new(code) else {
             return Self::exec_script_in(ctx, filename, code);
         };
@@ -1674,102 +1671,6 @@ impl Runtime {
         ))?;
         Ok(())
     }
-}
-
-/// Conservative check for whether a JS script may contain a top-level `let`,
-/// `const`, or `class` declaration (at brace depth 0 outside strings/comments).
-fn may_have_top_level_lexical(code: &str) -> bool {
-    let b = code.as_bytes();
-    let mut i = 0usize;
-    let mut brace_depth = 0usize;
-    let mut prev_dot = false;
-    while i < b.len() {
-        match b[i] {
-            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
-                i += 2;
-                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(b.len());
-            }
-            b'\'' | b'"' => {
-                let q = b[i];
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == b'\\' {
-                        i = (i + 2).min(b.len());
-                    } else {
-                        i += 1;
-                    }
-                }
-                if i < b.len() {
-                    i += 1;
-                }
-                prev_dot = false;
-            }
-            b'`' => {
-                if brace_depth == 0 {
-                    return true;
-                }
-                i += 1;
-                while i < b.len() && b[i] != b'`' {
-                    if b[i] == b'\\' {
-                        i = (i + 2).min(b.len());
-                    } else {
-                        i += 1;
-                    }
-                }
-                if i < b.len() {
-                    i += 1;
-                }
-                prev_dot = false;
-            }
-            b'{' => {
-                brace_depth += 1;
-                i += 1;
-                prev_dot = false;
-            }
-            b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                i += 1;
-                prev_dot = false;
-            }
-            b'.' => {
-                prev_dot = true;
-                i += 1;
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
-                let start = i;
-                i += 1;
-                while i < b.len()
-                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
-                {
-                    i += 1;
-                }
-                if brace_depth == 0 && !prev_dot {
-                    let word = &b[start..i];
-                    if word == b"let" || word == b"const" || word == b"class" {
-                        return true;
-                    }
-                }
-                prev_dot = false;
-            }
-            c if c.is_ascii_whitespace() => {
-                i += 1;
-            }
-            _ => {
-                prev_dot = false;
-                i += 1;
-            }
-        }
-    }
-    false
 }
 
 fn read_bounded<R: std::io::Read>(reader: R, max_bytes: usize, message: &str) -> Result<Vec<u8>> {

@@ -348,20 +348,55 @@ impl Renderer {
                 pg
             );
             self.page_size.set((w, h));
-            let height = (width as f32 * h / w).ceil() as usize;
-            let row_bytes = width * 4;
-            let mut rgba = vec![if transparent { 0u8 } else { 255u8 }; row_bytes * height];
+            const MAX_RENDER_BITMAP_BYTES: usize = 256 * 1024 * 1024;
+            let dims = (|| -> Result<(usize, i32, i32, i32, usize)> {
+                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || width == 0 {
+                    bail!("invalid PDF page dimensions ({w}x{h}) or width ({width})")
+                }
+                let height_f = (width as f64 * (h as f64) / (w as f64)).ceil();
+                if !height_f.is_finite() || height_f < 1.0 || height_f > i32::MAX as f64 {
+                    bail!("rendered page height out of range: {height_f}")
+                }
+                let height = height_f as usize;
+                let width_i32 = i32::try_from(width)
+                    .map_err(|_| anyhow::anyhow!("render width out of range"))?;
+                let height_i32 = i32::try_from(height)
+                    .map_err(|_| anyhow::anyhow!("render height out of range"))?;
+                let row_bytes = width
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow::anyhow!("render stride overflow"))?;
+                let row_bytes_i32 = i32::try_from(row_bytes)
+                    .map_err(|_| anyhow::anyhow!("render stride out of range"))?;
+                let total_bytes = row_bytes
+                    .checked_mul(height)
+                    .ok_or_else(|| anyhow::anyhow!("render bitmap size overflow"))?;
+                if total_bytes > MAX_RENDER_BITMAP_BYTES {
+                    bail!(
+                        "rendered page bitmap exceeds {MAX_RENDER_BITMAP_BYTES} byte limit ({width}x{height})"
+                    )
+                }
+                Ok((height, width_i32, height_i32, row_bytes_i32, total_bytes))
+            })();
+            let (height, width_i32, height_i32, row_bytes_i32, total_bytes) = match dims {
+                Ok(v) => v,
+                Err(err) => {
+                    call!("FPDF_ClosePage", unsafe extern "C" fn(Handle), pg);
+                    call!("FPDF_CloseDocument", unsafe extern "C" fn(Handle), doc);
+                    return Err(err);
+                }
+            };
+            let mut rgba = vec![if transparent { 0u8 } else { 255u8 }; total_bytes];
             // Render directly into `rgba` with FPDFBitmap_BGRA (`4`) +
             // FPDF_REVERSE_BYTE_ORDER (`0x10`) so PDFium writes packed RGBA
             // in-place with zero intermediate bitmap allocation or memcpy.
             let bm = call!(
                 "FPDFBitmap_CreateEx",
                 unsafe extern "C" fn(i32, i32, i32, *mut c_void, i32) -> Handle,
-                width as i32,
-                height as i32,
+                width_i32,
+                height_i32,
                 4,
                 rgba.as_mut_ptr().cast(),
-                row_bytes as i32
+                row_bytes_i32
             );
             if bm.is_null() {
                 call!("FPDF_ClosePage", unsafe extern "C" fn(Handle), pg);
