@@ -17,7 +17,9 @@ struct CachedParsedFont {
     base_metrics: RichFontMetrics,
 }
 
-static PARSED_FONT_CACHE: LazyLock<Mutex<HashMap<([u8; 32], bool), Option<CachedParsedFont>>>> =
+type ParsedFontCacheMap = HashMap<([u8; 32], bool), Option<CachedParsedFont>>;
+
+static PARSED_FONT_CACHE: LazyLock<Mutex<ParsedFontCacheMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const MAX_CACHED_FONTS: usize = 128;
 
@@ -266,7 +268,10 @@ impl EmbeddedFontIndex {
                         .or_default()
                         .push(id);
                 }
-                type0_by_hint.entry(bf_str.into_owned()).or_default().push(id);
+                type0_by_hint
+                    .entry(bf_str.into_owned())
+                    .or_default()
+                    .push(id);
             }
             // MPMB-prefixed projection Type0 fonts already expose their exact
             // font identity via `/BaseFont` and never need a blind full-doc scan.
@@ -455,8 +460,13 @@ mod tests {
         let form = doc.add_object(dictionary! {"DR"=>dictionary!{"Font"=>dictionary!{}}});
         let root = doc.add_object(dictionary! {"Type"=>"Catalog","AcroForm"=>form});
         doc.trailer.set("Root", root);
-        super::super::unicode_font(&mut doc, Arc::new(bytes.clone()), "MPMBDejaVuSans-Bold", false)
-            .unwrap();
+        super::super::unicode_font(
+            &mut doc,
+            Arc::new(bytes.clone()),
+            "MPMBDejaVuSans-Bold",
+            false,
+        )
+        .unwrap();
         let fonts = collect(&doc).unwrap();
         let recovered = &fonts["DejaVuSans-Bold"];
         assert_eq!(*recovered.bytes, bytes);

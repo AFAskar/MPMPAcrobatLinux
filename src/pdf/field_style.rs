@@ -74,7 +74,12 @@ pub fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-pub(crate) fn appearance<D: PdfStore>(doc: &D, font: &str, size: f64, color: &Value) -> Result<String> {
+pub(crate) fn appearance<D: PdfStore>(
+    doc: &D,
+    font: &str,
+    size: f64,
+    color: &Value,
+) -> Result<String> {
     if !size.is_finite() || size < 0. {
         bail!("Invalid persisted field font size")
     }

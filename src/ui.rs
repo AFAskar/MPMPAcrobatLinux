@@ -5895,9 +5895,7 @@ impl eframe::App for Reader {
             let (next_rev, next_js_dirty, next_page, due, next_console_rev, next_console_visible) =
                 self.rt
                     .call(|rt| {
-                        let poll = rt
-                            .eval("__host.desktopFramePoll()")
-                            .unwrap_or(Value::Null);
+                        let poll = rt.eval("__host.desktopFramePoll()").unwrap_or(Value::Null);
                         (
                             poll[0].as_u64(),
                             poll[1].as_bool(),

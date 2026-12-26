@@ -194,7 +194,8 @@ fn build_js_field_data<'js>(
 
 /// Content-addressed process-wide QuickJS bytecode cache for verbatim scripts.
 /// Bounded to keep memory fixed across long-running sessions.
-static SCRIPT_BYTECODE_CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<[u8]>>>> =
+type BytecodeCacheMap = HashMap<[u8; 32], Arc<[u8]>>;
+static SCRIPT_BYTECODE_CACHE: LazyLock<Mutex<BytecodeCacheMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const MAX_CACHED_SCRIPTS: usize = 128;
 
@@ -346,7 +347,8 @@ impl ExecutionBudget {
         if let Some(b) = budget {
             let mut guard = b.state.lock().unwrap();
             if guard.depth == 0 {
-                b.timed_out.store(false, std::sync::atomic::Ordering::Relaxed);
+                b.timed_out
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 let dl = Instant::now() + b.limit;
                 guard.deadline = Some(dl);
                 b.set_deadline(Some(dl));
@@ -1281,7 +1283,10 @@ impl Runtime {
             let err_str = obj
                 .get::<_, rquickjs::Function>("toString")
                 .ok()
-                .and_then(|f| f.call::<_, String>((rquickjs::function::This(obj.clone()),)).ok())
+                .and_then(|f| {
+                    f.call::<_, String>((rquickjs::function::This(obj.clone()),))
+                        .ok()
+                })
                 .unwrap_or_else(|| format!("{err}"));
             let stack = obj
                 .get::<_, rquickjs::Value>("stack")
@@ -1349,8 +1354,7 @@ impl Runtime {
                 );
                 if !buf.is_null() {
                     let len = out_len.assume_init() as usize;
-                    let bytes: Arc<[u8]> =
-                        Arc::from(std::slice::from_raw_parts(buf, len));
+                    let bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(buf, len));
                     rquickjs::qjs::js_free(raw_ctx, buf as _);
                     let mut cache = SCRIPT_BYTECODE_CACHE.lock().unwrap();
                     if cache.len() >= MAX_CACHED_SCRIPTS {
@@ -1470,7 +1474,10 @@ impl Runtime {
         }
         res
     }
-    fn host_method<'js>(ctx: &Ctx<'js>, method: &str) -> Result<(rquickjs::Object<'js>, Function<'js>)> {
+    fn host_method<'js>(
+        ctx: &Ctx<'js>,
+        method: &str,
+    ) -> Result<(rquickjs::Object<'js>, Function<'js>)> {
         let host: rquickjs::Object<'js> = ctx
             .globals()
             .get("__host")
@@ -1602,8 +1609,8 @@ impl Runtime {
     pub fn edit(&self, n: &str, v: &Value) -> Result<()> {
         self.with_budget(|ctx| {
             let (host, func) = Self::host_method(&ctx, "edit")?;
-            let js_val = json_value_to_js(&ctx, v)
-                .map_err(|e| Self::format_js_exception(&ctx, e))?;
+            let js_val =
+                json_value_to_js(&ctx, v).map_err(|e| Self::format_js_exception(&ctx, e))?;
             let _: rquickjs::Value = func
                 .call((rquickjs::function::This(host), n, js_val))
                 .map_err(|e| Self::format_js_exception(&ctx, e))?;
@@ -1616,8 +1623,8 @@ impl Runtime {
     pub fn user_edit_widget(&self, n: &str, v: &Value, widget_index: Option<usize>) -> Result<()> {
         self.with_budget(|ctx| {
             let (host, func) = Self::host_method(&ctx, "userEdit")?;
-            let js_val = json_value_to_js(&ctx, v)
-                .map_err(|e| Self::format_js_exception(&ctx, e))?;
+            let js_val =
+                json_value_to_js(&ctx, v).map_err(|e| Self::format_js_exception(&ctx, e))?;
             let res: rquickjs::Result<rquickjs::Value> = match widget_index {
                 Some(idx) => func.call((rquickjs::function::This(host), n, js_val, idx as f64)),
                 None => func.call((rquickjs::function::This(host), n, js_val)),
@@ -1637,8 +1644,8 @@ impl Runtime {
     ) -> Result<()> {
         self.with_budget(|ctx| {
             let (host, func) = Self::host_method(&ctx, "selectChoice")?;
-            let js_val = json_value_to_js(&ctx, v)
-                .map_err(|e| Self::format_js_exception(&ctx, e))?;
+            let js_val =
+                json_value_to_js(&ctx, v).map_err(|e| Self::format_js_exception(&ctx, e))?;
             let res: rquickjs::Result<rquickjs::Value> = match widget_index {
                 Some(idx) => func.call((rquickjs::function::This(host), n, js_val, idx as f64)),
                 None => func.call((rquickjs::function::This(host), n, js_val)),
@@ -3144,7 +3151,9 @@ mod tests {
                     "__fieldData",
                     Function::new(
                         ctx.clone(),
-                        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<rquickjs::Value<'js>> {
+                        move |ctx: Ctx<'js>,
+                              name: String|
+                              -> rquickjs::Result<rquickjs::Value<'js>> {
                             let Some(field) = pdf_ref.fields.get(&name) else {
                                 return Ok(rquickjs::Value::new_null(ctx));
                             };
@@ -3170,7 +3179,10 @@ mod tests {
                 serde_json::from_str(&s).unwrap()
             })
         };
-        assert_eq!(hydrate(typed_json, true), hydrate(legacy.to_string(), false));
+        assert_eq!(
+            hydrate(typed_json, true),
+            hydrate(legacy.to_string(), false)
+        );
 
         // Each lazily serialized template matches its `json!(tpl)` value.
         for tpl in pdf.templates().unwrap().values() {
@@ -3341,14 +3353,16 @@ mod tests {
         let rt1 = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         rt1.user_edit("A", &json!("abc")).unwrap();
         assert_eq!(
-            rt1.eval("[getField('B').value, getField('C').value]").unwrap(),
+            rt1.eval("[getField('B').value, getField('C').value]")
+                .unwrap(),
             json!(["abc", "abc"])
         );
 
         let rt2 = Runtime::new(&pdf, vec![], vec![], false, None, None).unwrap();
         rt2.select_choice("A", &json!("abc")).unwrap();
         assert_eq!(
-            rt2.eval("[getField('B').value, getField('C').value]").unwrap(),
+            rt2.eval("[getField('B').value, getField('C').value]")
+                .unwrap(),
             json!(["abc", "abc"])
         );
     }

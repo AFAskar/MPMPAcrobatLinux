@@ -10,12 +10,13 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
-static RESOLVED_NAME_CACHE: LazyLock<
-    Mutex<HashMap<(String, Option<String>), Option<EmbeddedFont>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static RESOLVED_FAMILY_CACHE: LazyLock<
-    Mutex<HashMap<(String, u16, bool, Option<String>), Option<EmbeddedFont>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+type ResolvedNameCacheMap = HashMap<(String, Option<String>), Option<EmbeddedFont>>;
+type ResolvedFamilyCacheMap = HashMap<(String, u16, bool, Option<String>), Option<EmbeddedFont>>;
+
+static RESOLVED_NAME_CACHE: LazyLock<Mutex<ResolvedNameCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static RESOLVED_FAMILY_CACHE: LazyLock<Mutex<ResolvedFamilyCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn font_dir_env_key() -> Option<String> {
     std::env::var("MPMB_FONT_DIR").ok()
@@ -252,12 +253,7 @@ impl Resolver {
             return;
         }
         let cache_key = (name.to_owned(), font_dir_env_key());
-        if let Some(cached) = RESOLVED_NAME_CACHE
-            .lock()
-            .unwrap()
-            .get(&cache_key)
-            .cloned()
-        {
+        if let Some(cached) = RESOLVED_NAME_CACHE.lock().unwrap().get(&cache_key).cloned() {
             if let Some(asset) = cached {
                 fonts.insert(name.to_owned(), asset);
             }

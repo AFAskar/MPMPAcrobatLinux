@@ -92,12 +92,8 @@ unsafe extern "C" fn write_block(
 #[repr(C)]
 struct FileAccess {
     m_file_len: std::ffi::c_ulong,
-    m_get_block: unsafe extern "C" fn(
-        *mut c_void,
-        std::ffi::c_ulong,
-        *mut u8,
-        std::ffi::c_ulong,
-    ) -> i32,
+    m_get_block:
+        unsafe extern "C" fn(*mut c_void, std::ffi::c_ulong, *mut u8, std::ffi::c_ulong) -> i32,
     m_param: *mut c_void,
 }
 
@@ -517,7 +513,8 @@ mod tests {
                 "BBox" => vec![0.into(), 0.into(), 80.into(), 20.into()],
                 "Resources" => dictionary! { "Font" => dictionary! { "Helv" => font_id } },
             },
-            b"0.2 0.4 0.8 rg 0 0 80 20 re f 1 1 1 rg BT /Helv 12 Tf 4 5 Td (Hello) Tj ET\n".to_vec(),
+            b"0.2 0.4 0.8 rg 0 0 80 20 re f 1 1 1 rg BT /Helv 12 Tf 4 5 Td (Hello) Tj ET\n"
+                .to_vec(),
         ));
         let ap_hidden = doc.add_object(Stream::new(
             dictionary! {

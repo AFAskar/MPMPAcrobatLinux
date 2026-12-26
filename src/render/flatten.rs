@@ -282,8 +282,7 @@ impl<'a> Parser<'a> {
                             if iv >= 0 {
                                 let saved = self.pos;
                                 if let Some(gen_val) = self.read_u64() {
-                                    if gen_val <= u16::MAX as u64
-                                        && self.read_token() == Some(b"R")
+                                    if gen_val <= u16::MAX as u64 && self.read_token() == Some(b"R")
                                     {
                                         return Some(Object::Reference((
                                             iv as u32,
@@ -333,7 +332,11 @@ const MAX_DECOMPRESSED_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OBJSTM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[inline]
-fn xref_insert_if_empty(xref: &mut Vec<Option<XrefEntry>>, id: u32, entry: XrefEntry) -> Option<()> {
+fn xref_insert_if_empty(
+    xref: &mut Vec<Option<XrefEntry>>,
+    id: u32,
+    entry: XrefEntry,
+) -> Option<()> {
     let idx = usize::try_from(id).ok()?;
     if idx >= MAX_XREF_ENTRIES {
         return None;
@@ -358,16 +361,17 @@ fn read_be_uint(bytes: &[u8]) -> u64 {
 impl<'a> MiniPdf<'a> {
     fn open(raw: &'a [u8]) -> Option<Self> {
         // Detect last startxref (try both XrefType variants).
-        let (orig_startxref, xref_type) =
-            if let Some(off) = fast_write::find_last_startxref(raw, XrefType::CrossReferenceTable) {
-                (off, XrefType::CrossReferenceTable)
-            } else if let Some(off) =
-                fast_write::find_last_startxref(raw, XrefType::CrossReferenceStream)
-            {
-                (off, XrefType::CrossReferenceStream)
-            } else {
-                return None;
-            };
+        let (orig_startxref, xref_type) = if let Some(off) =
+            fast_write::find_last_startxref(raw, XrefType::CrossReferenceTable)
+        {
+            (off, XrefType::CrossReferenceTable)
+        } else if let Some(off) =
+            fast_write::find_last_startxref(raw, XrefType::CrossReferenceStream)
+        {
+            (off, XrefType::CrossReferenceStream)
+        } else {
+            return None;
+        };
 
         let mut xref: Vec<Option<XrefEntry>> = Vec::new();
         let mut trailer: Option<Dictionary> = None;
@@ -697,7 +701,8 @@ impl<'a> MiniPdf<'a> {
                 if !self.obj_streams.contains_key(&container) {
                     let container_obj = self.get_object_depth((container, 0), true, depth + 1)?;
                     let stream = container_obj.as_stream().ok()?;
-                    let first = usize::try_from(stream.dict.get(b"First").ok()?.as_i64().ok()?).ok()?;
+                    let first =
+                        usize::try_from(stream.dict.get(b"First").ok()?.as_i64().ok()?).ok()?;
                     let count = usize::try_from(stream.dict.get(b"N").ok()?.as_i64().ok()?).ok()?;
                     let data = if stream.dict.has(b"Filter") {
                         stream
@@ -779,11 +784,7 @@ impl<'a> MiniPdf<'a> {
         }
         let dict = self.get_object(node_id, false)?.as_dict().ok()?.clone();
         let kind = dict.get(b"Type").ok()?.as_name().ok()?;
-        let resources = dict
-            .get(b"Resources")
-            .ok()
-            .cloned()
-            .or(inherited_resources);
+        let resources = dict.get(b"Resources").ok().cloned().or(inherited_resources);
         let rotate = dict
             .get(b"Rotate")
             .ok()
@@ -1010,10 +1011,7 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
                                   sub: &Dictionary,
                                   ap_stream_id: &mut Option<ObjectId>,
                                   needs_fallback: &mut bool| {
-            let as_resolved = wd
-                .get(b"AS")
-                .ok()
-                .and_then(|v| mini.resolve_obj(v, false));
+            let as_resolved = wd.get(b"AS").ok().and_then(|v| mini.resolve_obj(v, false));
             let Some(Object::Name(as_name)) = as_resolved else {
                 *needs_fallback = true;
                 return;
@@ -1170,12 +1168,10 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
         // Wrap existing page /Contents with `q` ... `Q` so unclosed graphics state
         // in page content streams cannot affect flattened widget placements.
         let mut contents_refs: Vec<Object> = match page_dict.get(b"Contents").ok().cloned() {
-            Some(Object::Reference(cid)) => {
-                match mini.get_object(cid, false) {
-                    Some(Object::Array(arr)) => arr,
-                    _ => vec![Object::Reference(cid)],
-                }
-            }
+            Some(Object::Reference(cid)) => match mini.get_object(cid, false) {
+                Some(Object::Array(arr)) => arr,
+                _ => vec![Object::Reference(cid)],
+            },
             Some(Object::Array(arr)) => arr,
             _ => Vec::new(),
         };
@@ -1241,7 +1237,7 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
             },
         );
         use std::io::Write;
-        let _ = write!(tail, "{} {} obj\n", id.0, id.1);
+        let _ = writeln!(tail, "{} {} obj", id.0, id.1);
         fast_write::write_object(&mut tail, obj);
         tail.extend_from_slice(b"\nendobj\n");
     }

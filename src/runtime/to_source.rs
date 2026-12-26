@@ -97,7 +97,7 @@ fn push_source_bytes<'js>(
                 | ((u32::from(bytes[i + 1] & 0x3F)) << 12)
                 | ((u32::from(bytes[i + 2] & 0x3F)) << 6)
                 | u32::from(bytes[i + 3] & 0x3F);
-            if cp >= 0x10000 && cp <= 0x10FFFF {
+            if (0x10000..=0x10FFFF).contains(&cp) {
                 let adj = cp - 0x10000;
                 push_u16_escape(ctx, state, (0xD800 + (adj >> 10)) as u16)?;
                 push_u16_escape(ctx, state, (0xDC00 + (adj & 0x3FF)) as u16)?;
@@ -316,7 +316,10 @@ unsafe fn write_raw_value<'js>(
                     return Err(Exception::throw_message(ctx, "cyclic toSource"));
                 }
                 if state.seen.len() >= MAX_TO_SOURCE_DEPTH {
-                    return Err(Exception::throw_range(ctx, "Maximum call stack size exceeded"));
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "Maximum call stack size exceeded",
+                    ));
                 }
                 state.seen.push(ptr_id);
                 let mut arr_len = 0i64;
@@ -326,7 +329,10 @@ unsafe fn write_raw_value<'js>(
                 }
                 if arr_len < 0 || (arr_len as usize) > MAX_TO_SOURCE_ITEMS {
                     state.seen.pop();
-                    return Err(Exception::throw_range(ctx, "toSource array length limit exceeded"));
+                    return Err(Exception::throw_range(
+                        ctx,
+                        "toSource array length limit exceeded",
+                    ));
                 }
                 let len = arr_len as u32;
                 if let Err(e) = state.push_char(ctx, '[') {
@@ -368,8 +374,7 @@ unsafe fn write_raw_value<'js>(
                 if let Some(obj) = val.as_object() {
                     if obj.is_instance_of(&protos.regexp_ctor) {
                         let to_str: Function<'js> = obj.get("toString")?;
-                        let text: String =
-                            to_str.call((rquickjs::function::This(obj.clone()),))?;
+                        let text: String = to_str.call((rquickjs::function::This(obj.clone()),))?;
                         state.push_str(ctx, &text)?;
                         return Ok(());
                     }
@@ -440,7 +445,10 @@ unsafe fn write_raw_value<'js>(
                 return Err(Exception::throw_message(ctx, "cyclic toSource"));
             }
             if state.seen.len() >= MAX_TO_SOURCE_DEPTH {
-                return Err(Exception::throw_range(ctx, "Maximum call stack size exceeded"));
+                return Err(Exception::throw_range(
+                    ctx,
+                    "Maximum call stack size exceeded",
+                ));
             }
             let is_root = state.seen.is_empty();
             state.seen.push(ptr_id);

@@ -14,7 +14,10 @@ pub(crate) trait PdfStore {
     fn get_object(&self, id: ObjectId) -> lopdf::Result<&Object>;
     fn get_dictionary(&self, id: ObjectId) -> lopdf::Result<&Dictionary>;
     fn get_dictionary_mut(&mut self, id: ObjectId) -> lopdf::Result<&mut Dictionary>;
-    fn dereference<'a>(&'a self, object: &'a Object) -> lopdf::Result<(Option<ObjectId>, &'a Object)>;
+    fn dereference<'a>(
+        &'a self,
+        object: &'a Object,
+    ) -> lopdf::Result<(Option<ObjectId>, &'a Object)>;
     fn catalog(&self) -> lopdf::Result<&Dictionary>;
     fn catalog_mut(&mut self) -> lopdf::Result<&mut Dictionary>;
     fn add_object<T: Into<Object>>(&mut self, object: T) -> ObjectId;
@@ -236,7 +239,12 @@ fn is_pdf_boundary(b: u8) -> bool {
     is_pdf_ws(b) || is_pdf_delim(b)
 }
 
-fn parse_obj_header_end(raw: &[u8], start: usize, expected_id: u32, expected_gen: u16) -> Option<usize> {
+fn parse_obj_header_end(
+    raw: &[u8],
+    start: usize,
+    expected_id: u32,
+    expected_gen: u16,
+) -> Option<usize> {
     let mut i = start;
     while i < raw.len() && is_pdf_ws(raw[i]) {
         i += 1;
@@ -275,7 +283,7 @@ fn parse_obj_header_end(raw: &[u8], start: usize, expected_id: u32, expected_gen
     while i < raw.len() && is_pdf_ws(raw[i]) {
         i += 1;
     }
-    if !raw.get(i..i + 3).is_some_and(|s| s == b"obj") {
+    if raw.get(i..i + 3) != Some(b"obj") {
         return None;
     }
     i += 3;
@@ -640,7 +648,7 @@ pub(crate) fn write_incremental_xref_table_pub(
         for entry in &section.entries {
             match *entry {
                 XrefEntry::Normal { offset, generation } => {
-                    let _ = write!(out, "{offset:010} {generation:05} n \n");
+                    let _ = writeln!(out, "{offset:010} {generation:05} n ");
                 }
                 XrefEntry::Free => {
                     out.extend_from_slice(b"0000000000 00000 f \n");
@@ -649,7 +657,7 @@ pub(crate) fn write_incremental_xref_table_pub(
                     out.extend_from_slice(b"0000000000 65535 f \n");
                 }
                 XrefEntry::Compressed { container, index } => {
-                    let _ = write!(out, "{container:010} {index:05} f \n");
+                    let _ = writeln!(out, "{container:010} {index:05} f ");
                 }
             }
         }
@@ -659,7 +667,13 @@ pub(crate) fn write_incremental_xref_table_pub(
     write_dictionary(out, trailer);
 }
 
-fn write_indirect_object(out: &mut Vec<u8>, id: u32, generation: u16, object: &Object, xref: &mut Xref) {
+fn write_indirect_object(
+    out: &mut Vec<u8>,
+    id: u32,
+    generation: u16,
+    object: &Object,
+    xref: &mut Xref,
+) {
     let offset = out.len() as u32;
     xref.insert(id, XrefEntry::Normal { offset, generation });
     push_u32(out, id);
@@ -708,7 +722,7 @@ fn write_xref_table(out: &mut Vec<u8>, xref: &Xref, trailer: &mut Dictionary, ma
         for entry in &section.entries {
             match *entry {
                 XrefEntry::Normal { offset, generation } => {
-                    let _ = write!(out, "{offset:010} {generation:05} n \n");
+                    let _ = writeln!(out, "{offset:010} {generation:05} n ");
                 }
                 XrefEntry::Free => {
                     out.extend_from_slice(b"0000000000 00000 f \n");
@@ -717,7 +731,7 @@ fn write_xref_table(out: &mut Vec<u8>, xref: &Xref, trailer: &mut Dictionary, ma
                     out.extend_from_slice(b"0000000000 65535 f \n");
                 }
                 XrefEntry::Compressed { container, index } => {
-                    let _ = write!(out, "{container:010} {index:05} f \n");
+                    let _ = writeln!(out, "{container:010} {index:05} f ");
                 }
             }
         }
@@ -778,7 +792,11 @@ fn write_xref_stream(
     trailer.set("Size", i64::from(*max_id) + 1);
     trailer.set(
         "W",
-        Object::Array(vec![Object::Integer(1), Object::Integer(4), Object::Integer(2)]),
+        Object::Array(vec![
+            Object::Integer(1),
+            Object::Integer(4),
+            Object::Integer(2),
+        ]),
     );
     trailer.set("Index", Object::Array(index_arr));
     trailer.remove(b"Filter");
@@ -792,11 +810,6 @@ fn write_xref_stream(
     });
     write_indirect_object(out, crs_id, 0, &crs, xref);
 }
-
-/// Minimum stream payload length worth attempting FlateDecode on.
-/// Shorter PDF appearance snippets rarely shrink by the >19 bytes required by
-/// `lopdf::Stream::compress`, so skipping tiny streams avoids thousands of
-/// wasted deflate compressor allocations.
 
 /// Locate the byte offset of the last `startxref` cross-reference section in `raw`,
 /// verifying that it points to a matching `xref` table or cross-reference stream object.
@@ -1030,7 +1043,11 @@ pub(crate) fn write_xref_stream_at_offset(
     trailer.set("Size", i64::from(*max_id) + 1);
     trailer.set(
         "W",
-        Object::Array(vec![Object::Integer(1), Object::Integer(4), Object::Integer(2)]),
+        Object::Array(vec![
+            Object::Integer(1),
+            Object::Integer(4),
+            Object::Integer(2),
+        ]),
     );
     trailer.set("Index", Object::Array(index_arr));
     trailer.remove(b"Filter");
@@ -1119,7 +1136,9 @@ pub(crate) fn write_projected_pdf(
             })
             .collect();
         if overlay_streams.len() >= 8 {
-            overlay_streams.par_iter_mut().try_for_each(|s| s.compress())?;
+            overlay_streams
+                .par_iter_mut()
+                .try_for_each(|s| s.compress())?;
         } else {
             for s in overlay_streams {
                 s.compress()?;
@@ -1226,7 +1245,13 @@ pub(crate) fn write_projected_pdf(
             write_xref_table(&mut out, &xref, &mut trailer, max_id);
         }
         XrefType::CrossReferenceStream => {
-            write_xref_stream(&mut out, &mut xref, &mut trailer, &mut max_id, xref_start as u32);
+            write_xref_stream(
+                &mut out,
+                &mut xref,
+                &mut trailer,
+                &mut max_id,
+                xref_start as u32,
+            );
         }
     }
     let _ = write!(out, "\nstartxref\n{xref_start}\n%%EOF");

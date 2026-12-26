@@ -976,7 +976,10 @@ fn get_or_build_unicode_font_spec(bytes: &[u8]) -> Result<Arc<CachedUnicodeFont>
     }
     flush_run(&mut widths, &mut run_start, &mut run_widths);
 
-    let raw_file = Stream::new(dictionary! {"Length1" => bytes.len() as i64}, bytes.to_vec());
+    let raw_file = Stream::new(
+        dictionary! {"Length1" => bytes.len() as i64},
+        bytes.to_vec(),
+    );
     let mut compressed_file = raw_file.clone();
     compressed_file.compress()?;
     let raw_gidmap = Stream::new(dictionary! {}, gids);
@@ -1314,12 +1317,13 @@ impl Pdf {
             Ok(fields)
         };
 
-        let load_aux = || -> Result<(
+        type AuxMetadata = (
             Vec<(String, String)>,
             serde_json::Map<String, Value>,
             Value,
             Vec<String>,
-        )> {
+        );
+        let load_aux = || -> Result<AuxMetadata> {
             let mut scripts = Vec::new();
             if let Ok(js) = cat
                 .get(b"Names")
@@ -1445,27 +1449,21 @@ impl Pdf {
         compress_streams: bool,
     ) -> Result<fast_write::OverlayDoc<'a>> {
         let (mut doc, fields) = self.structure_projection_overlay(state)?;
-        let structure_empty = state["__structure"]
-            .as_array()
-            .is_none_or(|a| a.is_empty());
+        let structure_empty = state["__structure"].as_array().is_none_or(|a| a.is_empty());
         if let Some(order) = state["__order"].as_array() {
             let order_unchanged = structure_empty
                 && order.len() == self.order.len()
-                && order
-                    .iter()
-                    .zip(&self.order)
-                    .all(|(val, orig)| match orig {
-                        CalculationEntry::Field(name) => val.as_str() == Some(name.as_str()),
-                        CalculationEntry::Preserved { reference } => {
-                            val.get("reference")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| {
-                                    a.len() == 2
-                                        && a[0].as_u64() == Some(u64::from(reference.0))
-                                        && a[1].as_u64() == Some(u64::from(reference.1))
-                                })
-                        }
-                    });
+                && order.iter().zip(&self.order).all(|(val, orig)| match orig {
+                    CalculationEntry::Field(name) => val.as_str() == Some(name.as_str()),
+                    CalculationEntry::Preserved { reference } => val
+                        .get("reference")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| {
+                            a.len() == 2
+                                && a[0].as_u64() == Some(u64::from(reference.0))
+                                && a[1].as_u64() == Some(u64::from(reference.1))
+                        }),
+                });
             if !order_unchanged {
                 let mut ids = Vec::with_capacity(order.len());
                 for entry in order {
@@ -1619,9 +1617,7 @@ impl Pdf {
                 && s["multiline"]
                     .as_bool()
                     .is_some_and(|ml| ml != (f.flags & 4096 != 0));
-            let submit_changed = s["submitName"]
-                .as_str()
-                .is_some_and(|v| v != f.submit_name);
+            let submit_changed = s["submitName"].as_str().is_some_and(|v| v != f.submit_name);
             let user_changed = s["userName"].as_str().is_some_and(|v| v != f.user_name);
             let has_modified_actions = s["actions"].as_object().is_some_and(|a| !a.is_empty());
             let need_field_dict_mut = ds_changed
@@ -1731,8 +1727,7 @@ impl Pdf {
                 }
                 if f.kind == "Tx" {
                     if rich_mode_changed || multiline_changed {
-                        let mut flags =
-                            dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
+                        let mut flags = dict.get(b"Ff").and_then(Object::as_i64).unwrap_or(f.flags);
                         for (property, mask) in [("richText", 33554432), ("multiline", 4096)] {
                             if let Some(enabled) = s[property].as_bool() {
                                 flags = if enabled { flags | mask } else { flags & !mask };
@@ -1806,8 +1801,7 @@ impl Pdf {
                     .unwrap_or_else(|| w.rect.clone());
                 let rect_changed = rect != w.rect;
                 let flags_changed = flags != w.flags;
-                let widget_style_changed =
-                    widget_index == 0 && (da.is_some() || alignment_changed);
+                let widget_style_changed = widget_index == 0 && (da.is_some() || alignment_changed);
                 if rect_changed || flags_changed || widget_style_changed {
                     let wd = doc.get_dictionary_mut(w.id)?;
                     if rect_changed {
@@ -1949,15 +1943,17 @@ impl Pdf {
                     continue;
                 }
                 let embedded = embedded.get_or_insert_with(BTreeMap::new);
-                let ensure_embedded =
-                    |pdf: &Self, map: &mut BTreeMap<String, EmbeddedFont>, name: &str| -> Result<()> {
-                        if !map.contains_key(name) {
-                            if let Some(asset) = pdf.resolve_embedded_font(name)? {
-                                map.insert(name.to_owned(), asset);
-                            }
+                let ensure_embedded = |pdf: &Self,
+                                       map: &mut BTreeMap<String, EmbeddedFont>,
+                                       name: &str|
+                 -> Result<()> {
+                    if !map.contains_key(name) {
+                        if let Some(asset) = pdf.resolve_embedded_font(name)? {
+                            map.insert(name.to_owned(), asset);
                         }
-                        Ok(())
-                    };
+                    }
+                    Ok(())
+                };
                 let width = (rect[2] - rect[0]).abs() as f32;
                 let height = (rect[3] - rect[1]).abs() as f32;
                 let rich_fonts = appearance::rich_font_candidates(s);
@@ -2020,12 +2016,7 @@ impl Pdf {
                             }
                         };
                     if let Some(alias) = s["textFont"].as_str() {
-                        resolve_family(
-                            alias,
-                            &s["defaultStyle"],
-                            &mut installed_fonts,
-                            embedded,
-                        );
+                        resolve_family(alias, &s["defaultStyle"], &mut installed_fonts, embedded);
                     }
                     if let Some(spans) = s["richValue"].as_array() {
                         for span in spans {
@@ -2033,12 +2024,7 @@ impl Pdf {
                             let candidates = appearance::rich_font_candidates(&span_state);
                             if !candidates.iter().any(|name| embedded.contains_key(name)) {
                                 if let Some(alias) = candidates.first() {
-                                    resolve_family(
-                                        alias,
-                                        span,
-                                        &mut installed_fonts,
-                                        embedded,
-                                    );
+                                    resolve_family(alias, span, &mut installed_fonts, embedded);
                                 }
                             }
                         }
