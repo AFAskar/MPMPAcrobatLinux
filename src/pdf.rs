@@ -3952,14 +3952,18 @@ mod action_tests {
             8,
             "non-XRef indirect stream must conservatively trigger compaction"
         );
-        let dup_prev = b"xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1/Prev 0/Pr#65v 0>>\n";
+        let mut dup_prev = base_xref.to_vec();
+        let dup_off = dup_prev.len();
+        dup_prev.extend_from_slice(
+            b"xref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 1/Prev 0/Pr#65v 0>>\n",
+        );
         assert_eq!(
-            fast_write::count_incremental_revisions(dup_prev, 0, 8),
+            fast_write::count_incremental_revisions(&dup_prev, dup_off, 8),
             8,
             "duplicate `/Prev` keys must conservatively trigger compaction"
         );
 
-        // Compaction must preserve streams whose original `/Length` was an indirect object.
+        // Compaction must preserve compressed streams whose original `/Length` was an indirect object.
         for (label, xref_type) in [
             ("table", lopdf::xref::XrefType::CrossReferenceTable),
             ("stream", lopdf::xref::XrefType::CrossReferenceStream),
@@ -3967,10 +3971,13 @@ mod action_tests {
             let mut doc = Document::with_version("1.7");
             doc.binary_mark = vec![0xCD, 0xD0, 0xCD, 0xC2];
             doc.reference_table.cross_reference_type = xref_type;
-            let payload = b"q 0 0 0 rg 10 10 50 20 re f Q\n% ok".to_vec();
-            assert_eq!(payload.len(), 34);
+            let payload = b"q 0 0 0 rg 10 10 50 20 re f Q\n% ok".repeat(32);
             let mut stream = Stream::new(dictionary! {}, payload.clone());
             stream.compress().unwrap();
+            assert!(
+                stream.dict.has(b"Filter"),
+                "{label}: test stream must be compressed to exercise raw-copy guard"
+            );
             let len_obj = doc.add_object(Object::Integer(stream.content.len() as i64));
             stream.dict.set("Length", Object::Reference(len_obj));
             let content = doc.add_object(Object::Stream(stream));
