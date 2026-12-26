@@ -220,6 +220,7 @@ pub struct Runtime {
     engine: Engine,
     pub loaded: usize,
     documents: Rc<documents::Documents>,
+    current_path: Arc<Mutex<PathBuf>>,
     budget: Option<ExecutionBudget>,
 }
 // Reader's span metrics use one decimal with ties-to-even, applied to the
@@ -487,9 +488,12 @@ impl Runtime {
             control_errors: Arc::new(Mutex::new(Vec::new())),
         };
         let documents = documents::Documents::new(js.clone(), Arc::clone(pdf), services)?;
+        let current_path = Arc::new(Mutex::new(pdf.path.clone()));
         let loaded = {
             let _guard = ExecutionBudget::enter(budget.as_ref());
-            let init_res = js.with(|ctx| Self::initialize_document(ctx, pdf, &documents));
+            let init_res = js.with(|ctx| {
+                Self::initialize_document(ctx, pdf, &documents, Some(Arc::clone(&current_path)))
+            });
             if let Some(b) = &budget {
                 if b.take_timed_out() {
                     bail!(
@@ -505,6 +509,7 @@ impl Runtime {
             engine,
             loaded,
             documents,
+            current_path,
             budget,
         })
     }
@@ -515,6 +520,7 @@ impl Runtime {
         ctx: Ctx<'js>,
         pdf: &Arc<Pdf>,
         documents: &Rc<documents::Documents>,
+        current_path: Option<Arc<Mutex<PathBuf>>>,
     ) -> Result<usize> {
         documents.install(ctx.clone(), pdf)?;
         ctx.globals().set(
@@ -534,16 +540,18 @@ impl Runtime {
         let capabilities = services.capabilities;
         let print_output_dir = services.print_output_dir.clone();
         let attachment_output_dir = services.attachment_output_dir.clone();
-        let xfdf_base = pdf
-            .path
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_owned();
+        let xfdf_path = current_path.unwrap_or_else(|| Arc::new(Mutex::new(pdf.path.clone())));
         ctx.globals().set("__xfdfRead", Function::new(ctx.clone(), move |ctx: Ctx, path: String| -> rquickjs::Result<String> {
             (|| -> Result<String> {
                 if !capabilities.allow_host_fs {
                     bail!("Host XFDF file access is disabled in server mode");
                 }
+                let xfdf_base = xfdf_path
+                    .lock()
+                    .unwrap()
+                    .parent()
+                    .unwrap_or(std::path::Path::new("."))
+                    .to_owned();
                 let selected = if path.is_empty() {
                     if !interactive || !capabilities.allow_native_dialogs { bail!("XFDF file picker requires interactive desktop mode or an explicit local path") }
                     let Some(chosen) = crate::platform::open_file_dialog(
@@ -1062,23 +1070,53 @@ impl Runtime {
         Ok(())
     }
     pub fn user_edit(&self, n: &str, v: &Value) -> Result<()> {
-        self.eval(&format!(
-            "__host.userEdit({},{})",
-            serde_json::to_string(n)?,
-            v
-        ))?;
+        self.user_edit_widget(n, v, None)
+    }
+    pub fn user_edit_widget(&self, n: &str, v: &Value, widget_index: Option<usize>) -> Result<()> {
+        let script = match widget_index {
+            Some(idx) => format!("__host.userEdit({},{},{idx})", serde_json::to_string(n)?, v),
+            None => format!("__host.userEdit({},{})", serde_json::to_string(n)?, v),
+        };
+        self.eval(&script)?;
         Ok(())
     }
     pub fn select_choice(&self, n: &str, v: &Value) -> Result<()> {
-        self.eval(&format!(
-            "__host.selectChoice({},{})",
-            serde_json::to_string(n)?,
-            v
-        ))?;
+        self.select_choice_widget(n, v, None)
+    }
+    pub fn select_choice_widget(
+        &self,
+        n: &str,
+        v: &Value,
+        widget_index: Option<usize>,
+    ) -> Result<()> {
+        let script = match widget_index {
+            Some(idx) => format!(
+                "__host.selectChoice({},{},{idx})",
+                serde_json::to_string(n)?,
+                v
+            ),
+            None => format!("__host.selectChoice({},{})", serde_json::to_string(n)?, v),
+        };
+        self.eval(&script)?;
         Ok(())
     }
     pub fn advance(&self, ms: u64) -> Result<()> {
         self.eval(&format!("__host.advance({ms})"))?;
+        Ok(())
+    }
+    pub fn set_document_path(&self, path: &std::path::Path) -> Result<()> {
+        *self.current_path.lock().unwrap() = path.to_path_buf();
+        self.documents.set_root_path(path);
+        let path_str = path.to_string_lossy();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| path_str.clone());
+        self.eval(&format!(
+            "globalThis.path={};globalThis.documentFileName={};",
+            serde_json::to_string(path_str.as_ref())?,
+            serde_json::to_string(file_name.as_ref())?
+        ))?;
         Ok(())
     }
 }

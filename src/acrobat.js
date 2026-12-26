@@ -101,7 +101,7 @@ var __host = (function () {
     const xKind=x.kind,xFlags=x.flags,xTextFont=x.text_font||'Helvetica',xCaption=x.caption||'',xIconKey=x.icon_key;
     const f={name:n,value:x.value,defaultValue:x.default_value,userName:x.user_name,submitName:x.submit_name,_exportFlags:xFlags,
       type:({Tx:'text',Ch:xFlags&131072?'combobox':'listbox',Btn:xFlags&65536?'button':xFlags&32768?'radiobutton':'checkbox'})[xKind],
-      readonly:!!(xFlags&1),display:x.display,textSize:x.text_size,textFont:xTextFont,multiline:!!(xFlags&4096),
+      readonly:!!(xFlags&1),display:x.display,textSize:x.text_size,textFont:xTextFont,multiline:!!(xFlags&4096),password:!!(xFlags&8192),
       richText:xKind==='Tx'&&!!(xFlags&33554432),richValue:x.rich_value||[],textColor:copyData(x.text_color)||['G',0],fillColor:copyData(x.fill_color)||['T'],strokeColor:copyData(x.stroke_color)||['T'],
       alignment:['left','center','right'][x.alignment||0],lineWidth:x.line_width===undefined?1:x.line_width,borderStyle:x.border_style||'solid',buttonPosition:0,buttonAlignX:50,buttonAlignY:50,
       calcOrderIndex:data.order.indexOf(n),items:x.items,exportValues:x.export_values||['Yes'],currentValueIndices:-1,
@@ -156,7 +156,8 @@ var __host = (function () {
       const nested=assigning.has(n),crossCalculation=calculating&&globalThis.event&&event.type==='Field'&&event.target!==f;
       if(nested&&!crossCalculation){const nextRich=f.richText?normalizeRich(f,[{text:String(v)}]):null;const changed=raw!==v||!!(nextRich&&JSON.stringify(nextRich)!==JSON.stringify(f._richRaw));if(changed){formatDirty.add(n);revision++;raw=v;if(nextRich)f._richRaw=nextRich;f._formatted=undefined;f._formattedRichValue=undefined;}return}
       assigning.add(n);
-      try {const original=v,text=String(v),input=settingRich?copyData(richInput):null;let k=eventRun(f,'K',text,undefined,f.richText?(importInput?(importInput.spans!==null?copyData(importInput.spans):(text?richChanges(text):null)):(settingRich?copyData(f._richRaw):(text?richChanges(text):null))):null);if(!k.rc){reformat(f);return;}let e=eventRun(f,'V',k.value,undefined,k._richData);if(e.rc){let committed=(f.type==='text'&&!f.richText&&f._actions.V&&!e._valueWritten)||String(e.value)===text?original:e.value;let spans;if(f.richText){if(e._valueWritten||k._valueWritten){spans=normalizeRich(f,[{text:String(e.value)}]);}else if(e._richWritten){spans=normalizeRich(f,e._richData);committed=textValue(f,richText(spans));}else if(importInput&&importInput.spans!==null){spans=copyData(importInput.spans);committed=textValue(f,richImportText(spans));}else {spans=normalizeRich(f,settingRich?input:[{text:String(e.value)}]);if(settingRich)committed=textValue(f,richText(spans));}}if(String(raw)!==String(committed))formatDirty.add(n);if(raw!==committed||spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))revision++;if(spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))gap('Field.richValue appearance/persistence');raw=committed;if(spans)f._richRaw=spans;f._formatted=undefined;f._formattedRichValue=undefined;if(globalThis.event&&event.target===f&&event.name==='Calculate')event.value=committed;if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch)calculateNow();reformat(f,crossCalculation);}else if(formatDirty.has(n)){reformat(f,crossCalculation);}} finally{if(!nested)assigning.delete(n)}
+      let rejected=false;
+      try {const original=v,text=String(v),input=settingRich?copyData(richInput):null;let k=eventRun(f,'K',text,undefined,f.richText?(importInput?(importInput.spans!==null?copyData(importInput.spans):(text?richChanges(text):null)):(settingRich?copyData(f._richRaw):(text?richChanges(text):null))):null);if(!k.rc){rejected=true;reformat(f);return;}let e=eventRun(f,'V',k.value,undefined,k._richData);if(e.rc){let committed=(f.type==='text'&&!f.richText&&f._actions.V&&!e._valueWritten)||String(e.value)===text?original:e.value;let spans;if(f.richText){if(e._valueWritten||k._valueWritten){spans=normalizeRich(f,[{text:String(e.value)}]);}else if(e._richWritten){spans=normalizeRich(f,e._richData);committed=textValue(f,richText(spans));}else if(importInput&&importInput.spans!==null){spans=copyData(importInput.spans);committed=textValue(f,richImportText(spans));}else {spans=normalizeRich(f,settingRich?input:[{text:String(e.value)}]);if(settingRich)committed=textValue(f,richText(spans));}}if(String(raw)!==String(committed))formatDirty.add(n);if(raw!==committed||spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))revision++;if(spans&&JSON.stringify(spans)!==JSON.stringify(f._richRaw))gap('Field.richValue appearance/persistence');raw=committed;if(spans)f._richRaw=spans;f._formatted=undefined;f._formattedRichValue=undefined;if(globalThis.event&&event.target===f&&event.name==='Calculate')event.value=committed;if(globalThis.calculate&&globalThis.app&&app.calculate&&!calculating&&!importBatch)calculateNow();reformat(f,crossCalculation);}else {rejected=true;if(formatDirty.has(n))reformat(f,crossCalculation);}} finally{if(!nested){f._lastRejected=rejected;assigning.delete(n);}}
     }});
     Object.defineProperty(f,'_importValue',{value(value,spans){const previous=importInput;importInput={spans};try{f.value=value}finally{importInput=previous}}});
     Object.defineProperty(f,'valueAsString',{get(){return String(raw)}});
@@ -281,8 +282,10 @@ var __host = (function () {
   function edit(n,v) {
     let f=fields[n];if(!f)throw Error('Unknown field '+n);if(f.readonly)throw Error('Read-only field '+n);
     data.focus=n;
+    f._lastRejected=false;
     f.value=v;
-    globalThis.dirty=true;return true;
+    if(!f._lastRejected)globalThis.dirty=true;
+    return !f._lastRejected;
   }
   function focusField(n,index){
     const f=n===null?null:fields[n];if(n!==null&&!f)throw Error('Unknown field '+n);
@@ -296,23 +299,24 @@ var __host = (function () {
   }
   // Applying the desktop editor completes a user edit, including leaving the
   // field. Programmatic edit/value assignment remains a separate operation.
-  function userEdit(n,v){
-    const index=data.focus===n?(data.focusWidget||0):undefined;
-    focusField(n,index);edit(n,v);focusField(null);
+  function userEdit(n,v,widgetIndex){
+    const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
+    focusField(n,index);
+    if(!edit(n,v))throw Error('Edit rejected by validation for '+n);
+    focusField(null);
     if(globalThis.calculate&&app.calculate)calculateNow();return true;
   }
   // Interactive popup selection on combobox/listbox fields fires a non-commit
   // Keystroke carrying change/changeEx before committing the selected export value.
-  function selectChoice(n,v){
+  function selectChoice(n,v,widgetIndex){
     const f=fields[n];if(!f)throw Error('Unknown field '+n);if(f.readonly)throw Error('Read-only field '+n);
     const match=choiceItemMatch(f,v);
     if(!match)throw Error('Choice item not offered by '+n+': '+v);
-    const index=data.focus===n?(data.focusWidget||0):undefined;
+    const index=widgetIndex!==undefined?widgetIndex:(data.focus===n?(data.focusWidget||0):undefined);
     focusField(n,index);
     const k=eventRun(f,'K',f.valueAsString,{willCommit:false,change:match.change,changeEx:match.changeEx});
-    if(!k.rc){focusField(null);return false;}
-    f.value=match.changeEx;
-    globalThis.dirty=true;
+    if(!k.rc){focusField(null);throw Error('Choice selection rejected for '+n);}
+    if(!edit(n,match.changeEx)){focusField(null);throw Error('Choice selection rejected by validation for '+n);}
     focusField(null);
     if(globalThis.calculate&&app.calculate)calculateNow();
     return true;

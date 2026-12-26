@@ -119,6 +119,11 @@ impl Documents {
                 },
             )?,
         )?;
+        let is_root = self
+            .open
+            .borrow()
+            .first()
+            .is_some_and(|doc| doc.root && doc.path == path);
         let weak = Rc::downgrade(self);
         let close_path = path.clone();
         ctx.globals().set(
@@ -129,7 +134,7 @@ impl Documents {
                     let docs = weak
                         .upgrade()
                         .ok_or_else(|| Exception::throw_message(&ctx, "Document session ended"))?;
-                    docs.close_document(&ctx, &close_path, discard)
+                    docs.close_document(&ctx, &close_path, is_root, discard)
                         .map_err(|error| Exception::throw_message(&ctx, &format!("{error:#}")))
                 },
             )?,
@@ -143,7 +148,7 @@ impl Documents {
                     let docs = weak
                         .upgrade()
                         .ok_or_else(|| Exception::throw_message(&ctx, "Document session ended"))?;
-                    docs.front_document(&path)
+                    docs.front_document(&path, is_root)
                         .map_err(|error| Exception::throw_message(&ctx, &format!("{error:#}")))
                 },
             )?,
@@ -175,6 +180,12 @@ impl Documents {
             .iter()
             .map(|doc| Ok(document_context::enter(ctx, &doc.context)?.globals()))
             .collect()
+    }
+
+    pub(super) fn set_root_path(&self, path: &Path) {
+        if let Some(root) = self.open.borrow_mut().first_mut() {
+            root.path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        }
     }
 
     fn resolve<'js>(
@@ -241,7 +252,7 @@ impl Documents {
         });
         let source_ctx = document_context::enter(ctx, &context)?;
         let result = (|| -> Result<()> {
-            Runtime::initialize_document(source_ctx.clone(), &pdf, self)?;
+            Runtime::initialize_document(source_ctx.clone(), &pdf, self, None)?;
             Runtime::eval_in(&source_ctx, "__host.ready()")?;
             Ok(())
         })();
@@ -258,12 +269,18 @@ impl Documents {
         Ok(source_ctx.globals())
     }
 
-    fn close_document(&self, ctx: &Ctx<'_>, path: &Path, discard: bool) -> Result<bool> {
+    fn close_document(
+        &self,
+        ctx: &Ctx<'_>,
+        path: &Path,
+        is_root: bool,
+        discard: bool,
+    ) -> Result<bool> {
         let document = self
             .open
             .borrow()
             .iter()
-            .find(|doc| doc.path == path)
+            .find(|doc| if is_root { doc.root } else { doc.path == path })
             .cloned()
             .context("Document is already closed")?;
         if document.root {
@@ -283,12 +300,12 @@ impl Documents {
         Ok(true)
     }
 
-    fn front_document(&self, path: &Path) -> Result<bool> {
+    fn front_document(&self, path: &Path, is_root: bool) -> Result<bool> {
         let document = self
             .open
             .borrow()
             .iter()
-            .find(|doc| doc.path == path)
+            .find(|doc| if is_root { doc.root } else { doc.path == path })
             .cloned()
             .context("Document is closed")?;
         if !document.root {
@@ -296,7 +313,7 @@ impl Documents {
         }
         self.events
             .borrow_mut()
-            .push(json!({"operation":"front","path":path}));
+            .push(json!({"operation":"front","path":document.path}));
         Ok(true)
     }
 }
