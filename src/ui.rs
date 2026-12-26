@@ -642,6 +642,10 @@ fn save_path_input_row(
 const MAX_RECENT_FILES: usize = 10;
 
 fn recent_files_path() -> Option<PathBuf> {
+    // Unit tests use explicit stores for persistence, never the user's profile.
+    if cfg!(test) {
+        return None;
+    }
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
     #[cfg(not(target_os = "windows"))]
@@ -8430,35 +8434,33 @@ mod dialog_tests {
         );
     }
 
+    fn text_rects(output: &egui::FullOutput, label: &str) -> Vec<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pdfium_available() -> bool {
+        crate::render::resolve_pdfium_path().is_file()
+            || std::env::var("MPMB_PDFIUM").is_ok_and(|path| !path.trim().is_empty())
+    }
+
     #[test]
     fn toolbar_identity_follows_save_as() {
-        if !crate::render::resolve_pdfium_path().is_file()
-            && std::env::var_os("MPMB_PDFIUM").is_none()
-        {
+        if !pdfium_available() {
             return;
         }
-        // Save As writes recent files. Isolate that history without changing other tests' environment.
-        let Some(dir) = std::env::var_os("MPMB_TEST_TOOLBAR_DIR") else {
-            let dir = std::env::temp_dir().join(format!("mpmb-toolbar-{}", now_millis()));
-            std::fs::create_dir(&dir).unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
-                .env("MPMB_TEST_TOOLBAR_DIR", &dir)
-                .env("XDG_STATE_HOME", &dir)
-                .env("LOCALAPPDATA", &dir)
-                .status()
-                .unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
-            assert!(status.success());
-            return;
-        };
-        let pdf = single_field_pdf("PC Name", "Initial");
-        let source = PathBuf::from(dir).join("Original.pdf");
-        pdf.doc
-            .clone()
-            .save_to(&mut std::fs::File::create_new(&source).unwrap())
+        let dir = std::env::temp_dir().join(format!("mpmb-toolbar-{}", now_millis()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.canonicalize().unwrap().join("Original.pdf");
+        single_field_document("PC Name", "Initial")
+            .save(&source)
             .unwrap();
-        let source = source.canonicalize().unwrap();
         let pdf = Arc::new(Pdf::open(&source).unwrap());
         let mut reader = build_reader(pdf, ThemeMode::Dark, None).unwrap();
         let ctx = egui::Context::default();
@@ -8473,19 +8475,12 @@ mod dialog_tests {
             // Hover the painted label and allow the tooltip a sizing frame.
             for _ in 0..4 {
                 let out = ctx.run(input.clone(), |ctx| reader.draw_toolbar(ctx, &palette, 1));
-                let text_at = |expected: &str| {
-                    out.shapes.iter().find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text() == expected => {
-                            Some(t.visual_bounding_rect().center())
-                        }
-                        _ => None,
-                    })
-                };
-                let label = text_at(name).expect("missing toolbar filename");
-                if text_at(&path.to_string_lossy()).is_some() {
+                let rects = text_rects(&out, name);
+                assert_eq!(rects.len(), 1, "expected one toolbar label for {name}");
+                if !text_rects(&out, &path.to_string_lossy()).is_empty() {
                     return;
                 }
-                input.events = vec![egui::Event::PointerMoved(label)];
+                input.events = vec![egui::Event::PointerMoved(rects[0].center())];
             }
             panic!("missing tooltip for {}", path.display());
         };
@@ -8501,16 +8496,12 @@ mod dialog_tests {
         }
         assert!(copy.is_file(), "{:?}", reader.save_error);
         check(&mut reader, &copy);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn deferred_close_after_failed_action_protects_only_completed_edits() {
-        if !crate::render::resolve_pdfium_path().is_file()
-            && std::env::var("MPMB_PDFIUM")
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-        {
+        if !pdfium_available() {
             return;
         }
         let pdf = single_field_pdf("PC Name", "Initial");
@@ -8772,7 +8763,7 @@ mod dialog_tests {
         single_field_pdf("Class and Levels", "Fighter 1")
     }
 
-    fn single_field_pdf(name: &str, value: &str) -> Arc<Pdf> {
+    fn single_field_document(name: &str, value: &str) -> lopdf::Document {
         let mut doc = lopdf::Document::new();
         let page = doc.add_object(lopdf::dictionary! {
             "Type" => "Page",
@@ -8803,7 +8794,11 @@ mod dialog_tests {
             "AcroForm" => form
         });
         doc.trailer.set("Root", root);
+        doc
+    }
 
+    fn single_field_pdf(name: &str, value: &str) -> Arc<Pdf> {
+        let mut doc = single_field_document(name, value);
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         Arc::new(Pdf::open_bytes("Cargo.toml".into(), &bytes).unwrap())
@@ -9082,16 +9077,7 @@ mod dialog_tests {
                         });
                 },
             );
-            let apply_rects: Vec<egui::Rect> = output
-                .shapes
-                .into_iter()
-                .filter_map(|c| match c.shape {
-                    egui::Shape::Text(t) if t.galley.text() == "Apply" => {
-                        Some(t.visual_bounding_rect())
-                    }
-                    _ => None,
-                })
-                .collect();
+            let apply_rects = text_rects(&output, "Apply");
             assert_eq!(apply_rects.len(), 1, "Apply must appear once ({w}x{h})");
             let rect = apply_rects[0];
             assert!(
