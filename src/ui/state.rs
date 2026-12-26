@@ -260,6 +260,8 @@ pub struct ProjectionCache {
     projected: Option<(u64, Arc<Vec<u8>>)>,
     page_widgets: Option<(i32, u64, Arc<[Value]>)>,
     metadata_revision: Option<u64>,
+    structure_revision: Option<u64>,
+    bookmarks_revision: Option<u64>,
     pub page_count: i32,
     pub field_catalog: Vec<FieldCatalogEntry>,
     pub summary: CharacterSummary,
@@ -274,45 +276,96 @@ impl ProjectionCache {
             return;
         }
         self.metadata_revision = Some(revision);
-        self.page_count = rt
-            .eval("numPages")
-            .ok()
-            .and_then(|v| v.as_u64())
+        let revs = rt
+            .eval("[numPages, __host.structureRevision, __host.bookmarksRevision]")
+            .unwrap_or(Value::Null);
+        self.page_count = revs[0]
+            .as_u64()
             .unwrap_or(pdf.doc.get_pages().len() as u64)
             .max(1) as i32;
-        self.field_catalog = rt
-            .eval(
-                "__host.names.map(function(n){var f=__host.fields[n];return [n,f?f.type:'text',!!(f&&f.readonly)];})",
-            )
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter_map(|row| {
-                        let arr = row.as_array()?;
-                        Some(FieldCatalogEntry {
-                            name: arr.first()?.as_str()?.to_owned(),
-                            kind: arr.get(1)?.as_str().unwrap_or("text").to_owned(),
-                            readonly: arr.get(2).and_then(Value::as_bool).unwrap_or(false),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                pdf.fields
+        let struct_rev = revs[1].as_u64();
+        let bkm_rev = revs[2].as_u64();
+
+        if self.structure_revision != struct_rev || self.field_catalog.is_empty() {
+            self.structure_revision = struct_rev;
+            if struct_rev == Some(0) {
+                self.field_catalog = pdf
+                    .fields
                     .values()
-                    .map(|f| FieldCatalogEntry {
-                        name: f.name.clone(),
-                        kind: f.kind.clone(),
-                        readonly: f.flags & 1 != 0,
+                    .map(|f| {
+                        let kind = match f.kind.as_str() {
+                            "Tx" => "text",
+                            "Ch" => {
+                                if f.flags & 131072 != 0 {
+                                    "combobox"
+                                } else {
+                                    "listbox"
+                                }
+                            }
+                            "Btn" => {
+                                if f.flags & 65536 != 0 {
+                                    "button"
+                                } else if f.flags & 32768 != 0 {
+                                    "radiobutton"
+                                } else {
+                                    "checkbox"
+                                }
+                            }
+                            other => other,
+                        };
+                        FieldCatalogEntry {
+                            name: f.name.clone(),
+                            kind: kind.to_owned(),
+                            readonly: f.flags & 1 != 0,
+                        }
                     })
-                    .collect()
-            });
+                    .collect();
+            } else {
+                self.field_catalog = rt
+                    .eval(
+                        "__host.names.map(function(n){var f=__host.fields[n];return [n,f?f.type:'text',!!(f&&f.readonly)];})",
+                    )
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .filter_map(|row| {
+                                let arr = row.as_array()?;
+                                Some(FieldCatalogEntry {
+                                    name: arr.first()?.as_str()?.to_owned(),
+                                    kind: arr.get(1)?.as_str().unwrap_or("text").to_owned(),
+                                    readonly: arr
+                                        .get(2)
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        pdf.fields
+                            .values()
+                            .map(|f| FieldCatalogEntry {
+                                name: f.name.clone(),
+                                kind: f.kind.clone(),
+                                readonly: f.flags & 1 != 0,
+                            })
+                            .collect()
+                    });
+            }
+        }
         self.summary = CharacterSummary::fetch(rt);
-        self.bookmarks = rt
-            .eval("JSON.parse(JSON.stringify(bookmarkRoot))")
-            .unwrap_or(Value::Null);
+        if self.bookmarks_revision != bkm_rev || self.bookmarks.is_null() {
+            self.bookmarks_revision = bkm_rev;
+            if bkm_rev == Some(0) {
+                self.bookmarks = pdf.bookmarks.clone();
+            } else {
+                self.bookmarks = rt
+                    .eval("JSON.parse(JSON.stringify(bookmarkRoot))")
+                    .unwrap_or(Value::Null);
+            }
+        }
         self.diagnostics = rt.diagnostics().unwrap_or(Value::Null);
     }
 
