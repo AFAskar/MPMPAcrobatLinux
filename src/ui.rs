@@ -994,6 +994,33 @@ fn browse_save_path(current: &str) -> Option<String> {
         Some(trimmed)
     }
 }
+fn consume_multiline_commit_enter(ui: &mut egui::Ui, edit_id: egui::Id) -> bool {
+    if !ui.ctx().memory(|m| m.has_focus(edit_id)) {
+        return false;
+    }
+    ui.input_mut(|i| {
+        let mut committed = false;
+        i.events.retain(|ev| {
+            if let egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                if modifiers.matches_exact(egui::Modifiers::NONE)
+                    || modifiers.matches_logically(egui::Modifiers::COMMAND)
+                {
+                    committed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        committed
+    })
+}
+
 fn pdf_text_to_editor_text(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_owned();
@@ -4633,6 +4660,15 @@ impl Reader {
                             .max_height(inner_rect.height())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if reveal {
+                                    ui.memory_mut(|m| m.request_focus(field_edit_id));
+                                }
+                                // Consume plain Enter / Ctrl+Enter before TextEdit::multiline
+                                // runs so Enter commits & closes without inserting a newline,
+                                // while Shift+Enter falls through to insert a line break.
+                                let commit_enter = !modal_open
+                                    && !busy
+                                    && consume_multiline_commit_enter(ui, field_edit_id);
                                 let response = ui.add(
                                     egui::TextEdit::multiline(&mut self.editor.value)
                                         .id(field_edit_id)
@@ -4643,16 +4679,8 @@ impl Reader {
                                         .desired_width(inner_rect.width())
                                         .min_size(inner_rect.size()),
                                 );
-                                if reveal {
-                                    response.request_focus();
-                                }
                                 self.editor.dirty |= response.changed();
-                                if !modal_open
-                                    && response.has_focus()
-                                    && ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                                    })
-                                {
+                                if commit_enter {
                                     action = Some(InPlaceAction::CommitText { close: true });
                                 }
                             });
@@ -9608,6 +9636,91 @@ mod dialog_tests {
             assert_eq!(dialog.values["ExcL"]["Book B"], json!(expected_b));
             assert_eq!(dialog.values["ExcL"]["Book C"], json!(expected_c));
         }
+    }
+
+    #[test]
+    fn multiline_enter_commits_and_shift_enter_inserts_newline() {
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("test-multiline-enter");
+        let mut text = "Line 1".to_owned();
+
+        // Frame 1: focus the multiline TextEdit.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add(egui::TextEdit::multiline(&mut text).id(edit_id));
+                resp.request_focus();
+            });
+        });
+
+        // Frame 2: Shift+Enter (even when Shift is released before frame end, so
+        // RawInput.modifiers is NONE while the Enter event carries SHIFT) inserts a
+        // newline and does NOT commit.
+        let mut committed = false;
+        let mut shift_enter = egui::RawInput::default();
+        shift_enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let _ = ctx.run(shift_enter, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                committed = consume_multiline_commit_enter(ui, edit_id);
+                ui.add(egui::TextEdit::multiline(&mut text).id(edit_id));
+            });
+        });
+        assert!(!committed, "Shift+Enter must not commit");
+        assert_eq!(text, "Line 1\n", "Shift+Enter must insert a newline");
+
+        // Frame 3: Type "Line 2" + plain Enter in same frame -> commits without trailing newline.
+        let mut plain_enter = egui::RawInput::default();
+        plain_enter.events.push(egui::Event::Text("Line 2".into()));
+        plain_enter.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(plain_enter, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                committed = consume_multiline_commit_enter(ui, edit_id);
+                ui.add(egui::TextEdit::multiline(&mut text).id(edit_id));
+            });
+        });
+        assert!(committed, "Plain Enter must commit");
+        assert_eq!(
+            text, "Line 1\nLine 2",
+            "Plain Enter must preserve same-frame text without appending a newline"
+        );
+
+        // Reveal frame: requesting focus before consuming Enter preserves first-frame text + Enter.
+        let reveal_ctx = egui::Context::default();
+        let reveal_id = egui::Id::new("test-multiline-reveal");
+        let mut reveal_text = String::new();
+        let mut reveal_committed = false;
+        let mut first_frame = egui::RawInput::default();
+        first_frame.events.push(egui::Event::Text("Fast".into()));
+        first_frame.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = reveal_ctx.run(first_frame, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.memory_mut(|m| m.request_focus(reveal_id));
+                reveal_committed = consume_multiline_commit_enter(ui, reveal_id);
+                ui.add(egui::TextEdit::multiline(&mut reveal_text).id(reveal_id));
+            });
+        });
+        assert!(reveal_committed, "Reveal-frame Enter must commit");
+        assert_eq!(
+            reveal_text, "Fast",
+            "Reveal-frame text before Enter must be preserved"
+        );
     }
 
     #[test]
