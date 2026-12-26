@@ -1,15 +1,16 @@
 //! Default appearance data. /DA, /DS, canonical values and rich spans are distinct.
-use super::{resolved, text};
+use super::fast_write::PdfStore;
+use super::{resolved_in, text_in};
 use anyhow::{bail, Context, Result};
-use lopdf::{dictionary, Document, ObjectId};
+use lopdf::{dictionary, ObjectId};
 use serde_json::{json, Value};
 
 /// Explicitly borderless widgets use the whole width for plain text in Reader.
 /// Other border layouts retain the existing inset until separately qualified.
-pub fn plain_text_inset(doc: &Document, widget: ObjectId) -> Result<f32> {
+pub(crate) fn plain_text_inset<D: PdfStore>(doc: &D, widget: ObjectId) -> Result<f32> {
     let widget = doc.get_dictionary(widget)?;
     let width = if let Ok(bs) = widget.get(b"BS") {
-        resolved(doc, bs)?
+        resolved_in(doc, bs)?
             .as_dict()?
             .get(b"W")
             .ok()
@@ -18,7 +19,7 @@ pub fn plain_text_inset(doc: &Document, widget: ObjectId) -> Result<f32> {
         widget
             .get(b"Border")
             .ok()
-            .and_then(|border| resolved(doc, border).ok())
+            .and_then(|border| resolved_in(doc, border).ok())
             .and_then(|border| border.as_array().ok())
             .and_then(|border| border.get(2))
             .and_then(|width| width.as_float().ok())
@@ -73,21 +74,21 @@ pub fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-pub fn appearance(doc: &Document, font: &str, size: f64, color: &Value) -> Result<String> {
+pub(crate) fn appearance<D: PdfStore>(doc: &D, font: &str, size: f64, color: &Value) -> Result<String> {
     if !size.is_finite() || size < 0. {
         bail!("Invalid persisted field font size")
     }
-    let form = resolved(doc, doc.catalog()?.get(b"AcroForm")?)?.as_dict()?;
-    let resources = resolved(doc, form.get(b"DR")?)?.as_dict()?;
-    let fonts = resolved(doc, resources.get(b"Font")?)?.as_dict()?;
+    let form = resolved_in(doc, doc.catalog()?.get(b"AcroForm")?)?.as_dict()?;
+    let resources = resolved_in(doc, form.get(b"DR")?)?.as_dict()?;
+    let fonts = resolved_in(doc, resources.get(b"Font")?)?.as_dict()?;
     let key = if fonts.has(font.as_bytes()) {
         font.as_bytes().to_vec()
     } else {
         fonts
             .iter()
             .find_map(|(key, value)| {
-                let dictionary = resolved(doc, value).ok()?.as_dict().ok()?;
-                (text(doc, dictionary.get(b"BaseFont").ok()?) == font).then(|| key.clone())
+                let dictionary = resolved_in(doc, value).ok()?.as_dict().ok()?;
+                (text_in(doc, dictionary.get(b"BaseFont").ok()?) == font).then(|| key.clone())
             })
             .with_context(|| {
                 format!("Persisted field font absent from AcroForm resources: {font}")
@@ -109,8 +110,8 @@ pub fn appearance(doc: &Document, font: &str, size: f64, color: &Value) -> Resul
 /// Pushbuttons (including icon-only buttons) may lack an existing AcroForm font
 /// resource matching their default font name. Resolve an existing widget/form
 /// font or register a standard Helvetica resource before emitting /DA.
-pub fn button_appearance(
-    doc: &mut Document,
+pub(crate) fn button_appearance<D: PdfStore>(
+    doc: &mut D,
     widget: Option<ObjectId>,
     font: &str,
     size: f64,
@@ -207,7 +208,7 @@ fn color_operator(value: &Value) -> Result<String> {
     Ok(format!("{} {operator}", operands.join(" ")))
 }
 
-pub fn widget_font(doc: &Document, widget: ObjectId) -> Result<Option<String>> {
+pub(crate) fn widget_font<D: PdfStore>(doc: &D, widget: ObjectId) -> Result<Option<String>> {
     let mut next = Some(widget);
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = next {
@@ -216,7 +217,7 @@ pub fn widget_font(doc: &Document, widget: ObjectId) -> Result<Option<String>> {
         }
         let dictionary = doc.get_dictionary(id)?;
         if let Ok(da) = dictionary.get(b"DA") {
-            let da = text(doc, da);
+            let da = text_in(doc, da);
             let content = lopdf::content::Content::decode(da.as_bytes())?;
             let font = content
                 .operations
@@ -240,6 +241,7 @@ pub fn widget_font(doc: &Document, widget: ObjectId) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::Document;
     #[test]
     fn border_style_precedes_legacy_border_and_defaults_remain_distinct() {
         let mut doc = Document::with_version("1.7");
