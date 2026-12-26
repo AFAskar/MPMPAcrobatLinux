@@ -423,7 +423,7 @@ impl Renderer {
                         *px |= alpha_mask;
                     }
                 } else {
-                    for px in rgba.chunks_exact_mut(4) {
+                    for px in rgba.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }
@@ -639,7 +639,12 @@ mod tests {
                 render_bm(bm, p, 0, 0, w_fast as i32, h_fast as i32, 0, 1);
                 let src = std::slice::from_raw_parts(bm_buf(bm), w_fast * h_fast * 4);
                 let mut out = vec![0u8; src.len()];
-                for (dpx, spx) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                for (dpx, spx) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
                     dpx[0] = spx[2];
                     dpx[1] = spx[1];
                     dpx[2] = spx[0];
@@ -655,8 +660,10 @@ mod tests {
             let mut diffs = 0usize;
             let mut first_diff = None;
             for (idx, (a, b)) in rgba_fast
-                .chunks_exact(4)
-                .zip(rgba_ref.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba_ref.as_chunks::<4>().0)
                 .enumerate()
             {
                 if a != b {

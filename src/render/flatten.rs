@@ -361,17 +361,13 @@ fn read_be_uint(bytes: &[u8]) -> u64 {
 impl<'a> MiniPdf<'a> {
     fn open(raw: &'a [u8]) -> Option<Self> {
         // Detect last startxref (try both XrefType variants).
-        let (orig_startxref, xref_type) = if let Some(off) =
+        let (orig_startxref, xref_type) =
             fast_write::find_last_startxref(raw, XrefType::CrossReferenceTable)
-        {
-            (off, XrefType::CrossReferenceTable)
-        } else if let Some(off) =
-            fast_write::find_last_startxref(raw, XrefType::CrossReferenceStream)
-        {
-            (off, XrefType::CrossReferenceStream)
-        } else {
-            return None;
-        };
+                .map(|off| (off, XrefType::CrossReferenceTable))
+                .or_else(|| {
+                    fast_write::find_last_startxref(raw, XrefType::CrossReferenceStream)
+                        .map(|off| (off, XrefType::CrossReferenceStream))
+                })?;
 
         let mut xref: Vec<Option<XrefEntry>> = Vec::new();
         let mut trailer: Option<Dictionary> = None;
@@ -500,7 +496,7 @@ impl<'a> MiniPdf<'a> {
                             return None;
                         }
                         let mut pairs = Vec::with_capacity(idx_arr.len() / 2);
-                        for pair in idx_arr.chunks_exact(2) {
+                        for pair in idx_arr.as_chunks::<2>().0 {
                             let s_id = u32::try_from(pair[0].as_i64().ok()?).ok()?;
                             let cnt = u32::try_from(pair[1].as_i64().ok()?).ok()?;
                             pairs.push((s_id, cnt));
