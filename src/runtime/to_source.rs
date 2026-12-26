@@ -119,14 +119,6 @@ fn push_source_bytes<'js>(
     state.push_char(ctx, '"')
 }
 
-fn push_source_string<'js>(
-    ctx: &Ctx<'js>,
-    state: &mut SourceState<'_>,
-    s: &str,
-) -> rquickjs::Result<()> {
-    push_source_bytes(ctx, state, s.as_bytes())
-}
-
 #[inline]
 fn push_i64<'js>(ctx: &Ctx<'js>, state: &mut SourceState<'_>, n: i64) -> rquickjs::Result<()> {
     if n == 0 {
@@ -412,15 +404,32 @@ unsafe fn write_raw_value<'js>(
                             .ok()
                             .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
                             .unwrap_or_else(|| "Error".to_owned());
-                        let msg: String = obj
-                            .get::<_, Value<'js>>("message")
-                            .ok()
-                            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
-                            .unwrap_or_default();
                         state.push_str(ctx, "(new ")?;
                         state.push_str(ctx, &name)?;
                         state.push_char(ctx, '(')?;
-                        push_source_string(ctx, state, &msg)?;
+                        let msg_raw = qjs::JS_GetPropertyStr(raw_ctx, raw, c"message".as_ptr());
+                        if qjs::JS_IsException(msg_raw) {
+                            let exc = qjs::JS_GetException(raw_ctx);
+                            qjs::JS_FreeValue(raw_ctx, exc);
+                            push_source_bytes(ctx, state, b"")?;
+                        } else if qjs::JS_IsString(msg_raw) {
+                            let mut mlen: qjs::size_t = 0;
+                            let mptr = qjs::JS_ToCStringLen2(raw_ctx, &mut mlen, msg_raw, false);
+                            let mres = if mptr.is_null() {
+                                Err(rquickjs::Error::Exception)
+                            } else {
+                                let mslice =
+                                    std::slice::from_raw_parts(mptr.cast::<u8>(), mlen as usize);
+                                let r = push_source_bytes(ctx, state, mslice);
+                                qjs::JS_FreeCString(raw_ctx, mptr);
+                                r
+                            };
+                            qjs::JS_FreeValue(raw_ctx, msg_raw);
+                            mres?;
+                        } else {
+                            qjs::JS_FreeValue(raw_ctx, msg_raw);
+                            push_source_bytes(ctx, state, b"")?;
+                        }
                         state.push_str(ctx, "))")?;
                         return Ok(());
                     }

@@ -1155,9 +1155,10 @@ pub(crate) fn flatten_page_widgets(raw: &[u8], page: i32) -> Option<(Vec<u8>, bo
         flattened_count += 1;
     }
 
-    if flattened_count == 0
-        || (!remaining_annots.is_empty() && flattened_count <= remaining_annots.len())
-    {
+    // Decline partial flattening when any annotation remains, because PDFium
+    // renders remaining annotations above `/Contents`, which would invert
+    // stacking order relative to widgets flattened into `/Contents`.
+    if flattened_count == 0 || !remaining_annots.is_empty() {
         return None;
     }
 
