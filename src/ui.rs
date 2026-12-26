@@ -4241,24 +4241,35 @@ impl Reader {
 
                 // KDE HIG: keep only the primary Save action in the top-right corner;
                 // Save As… lives in the hamburger menu (☰ -> File -> Save As…, Ctrl+Shift+S).
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = theme::units::SMALL_SPACING;
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if theme::accent_button(ui, p, "Save")
-                                .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
-                                .clicked()
-                            {
-                                self.pending_save_in_place = true;
-                            }
-                            if self.unsaved || self.editor.dirty {
-                                ui.add_space(theme::units::SMALL_SPACING);
-                                theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
-                            }
-                        });
-                    },
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = theme::units::SMALL_SPACING;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if theme::accent_button(ui, p, "Save")
+                            .on_hover_text("Save changes to the current PDF file (Ctrl+S)")
+                            .clicked()
+                        {
+                            self.pending_save_in_place = true;
+                        }
+                        if self.unsaved || self.editor.dirty {
+                            ui.add_space(theme::units::SMALL_SPACING);
+                            theme::status_pill(ui, "Unsaved", p.warn, p.warn_bg);
+                        }
+                    });
+                    ui.add_space(theme::units::SMALL_SPACING);
+                    ui.add(
+                        egui::Label::new(&self.doc_title)
+                            .truncate()
+                            .show_tooltip_when_elided(false),
+                    )
+                    .on_hover_ui(|ui| {
+                        let path = std::path::absolute(&self.current_path);
+                        ui.label(
+                            path.as_deref()
+                                .unwrap_or(&self.current_path)
+                                .to_string_lossy(),
+                        );
+                    });
+                });
             });
         });
         self.draw_menu_bar(ctx, p);
