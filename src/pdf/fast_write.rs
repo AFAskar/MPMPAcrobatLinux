@@ -880,6 +880,221 @@ pub(crate) fn find_last_startxref(raw: &[u8], xref_type: XrefType) -> Option<usi
     }
 }
 
+/// Skip PDF whitespace and `%...` line comments starting at `i`.
+fn skip_ws_and_comments(raw: &[u8], mut i: usize) -> usize {
+    while i < raw.len() {
+        while i < raw.len() && is_pdf_ws(raw[i]) {
+            i += 1;
+        }
+        if i < raw.len() && raw[i] == b'%' {
+            i += 1;
+            while i < raw.len() && raw[i] != b'\n' && raw[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Parse a non-negative ASCII decimal integer token at `i`, returning `(value, next_pos)`.
+fn parse_usize_token(raw: &[u8], i: usize) -> Option<(usize, usize)> {
+    let mut end = i;
+    while end < raw.len() && raw[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == i || (end < raw.len() && !is_pdf_boundary(raw[end])) {
+        return None;
+    }
+    let val = std::str::from_utf8(&raw[i..end]).ok()?.parse().ok()?;
+    Some((val, end))
+}
+
+/// Parse the top-level `/Prev <offset>` integer entry from a PDF dictionary
+/// starting at `<<`. Returns `Ok(Some(offset))` when found, `Ok(None)` when
+/// absent, or `Err(())` if the dictionary or `/Prev` entry is malformed.
+fn parse_dict_prev(raw: &[u8], start: usize) -> std::result::Result<Option<usize>, ()> {
+    if raw.get(start..start + 2) != Some(b"<<") {
+        return Err(());
+    }
+    let mut i = start + 2;
+    let mut dict_depth = 1usize;
+    let mut array_depth = 0usize;
+    while i < raw.len() && dict_depth > 0 {
+        i = skip_ws_and_comments(raw, i);
+        if i >= raw.len() {
+            return Err(());
+        }
+        match raw[i] {
+            b'<' if raw.get(i + 1) == Some(&b'<') => {
+                dict_depth += 1;
+                i += 2;
+            }
+            b'>' if raw.get(i + 1) == Some(&b'>') => {
+                dict_depth -= 1;
+                i += 2;
+            }
+            b'[' => {
+                array_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                array_depth = array_depth.checked_sub(1).ok_or(())?;
+                i += 1;
+            }
+            b'(' => {
+                i += 1;
+                let mut paren_depth = 1usize;
+                while i < raw.len() && paren_depth > 0 {
+                    match raw[i] {
+                        b'\\' => {
+                            i += 2;
+                            if i > raw.len() {
+                                return Err(());
+                            }
+                        }
+                        b'(' => {
+                            paren_depth += 1;
+                            i += 1;
+                        }
+                        b')' => {
+                            paren_depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if paren_depth != 0 {
+                    return Err(());
+                }
+            }
+            b'<' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'>' {
+                    i += 1;
+                }
+                if i >= raw.len() {
+                    return Err(());
+                }
+                i += 1;
+            }
+            b'/' => {
+                let name_start = i + 1;
+                i = name_start;
+                while i < raw.len() && !is_pdf_boundary(raw[i]) {
+                    i += 1;
+                }
+                if dict_depth == 1 && array_depth == 0 && &raw[name_start..i] == b"Prev" {
+                    let val_start = skip_ws_and_comments(raw, i);
+                    let (prev, after_prev) = parse_usize_token(raw, val_start).ok_or(())?;
+                    // ISO 32000-1 Table 15: /Prev shall not be an indirect reference.
+                    let maybe_gen = skip_ws_and_comments(raw, after_prev);
+                    if let Some((_, after_gen)) = parse_usize_token(raw, maybe_gen) {
+                        let maybe_r = skip_ws_and_comments(raw, after_gen);
+                        if raw.get(maybe_r) == Some(&b'R')
+                            && raw.get(maybe_r + 1).is_none_or(|&b| is_pdf_boundary(b))
+                        {
+                            return Err(());
+                        }
+                    }
+                    return Ok(Some(prev));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if dict_depth == 0 {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+/// Read the `/Prev` offset from the cross-reference section (either an `xref`
+/// table's `trailer` dictionary or an indirect XRef stream dictionary) at `offset`.
+fn read_xref_prev(raw: &[u8], offset: usize) -> std::result::Result<Option<usize>, ()> {
+    const MAX_XREF_ENTRIES: usize = 2_000_000;
+    let probe = skip_ws_and_comments(raw, offset);
+    if raw.get(probe..probe + 4) == Some(b"xref")
+        && raw.get(probe + 4).is_some_and(|&b| is_pdf_boundary(b))
+    {
+        let mut i = probe + 4;
+        let mut total_entries = 0usize;
+        loop {
+            i = skip_ws_and_comments(raw, i);
+            if i >= raw.len() {
+                return Err(());
+            }
+            if raw.get(i..i + 7) == Some(b"trailer")
+                && raw.get(i + 7).is_some_and(|&b| is_pdf_boundary(b))
+            {
+                let dict_start = skip_ws_and_comments(raw, i + 7);
+                return parse_dict_prev(raw, dict_start);
+            }
+            let (_, after_first) = parse_usize_token(raw, i).ok_or(())?;
+            let count_start = skip_ws_and_comments(raw, after_first);
+            let (count, mut pos) = parse_usize_token(raw, count_start).ok_or(())?;
+            total_entries = total_entries.checked_add(count).ok_or(())?;
+            if total_entries > MAX_XREF_ENTRIES {
+                return Err(());
+            }
+            for _ in 0..count {
+                pos = skip_ws_and_comments(raw, pos);
+                let (_, after_off) = parse_usize_token(raw, pos).ok_or(())?;
+                pos = skip_ws_and_comments(raw, after_off);
+                let (_, after_gen) = parse_usize_token(raw, pos).ok_or(())?;
+                pos = skip_ws_and_comments(raw, after_gen);
+                let flag = *raw.get(pos).ok_or(())?;
+                if (flag != b'n' && flag != b'f')
+                    || !raw.get(pos + 1).is_some_and(|&b| is_pdf_boundary(b))
+                {
+                    return Err(());
+                }
+                pos += 1;
+            }
+            i = pos;
+        }
+    }
+
+    // Indirect cross-reference stream: `<id> <gen> obj << ... >>`.
+    let (_, after_id) = parse_usize_token(raw, probe).ok_or(())?;
+    let gen_start = skip_ws_and_comments(raw, after_id);
+    let (_, after_gen) = parse_usize_token(raw, gen_start).ok_or(())?;
+    let obj_kw = skip_ws_and_comments(raw, after_gen);
+    if raw.get(obj_kw..obj_kw + 3) != Some(b"obj")
+        || !raw.get(obj_kw + 3).is_some_and(|&b| is_pdf_boundary(b))
+    {
+        return Err(());
+    }
+    let dict_start = skip_ws_and_comments(raw, obj_kw + 3);
+    parse_dict_prev(raw, dict_start)
+}
+
+/// Count the number of `/Prev` incremental revisions chained from `startxref`,
+/// stopping once `limit` is reached. Returns `limit` conservatively if the
+/// chain is cyclic or malformed so the caller triggers a clean compaction.
+pub(crate) fn count_incremental_revisions(raw: &[u8], startxref: usize, limit: usize) -> usize {
+    let mut count = 0usize;
+    let mut offset = startxref;
+    let mut visited = Vec::with_capacity(limit.min(32).saturating_add(1));
+    while count < limit {
+        if offset >= raw.len() || visited.contains(&offset) {
+            return limit;
+        }
+        visited.push(offset);
+        match read_xref_prev(raw, offset) {
+            Ok(Some(prev)) => {
+                count += 1;
+                offset = prev;
+            }
+            Ok(None) => return count,
+            Err(()) => return limit,
+        }
+    }
+    count
+}
+
 /// Build ONLY the appended ISO 32000-1 §7.5.6 incremental tail bytes (with xref
 /// offsets computed relative to `raw_len`), avoiding a full `raw_bytes` memcpy
 /// when streaming directly to disk. Returns `Ok(None)` when no objects changed.

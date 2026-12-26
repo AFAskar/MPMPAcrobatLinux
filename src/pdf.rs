@@ -76,9 +76,14 @@ pub(crate) struct PdfCaches {
     embedded_font_state: Mutex<(bool, HashMap<String, Option<EmbeddedFont>>)>,
     existing_unicode_fonts: OnceLock<HashMap<(String, [u8; 32]), ObjectId>>,
     last_startxref: OnceLock<Option<usize>>,
+    incremental_revisions: OnceLock<usize>,
     templates: OnceLock<BTreeMap<String, Template>>,
     icon_keys: Mutex<HashMap<ObjectId, Option<String>>>,
 }
+
+/// Maximum number of ISO 32000-1 incremental revisions allowed before the next
+/// save automatically compacts the PDF into a single clean revision.
+const MAX_INCREMENTAL_REVISIONS: usize = 8;
 
 pub struct Pdf {
     pub doc: Document,
@@ -1236,6 +1241,42 @@ impl Pdf {
         })
     }
 
+    fn cached_incremental_revision_count(&self) -> usize {
+        *self.caches.incremental_revisions.get_or_init(|| {
+            let Some(raw) = self.caches.raw_bytes.as_deref() else {
+                return 0;
+            };
+            let Some(startxref) = self.cached_last_startxref() else {
+                return 0;
+            };
+            fast_write::count_incremental_revisions(raw, startxref, MAX_INCREMENTAL_REVISIONS)
+        })
+    }
+
+    fn should_compact_save(&self, state: &Value) -> bool {
+        if self.cached_incremental_revision_count() >= MAX_INCREMENTAL_REVISIONS {
+            return true;
+        }
+        if state
+            .get("__iconAssets")
+            .and_then(Value::as_object)
+            .is_some_and(|icons| !icons.is_empty())
+        {
+            return true;
+        }
+        state
+            .get("__structure")
+            .and_then(Value::as_array)
+            .is_some_and(|ops| {
+                ops.iter().any(|op| {
+                    matches!(
+                        op.get("op").and_then(Value::as_str),
+                        Some("deletePages" | "removeField")
+                    )
+                })
+            })
+    }
+
     fn cached_raw_spans(&self) -> Option<&HashMap<ObjectId, (usize, usize)>> {
         if self.doc.is_encrypted() || self.doc.was_encrypted() {
             return None;
@@ -2213,30 +2254,33 @@ impl Pdf {
 
     fn project_with_compression(&self, state: &Value, compress_streams: bool) -> Result<Vec<u8>> {
         let mut doc = self.build_projection_overlay(state, compress_streams)?;
-        if let (Some(raw), Some(orig_startxref)) = (
-            self.caches.raw_bytes.as_deref(),
-            self.cached_last_startxref(),
-        ) {
-            let header_patch = if compress_streams {
-                mpmb_header_patch_end(raw)
-            } else {
-                Some(0)
-            };
-            if let Some(patch_end) = header_patch {
-                // Append a minimal ISO 32000-1 §7.5.6 incremental update without
-                // rewriting untouched base objects or unpacking object streams.
-                let mut out = fast_write::write_incremental_pdf(
-                    &self.doc,
-                    raw,
-                    orig_startxref,
-                    &mut doc,
-                    compress_streams,
-                )?;
-                if patch_end >= 15 {
-                    out[8..15].copy_from_slice(b"\n%\xCD\xD0\xCD\xC2\n");
-                    out[15..patch_end].fill(b'\n');
+        let allow_incremental = !compress_streams || !self.should_compact_save(state);
+        if allow_incremental {
+            if let (Some(raw), Some(orig_startxref)) = (
+                self.caches.raw_bytes.as_deref(),
+                self.cached_last_startxref(),
+            ) {
+                let header_patch = if compress_streams {
+                    mpmb_header_patch_end(raw)
+                } else {
+                    Some(0)
+                };
+                if let Some(patch_end) = header_patch {
+                    // Append a minimal ISO 32000-1 §7.5.6 incremental update without
+                    // rewriting untouched base objects or unpacking object streams.
+                    let mut out = fast_write::write_incremental_pdf(
+                        &self.doc,
+                        raw,
+                        orig_startxref,
+                        &mut doc,
+                        compress_streams,
+                    )?;
+                    if patch_end >= 15 {
+                        out[8..15].copy_from_slice(b"\n%\xCD\xD0\xCD\xC2\n");
+                        out[15..patch_end].fill(b'\n');
+                    }
+                    return Ok(out);
                 }
-                return Ok(out);
             }
         }
         let raw_bytes = self.caches.raw_bytes.as_deref();
@@ -2249,38 +2293,40 @@ impl Pdf {
         if path.exists() {
             bail!("save requires a new disposable path");
         }
-        if let (Some(raw), Some(orig_startxref)) = (
-            self.caches.raw_bytes.as_deref(),
-            self.cached_last_startxref(),
-        ) {
-            if let Some(patch_end) = mpmb_header_patch_end(raw) {
-                let mut doc = self.build_projection_overlay(state, true)?;
-                let tail = fast_write::build_incremental_pdf_tail(
-                    &self.doc,
-                    raw.len(),
-                    raw.ends_with(b"\n"),
-                    orig_startxref,
-                    &mut doc,
-                    true,
-                )?;
-                return write_bytes_atomic_new(raw, path, |file, base| {
-                    use std::io::Write;
-                    if patch_end >= 15 {
-                        file.write_all(&base[..8])?;
-                        file.write_all(b"\n%\xCD\xD0\xCD\xC2\n")?;
-                        for _ in 15..patch_end {
-                            file.write_all(b"\n")?;
+        if !self.should_compact_save(state) {
+            if let (Some(raw), Some(orig_startxref)) = (
+                self.caches.raw_bytes.as_deref(),
+                self.cached_last_startxref(),
+            ) {
+                if let Some(patch_end) = mpmb_header_patch_end(raw) {
+                    let mut doc = self.build_projection_overlay(state, true)?;
+                    let tail = fast_write::build_incremental_pdf_tail(
+                        &self.doc,
+                        raw.len(),
+                        raw.ends_with(b"\n"),
+                        orig_startxref,
+                        &mut doc,
+                        true,
+                    )?;
+                    return write_bytes_atomic_new(raw, path, |file, base| {
+                        use std::io::Write;
+                        if patch_end >= 15 {
+                            file.write_all(&base[..8])?;
+                            file.write_all(b"\n%\xCD\xD0\xCD\xC2\n")?;
+                            for _ in 15..patch_end {
+                                file.write_all(b"\n")?;
+                            }
+                            file.write_all(&base[patch_end..])?;
+                        } else {
+                            file.write_all(base)?;
                         }
-                        file.write_all(&base[patch_end..])?;
-                    } else {
-                        file.write_all(base)?;
-                    }
-                    if let Some(ref extra) = tail {
-                        file.write_all(extra)?;
-                    }
-                    file.sync_all()?;
-                    Ok(())
-                });
+                        if let Some(ref extra) = tail {
+                            file.write_all(extra)?;
+                        }
+                        file.sync_all()?;
+                        Ok(())
+                    });
+                }
             }
         }
         let bytes = self.project(state)?;
@@ -3638,6 +3684,169 @@ mod action_tests {
             "unsupported"
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_saves_compact_at_revision_cap_and_on_deletions() {
+        for (label, xref_type) in [
+            ("table", lopdf::xref::XrefType::CrossReferenceTable),
+            ("stream", lopdf::xref::XrefType::CrossReferenceStream),
+        ] {
+            let mut doc = Document::with_version("1.7");
+            doc.binary_mark = vec![0xCD, 0xD0, 0xCD, 0xC2];
+            doc.reference_table.cross_reference_type = xref_type;
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 100.into()],
+            });
+            doc.objects.insert(
+                pages,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page.into()],
+                    "Count" => 1,
+                }),
+            );
+            let field_a = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::string_literal("Name"),
+                "V" => Object::string_literal("v0"),
+                "DA" => Object::string_literal("/Helv 10 Tf 0 g"),
+                "P" => page,
+                "F" => 4,
+                "Rect" => vec![10.into(), 10.into(), 150.into(), 30.into()],
+            });
+            let field_b = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "FT" => "Tx",
+                "T" => Object::string_literal("Extra"),
+                "V" => Object::string_literal("keep"),
+                "DA" => Object::string_literal("/Helv 10 Tf 0 g"),
+                "P" => page,
+                "F" => 4,
+                "Rect" => vec![10.into(), 40.into(), 150.into(), 60.into()],
+            });
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Annots", vec![field_a.into(), field_b.into()]);
+            let form = doc.add_object(dictionary! {
+                "Fields" => vec![field_a.into(), field_b.into()],
+            });
+            let root = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages,
+                "AcroForm" => form,
+            });
+            doc.trailer.set("Root", root);
+
+            let dir =
+                std::env::temp_dir().join(format!("mpmb-compact-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut current_path = dir.join("rev0.pdf");
+            doc.save(&current_path).unwrap();
+
+            let mut peak_incremental_len = 0usize;
+            for rev in 1..=(MAX_INCREMENTAL_REVISIONS + 2) {
+                let pdf = Pdf::open(&current_path).unwrap();
+                let val = format!("value-{rev}");
+                let state = json!({
+                    "Name": { "value": val, "formatted": val, "appearanceDirty": true },
+                    "__dirtyFields": ["Name"],
+                    "__bookmarksUnchanged": true,
+                });
+                // Render projection must always stay incremental, even at the cap.
+                if rev == MAX_INCREMENTAL_REVISIONS + 1 {
+                    assert_eq!(
+                        pdf.cached_incremental_revision_count(),
+                        MAX_INCREMENTAL_REVISIONS,
+                        "{label}: expected revision cap before compaction"
+                    );
+                    let render_bytes = pdf.project_for_render(&state).unwrap();
+                    let render_doc = Document::load_mem(&render_bytes).unwrap();
+                    let render_sx = fast_write::find_last_startxref(
+                        &render_bytes,
+                        render_doc.reference_table.cross_reference_type,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        fast_write::count_incremental_revisions(
+                            &render_bytes,
+                            render_sx,
+                            MAX_INCREMENTAL_REVISIONS + 2
+                        ),
+                        MAX_INCREMENTAL_REVISIONS + 1,
+                        "{label}: project_for_render must remain incremental"
+                    );
+                }
+
+                let next_path = dir.join(format!("rev{rev}.pdf"));
+                pdf.save_new(&state, &next_path).unwrap();
+                let saved_bytes = std::fs::read(&next_path).unwrap();
+                assert_eq!(&saved_bytes[..5], b"%PDF-");
+                assert_eq!(&saved_bytes[8..15], b"\n%\xCD\xD0\xCD\xC2\n");
+                let reloaded = Pdf::open(&next_path).unwrap();
+                assert_eq!(reloaded.fields["Name"].value, json!(val));
+
+                if rev <= MAX_INCREMENTAL_REVISIONS {
+                    assert_eq!(
+                        reloaded.cached_incremental_revision_count(),
+                        rev,
+                        "{label}: revision {rev} should stay incremental"
+                    );
+                    peak_incremental_len = peak_incremental_len.max(saved_bytes.len());
+                } else if rev == MAX_INCREMENTAL_REVISIONS + 1 {
+                    assert_eq!(
+                        reloaded.cached_incremental_revision_count(),
+                        0,
+                        "{label}: save after reaching MAX_INCREMENTAL_REVISIONS should compact"
+                    );
+                    assert!(
+                        saved_bytes.len() < peak_incremental_len,
+                        "{label}: compacted PDF ({}) should be smaller than {}-revision chain ({})",
+                        saved_bytes.len(),
+                        MAX_INCREMENTAL_REVISIONS,
+                        peak_incremental_len
+                    );
+                } else {
+                    assert_eq!(
+                        reloaded.cached_incremental_revision_count(),
+                        1,
+                        "{label}: save after compaction should resume incremental mode"
+                    );
+                }
+                current_path = next_path;
+            }
+
+            // Structural deletion (`removeField`) and icon updates trigger immediate compaction.
+            let pdf = Pdf::open(&current_path).unwrap();
+            assert_eq!(pdf.cached_incremental_revision_count(), 1);
+            let removed_path = dir.join("removed.pdf");
+            let remove_state = json!({
+                "Name": { "value": "after-remove", "formatted": "after-remove", "appearanceDirty": true },
+                "__structure": [{ "op": "removeField", "name": "Extra" }],
+                "__bookmarksUnchanged": true,
+            });
+            pdf.save_new(&remove_state, &removed_path).unwrap();
+            let after_remove = Pdf::open(&removed_path).unwrap();
+            assert_eq!(after_remove.cached_incremental_revision_count(), 0);
+            assert!(!after_remove.fields.contains_key("Extra"));
+            assert_eq!(after_remove.fields["Name"].value, json!("after-remove"));
+
+            let icon_state = json!({
+                "Name": { "value": "with-icon", "formatted": "with-icon" },
+                "__dirtyFields": ["Name"],
+                "__iconAssets": { "k1": { "mime": "image/png", "dataBase64": "" } },
+                "__bookmarksUnchanged": true,
+            });
+            assert!(pdf.should_compact_save(&icon_state));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
