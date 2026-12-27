@@ -1771,7 +1771,7 @@ impl SheetWorker {
         let needs_project = !matches!(&sh.projected, Some((cached_rev, _)) if *cached_rev == rev);
         if needs_project {
             let snap = sh.rt.snapshot()?;
-            let bytes = sh.pdf.project(&snap)?;
+            let bytes = sh.pdf.project_for_render(&snap)?;
             #[cfg(test)]
             tests::record_page_projection();
             sh.projected = Some((rev, bytes));

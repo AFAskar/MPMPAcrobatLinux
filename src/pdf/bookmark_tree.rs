@@ -1,22 +1,23 @@
+use super::fast_write::PdfStore;
 use super::pdf_string;
 use anyhow::{bail, Context, Result};
-use lopdf::{dictionary, Dictionary, Document, Object, ObjectId};
+use lopdf::{dictionary, Dictionary, Object, ObjectId};
 use serde_json::Value;
 
-pub(super) fn project(doc: &mut Document, root: &Value) -> Result<()> {
+pub(super) fn project<D: PdfStore>(doc: &mut D, root: &Value) -> Result<()> {
     let outline = doc.new_object_id();
     let mut dictionary = dictionary! {"Type"=>"Outlines"};
     let count = children(doc, outline, root, &mut dictionary, 0)?;
     dictionary.set("Count", count as i64);
-    doc.objects.insert(outline, Object::Dictionary(dictionary));
+    doc.set_object(outline, Object::Dictionary(dictionary));
     doc.catalog_mut()?.set("Outlines", outline);
     Ok(())
 }
 
 // Returns descendants visible when this parent is open. PDF Count is signed:
 // a closed item's magnitude describes what opening that item would reveal.
-fn children(
-    doc: &mut Document,
+fn children<D: PdfStore>(
+    doc: &mut D,
     parent: ObjectId,
     node: &Value,
     dictionary: &mut Dictionary,
@@ -118,7 +119,7 @@ fn children(
                 visible += descendants;
             }
         }
-        doc.objects.insert(ids[index], Object::Dictionary(entry));
+        doc.set_object(ids[index], Object::Dictionary(entry));
     }
     Ok(visible)
 }
@@ -126,6 +127,7 @@ fn children(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::Document;
     use serde_json::json;
     #[test]
     fn outlines_preserve_destinations_and_write_actions_links_and_open_counts() {

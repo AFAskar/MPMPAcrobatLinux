@@ -61,7 +61,7 @@ pub(super) fn rich_font_candidates(state: &Value) -> Vec<String> {
     vec![format!("{base},{suffix}"), format!("{base}-{suffix}")]
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RichFontMetrics {
     bbox_height: f32,
     single_line_bounds: Option<(f32, f32)>,

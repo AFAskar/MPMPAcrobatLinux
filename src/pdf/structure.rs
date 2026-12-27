@@ -1,5 +1,7 @@
 //! Structural projections of the JavaScript-owned page journal.
+use super::fast_write::{OverlayDoc, PdfStore};
 use super::*;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Serialize)]
@@ -26,6 +28,23 @@ fn name_entries(d: &Document, node: &Object, out: &mut Vec<(String, ObjectId)>) 
     }
     Ok(())
 }
+pub(super) fn template_names(d: &Document) -> Result<Vec<String>> {
+    let Ok(tree) = d
+        .catalog()?
+        .get(b"Names")
+        .and_then(|v| d.dereference(v).map(|(_, v)| v))
+        .and_then(Object::as_dict)
+        .and_then(|v| v.get(b"Templates"))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    name_entries(d, tree, &mut entries)?;
+    let mut names: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
 pub(super) fn templates(
     d: &Document,
     fields: &BTreeMap<String, Field>,
@@ -48,6 +67,13 @@ pub(super) fn templates(
         .and_then(Object::as_array)
         .map(|a| a.iter().filter_map(|r| r.as_reference().ok()).collect())
         .unwrap_or_default();
+    let mut widget_to_fields: HashMap<ObjectId, Vec<&str>> = HashMap::with_capacity(fields.len());
+    for (n, f) in fields {
+        for w in &f.widgets {
+            widget_to_fields.entry(w.id).or_default().push(n.as_str());
+        }
+    }
+    let mut visited = Vec::with_capacity(8);
     for (name, page) in entries {
         let pd = d.get_dictionary(page)?;
         let annots_obj = pd.get(b"Annots").ok().map(|v| resolved(d, v)).transpose()?;
@@ -57,7 +83,8 @@ pub(super) fn templates(
             .unwrap_or(&[]);
         let mut owned = BTreeSet::from([page]);
         let mut roots = BTreeSet::new();
-        let mut widget_ids = HashSet::new();
+        let mut widget_ids = HashSet::with_capacity(annots.len());
+        let mut matched_names = HashSet::new();
         for annot in annots {
             let mut id = annot.as_reference()?;
             owned.insert(id);
@@ -66,11 +93,15 @@ pub(super) fn templates(
                 continue;
             }
             widget_ids.insert(id);
-            let mut visited = BTreeSet::new();
+            if let Some(names) = widget_to_fields.get(&id) {
+                matched_names.extend(names.iter().copied());
+            }
+            visited.clear();
             loop {
-                if !visited.insert(id) {
+                if visited.contains(&id) {
                     bail!("cyclic template field ancestry")
                 };
+                visited.push(id);
                 owned.insert(id);
                 let dict = d.get_dictionary(id)?;
                 match dict.get(b"Parent").and_then(Object::as_reference) {
@@ -83,18 +114,13 @@ pub(super) fn templates(
             }
         }
         let mut tf = BTreeMap::new();
-        for (n, f) in fields {
-            // Most fields belong to other pages. Skip them before copying rich
-            // metadata, actions and widget dictionaries for this template.
-            if !f.widgets.iter().any(|w| widget_ids.contains(&w.id)) {
-                continue;
-            }
-            let mut f = f.clone();
+        for n in matched_names {
+            let mut f = fields[n].clone();
             f.widgets.retain(|w| widget_ids.contains(&w.id));
             for w in &mut f.widgets {
                 w.page = 0;
             }
-            tf.insert(n.clone(), f);
+            tf.insert(n.to_owned(), f);
         }
         let mut ids: HashMap<ObjectId, &str> = HashMap::with_capacity(tf.len());
         for f in tf.values() {
@@ -120,23 +146,23 @@ pub(super) fn templates(
     }
     Ok(result)
 }
-fn form_id(d: &Document) -> Result<ObjectId> {
+fn form_id<D: PdfStore>(d: &D) -> Result<ObjectId> {
     Ok(d.catalog()?.get(b"AcroForm")?.as_reference()?)
 }
-fn page_root(d: &Document) -> Result<ObjectId> {
+fn page_root<D: PdfStore>(d: &D) -> Result<ObjectId> {
     Ok(d.catalog()?.get(b"Pages")?.as_reference()?)
 }
-fn array(d: &Document, dict: ObjectId, key: &[u8]) -> Result<Vec<Object>> {
+fn array<D: PdfStore>(d: &D, dict: ObjectId, key: &[u8]) -> Result<Vec<Object>> {
     Ok(d.get_dictionary(dict)?
         .get(key)
         .ok()
-        .map(|v| resolved(d, v))
+        .map(|v| resolved_in(d, v))
         .transpose()?
         .and_then(|v| v.as_array().ok())
         .cloned()
         .unwrap_or_default())
 }
-fn inherited_page(d: &Document, id: ObjectId) -> Result<Dictionary> {
+fn inherited_page<D: PdfStore>(d: &D, id: ObjectId) -> Result<Dictionary> {
     let mut page = d.get_dictionary(id)?.clone();
     let mut next = page.get(b"Parent").and_then(Object::as_reference).ok();
     let mut seen = BTreeSet::new();
@@ -156,13 +182,13 @@ fn inherited_page(d: &Document, id: ObjectId) -> Result<Dictionary> {
     }
     Ok(page)
 }
-fn install_pages(d: &mut Document, pages: &[ObjectId]) -> Result<()> {
+fn install_pages<D: PdfStore>(d: &mut D, pages: &[ObjectId]) -> Result<()> {
     let root = page_root(d)?;
     for id in pages {
         let mut pd = inherited_page(d, *id)?;
         pd.set("Parent", root);
         pd.set("Type", "Page");
-        d.objects.insert(*id, Object::Dictionary(pd));
+        d.set_object(*id, Object::Dictionary(pd));
     }
     let root = d.get_dictionary_mut(root)?;
     root.set(
@@ -175,10 +201,10 @@ fn install_pages(d: &mut Document, pages: &[ObjectId]) -> Result<()> {
     root.set("Count", pages.len() as i64);
     Ok(())
 }
-fn prune_fields(d: &mut Document, removed: &BTreeSet<ObjectId>) -> Result<()> {
+fn prune_fields<D: PdfStore>(d: &mut D, removed: &BTreeSet<ObjectId>) -> Result<()> {
     // Prune only form ownership edges. Shared actions/resources and named templates remain intact.
-    fn prune(
-        d: &mut Document,
+    fn prune<D: PdfStore>(
+        d: &mut D,
         r: &Object,
         removed: &BTreeSet<ObjectId>,
         seen: &mut BTreeSet<ObjectId>,
@@ -224,7 +250,7 @@ fn prune_fields(d: &mut Document, removed: &BTreeSet<ObjectId>) -> Result<()> {
     Ok(())
 }
 
-fn logical_field(d: &mut Document, f: &mut Field) -> Result<ObjectId> {
+fn logical_field<D: PdfStore>(d: &mut D, f: &mut Field) -> Result<ObjectId> {
     let old = f.id;
     let source = d.get_dictionary(old)?.clone();
     if source.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Widget") {
@@ -297,8 +323,8 @@ fn logical_field(d: &mut Document, f: &mut Field) -> Result<ObjectId> {
     f.id = new;
     Ok(new)
 }
-fn shared_spawn(
-    d: &mut Document,
+fn shared_spawn<D: PdfStore>(
+    d: &mut D,
     fields: &mut BTreeMap<String, Field>,
     pages: &mut Vec<ObjectId>,
     template: &Template,
@@ -351,7 +377,7 @@ fn shared_spawn(
             f.widgets.push(metadata);
         }
         widget.set("P", page);
-        d.objects.insert(new, Object::Dictionary(widget));
+        d.set_object(new, Object::Dictionary(widget));
         new_annots.push(Object::Reference(new));
     }
     pd.set("Type", "Page");
@@ -361,25 +387,57 @@ fn shared_spawn(
     );
     pd.set("Parent", page_root(d)?);
     pd.set("Annots", new_annots);
-    d.objects.insert(page, Object::Dictionary(pd));
+    d.set_object(page, Object::Dictionary(pd));
     pages.insert(index, page);
     install_pages(d, pages)?;
     Ok(())
 }
 impl Pdf {
+    pub(super) fn structure_projection_overlay(
+        &self,
+        state: &Value,
+    ) -> Result<(OverlayDoc<'_>, Cow<'_, BTreeMap<String, Field>>)> {
+        let mut doc = OverlayDoc::new(&self.doc);
+        let ops = state["__structure"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if ops.is_empty() {
+            return Ok((doc, Cow::Borrowed(&self.fields)));
+        }
+        let mut fields = self.fields.clone();
+        self.apply_structure_ops(&mut doc, &mut fields, ops)?;
+        Ok((doc, Cow::Owned(fields)))
+    }
+
+    #[cfg(test)]
     pub(super) fn structure_projection(
         &self,
         state: &Value,
     ) -> Result<(Document, BTreeMap<String, Field>)> {
         let mut doc = self.doc.clone();
         let mut fields = self.fields.clone();
+        let ops = state["__structure"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.apply_structure_ops(&mut doc, &mut fields, ops)?;
+        Ok((doc, fields))
+    }
+
+    fn apply_structure_ops<D: PdfStore>(
+        &self,
+        doc: &mut D,
+        fields: &mut BTreeMap<String, Field>,
+        ops: &[Value],
+    ) -> Result<()> {
         let mut pages: Vec<_> = doc.get_pages().into_values().collect();
-        for op in state["__structure"].as_array().into_iter().flatten() {
+        for op in ops {
             match op["op"].as_str().unwrap_or("") {
                 "spawn" => {
                     let name = op["template"].as_str().context("spawn template name")?;
-                    let t = self
-                        .templates
+                    let templates = self.templates()?;
+                    let t = templates
                         .get(name)
                         .with_context(|| format!("unknown template {name}"))?;
                     let index = op["index"].as_u64().context("spawn index")? as usize;
@@ -388,7 +446,7 @@ impl Pdf {
                     }
                     let rename = op["rename"].as_bool().unwrap_or(true);
                     if !rename {
-                        shared_spawn(&mut doc, &mut fields, &mut pages, t, name, index)?;
+                        shared_spawn(doc, fields, &mut pages, t, name, index)?;
                         continue;
                     }
                     let mut map = HashMap::new();
@@ -432,7 +490,7 @@ impl Pdf {
                                 "TemplateInstantiated",
                                 Object::Name(name.as_bytes().to_vec()),
                             );
-                            dict.set("Parent", page_root(&doc)?);
+                            dict.set("Parent", page_root(doc)?);
                             dict.set(
                                 "Annots",
                                 array(&self.doc, t.page, b"Annots")?
@@ -441,10 +499,10 @@ impl Pdf {
                                     .collect::<std::result::Result<Vec<_>, _>>()?,
                             );
                         }
-                        doc.objects.insert(map[id], Object::Dictionary(dict));
+                        doc.set_object(map[id], Object::Dictionary(dict));
                     }
-                    let form = form_id(&doc)?;
-                    let mut top = array(&doc, form, b"Fields")?;
+                    let form = form_id(doc)?;
+                    let mut top = array(doc, form, b"Fields")?;
                     if rename && !t.roots.is_empty() {
                         let parent_name = format!("P{index}");
                         let existing =
@@ -452,7 +510,7 @@ impl Pdf {
                                 doc.get_dictionary(*id)
                                     .ok()
                                     .and_then(|d| d.get(b"T").ok())
-                                    .map(|v| text(&doc, v))
+                                    .map(|v| text_in(doc, v))
                                     == Some(parent_name.clone())
                             });
                         let parent=existing.unwrap_or_else(||doc.add_object(dictionary!{"T"=>Object::string_literal(parent_name.as_str()),"Kids"=>Vec::<Object>::new()}));
@@ -465,7 +523,7 @@ impl Pdf {
                             .map(|id| Object::Reference(map[id]))
                             .collect();
                         let group=doc.add_object(dictionary!{"T"=>Object::string_literal(name),"Parent"=>parent,"Kids"=>cloned_roots});
-                        let mut kids = array(&doc, parent, b"Kids")?;
+                        let mut kids = array(doc, parent, b"Kids")?;
                         kids.push(group.into());
                         doc.get_dictionary_mut(parent)?.set("Kids", kids);
                         for root in &t.roots {
@@ -473,7 +531,7 @@ impl Pdf {
                         }
                     }
                     doc.get_dictionary_mut(form)?.set("Fields", top);
-                    let mut co = array(&doc, form, b"CO")?;
+                    let mut co = array(doc, form, b"CO")?;
                     let original_co = array(&self.doc, form_id(&self.doc)?, b"CO")?;
                     let added: Vec<_> = original_co
                         .iter()
@@ -507,7 +565,7 @@ impl Pdf {
                         }
                     }
                     pages.insert(index, map[&t.page]);
-                    install_pages(&mut doc, &pages)?;
+                    install_pages(doc, &pages)?;
                 }
                 "deletePages" => {
                     let start = op["start"].as_u64().context("delete start")? as usize;
@@ -537,8 +595,8 @@ impl Pdf {
                         }
                     });
                     pages.drain(start..=end);
-                    prune_fields(&mut doc, &removed)?;
-                    install_pages(&mut doc, &pages)?;
+                    prune_fields(doc, &removed)?;
+                    install_pages(doc, &pages)?;
                 }
                 "removeField" => {
                     let name = op["name"].as_str().context("remove name")?;
@@ -553,7 +611,7 @@ impl Pdf {
                         }
                     });
                     for page in &pages {
-                        let retained: Vec<_> = array(&doc, *page, b"Annots")?
+                        let retained: Vec<_> = array(doc, *page, b"Annots")?
                             .into_iter()
                             .filter(|r| {
                                 r.as_reference()
@@ -563,12 +621,12 @@ impl Pdf {
                             .collect();
                         doc.get_dictionary_mut(*page)?.set("Annots", retained);
                     }
-                    prune_fields(&mut doc, &removed)?;
+                    prune_fields(doc, &removed)?;
                 }
                 other => bail!("unsupported structural operation {other}"),
             }
         }
-        Ok((doc, fields))
+        Ok(())
     }
 }
 
@@ -611,16 +669,17 @@ mod tests {
         for id in [base, parent] {
             walk(&doc, &id.into(), "", &Dictionary::new(), &pm, &mut fields).unwrap();
         }
-        let templates = templates(&doc, &fields).unwrap();
+        let template_names = template_names(&doc).unwrap();
         Pdf {
             doc,
             fields,
-            templates,
+            template_names,
             scripts: vec![],
             order: vec![],
             info: json!({}),
             bookmarks: json!({}),
             path: PathBuf::new(),
+            caches: Default::default(),
         }
     }
     #[test]
@@ -653,7 +712,7 @@ mod tests {
             );
             assert!(pdf
                 .doc
-                .get_dictionary(pdf.templates["AScomp"].page)
+                .get_dictionary(pdf.templates().unwrap()["AScomp"].page)
                 .unwrap()
                 .get(b"TemplateInstantiated")
                 .is_err());
@@ -662,7 +721,7 @@ mod tests {
     #[test]
     fn spawned_field_ownership_and_calculation_references() {
         let pdf = fixture();
-        let original = pdf.templates["AScomp"].fields["Comp.Str"].id;
+        let original = pdf.templates().unwrap()["AScomp"].fields["Comp.Str"].id;
         let (doc,fields)=pdf.structure_projection(&json!({"__structure":[{"op":"spawn","template":"AScomp","index":1,"rename":true}]})).unwrap();
         let f = &fields["P1.AScomp.Comp.Str"];
         assert_ne!(f.id, original);
@@ -736,7 +795,8 @@ mod tests {
     #[test]
     fn templates_match_only_template_widgets_and_handle_shared_widget_ids() {
         let pdf = fixture();
-        let tpl = &pdf.templates["AScomp"];
+        let tpl_map = pdf.templates().unwrap();
+        let tpl = &tpl_map["AScomp"];
         assert!(tpl.fields.contains_key("Comp.Str"));
         assert!(pdf.fields.contains_key("A"));
         assert!(!tpl.fields.contains_key("A"));
