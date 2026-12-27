@@ -133,7 +133,7 @@ fn read(
     doc: &Document,
     font: &Dictionary,
     resource_name: Option<String>,
-    stream_cache: &mut HashMap<ObjectId, Option<EmbeddedFont>>,
+    stream_cache: &mut HashMap<ObjectId, Option<CachedParsedFont>>,
 ) -> Result<Option<EmbeddedFont>> {
     let font = if font.has(b"FontDescriptor") {
         font
@@ -163,34 +163,38 @@ fn read(
         return Ok(None);
     };
     let stream_id = font_file_ref.as_reference().ok();
-    if let Some(id) = stream_id {
+    let parsed = if let Some(id) = stream_id {
         if let Some(cached) = stream_cache.get(&id) {
-            return Ok(cached.as_ref().map(|asset| EmbeddedFont {
-                bytes: Arc::clone(&asset.bytes),
-                metrics: asset.metrics,
-                font_name: resource_name.unwrap_or_else(|| asset.font_name.clone()),
-            }));
+            let Some(parsed) = cached else {
+                return Ok(None);
+            };
+            parsed.clone()
+        } else {
+            let loaded = resolved(doc, font_file_ref)
+                .ok()
+                .and_then(|value| value.as_stream().ok())
+                .map(load_parsed_font)
+                .transpose()?
+                .flatten();
+            stream_cache.insert(id, loaded.clone());
+            let Some(parsed) = loaded else {
+                return Ok(None);
+            };
+            parsed
         }
-    }
-    let Some(stream) = resolved(doc, font_file_ref)
-        .ok()
-        .and_then(|value| value.as_stream().ok())
-    else {
-        if let Some(id) = stream_id {
-            stream_cache.insert(id, None);
-        }
-        return Ok(None);
-    };
-    let Some(parsed) = load_parsed_font(stream)? else {
-        if let Some(id) = stream_id {
-            stream_cache.insert(id, None);
-        }
-        return Ok(None);
+    } else {
+        let Some(stream) = resolved(doc, font_file_ref)
+            .ok()
+            .and_then(|value| value.as_stream().ok())
+        else {
+            return Ok(None);
+        };
+        let Some(parsed) = load_parsed_font(stream)? else {
+            return Ok(None);
+        };
+        parsed
     };
     let Some(font_name) = resource_name.or_else(|| parsed.parsed_ps_name.clone()) else {
-        if let Some(id) = stream_id {
-            stream_cache.insert(id, None);
-        }
         return Ok(None);
     };
     let bbox_height = descriptor
@@ -224,24 +228,11 @@ fn read(
     if let (Some(ascent), Some(descent)) = (metric(b"Ascent"), metric(b"Descent")) {
         metrics = metrics.with_pdf_vertical_metrics(ascent, descent);
     }
-    let asset = EmbeddedFont {
+    Ok(Some(EmbeddedFont {
         bytes: parsed.bytes,
         metrics,
         font_name,
-    };
-    if let Some(id) = stream_id {
-        if let Some(ps_name) = parsed.parsed_ps_name {
-            stream_cache.insert(
-                id,
-                Some(EmbeddedFont {
-                    bytes: Arc::clone(&asset.bytes),
-                    metrics: asset.metrics,
-                    font_name: ps_name,
-                }),
-            );
-        }
-    }
-    Ok(Some(asset))
+    }))
 }
 
 fn descriptor_font_file_id(doc: &Document, font: &Dictionary) -> Option<ObjectId> {
@@ -456,7 +447,7 @@ impl EmbeddedFontIndex {
             }
             out.insert(alias.to_owned(), asset);
         };
-        let mut stream_cache: HashMap<ObjectId, Option<EmbeddedFont>> = HashMap::new();
+        let mut stream_cache: HashMap<ObjectId, Option<CachedParsedFont>> = HashMap::new();
         for (alias, val) in &self.dr {
             if let Some(hit) = resolved_cache.get(alias) {
                 if let Some(asset) = hit {
@@ -589,5 +580,57 @@ mod tests {
             .glyph_index('W')
             .is_some());
         assert!(!fonts.contains_key("MPMBDejaVuSans-Bold"));
+    }
+
+    #[test]
+    fn shared_font_file2_stream_preserves_distinct_descriptor_metrics() {
+        let bytes = std::fs::read(crate::pdf::installed_fonts::test_font_path(
+            "DejaVuSans-Bold",
+        ))
+        .unwrap();
+        let mut doc = Document::with_version("1.7");
+        let font_file = doc.add_object(Object::Stream(lopdf::Stream::new(dictionary! {}, bytes)));
+        let desc_a = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "DejaVuSans-Bold",
+            "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+            "Ascent" => 800,
+            "Descent" => -200,
+            "FontFile2" => font_file,
+        });
+        let desc_b = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "DejaVuSans-Bold",
+            "FontBBox" => vec![0.into(), (-400).into(), 1000.into(), 1200.into()],
+            "Ascent" => 1200,
+            "Descent" => -400,
+            "FontFile2" => font_file,
+        });
+        let font_a = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "DejaVuSans-Bold",
+            "FontDescriptor" => desc_a,
+        });
+        let font_b = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "DejaVuSans-Bold",
+            "FontDescriptor" => desc_b,
+        });
+        let form = doc.add_object(dictionary! {
+            "DR" => dictionary! { "Font" => dictionary! { "F1" => font_a, "F2" => font_b } }
+        });
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "AcroForm" => form });
+        doc.trailer.set("Root", root);
+
+        let index = EmbeddedFontIndex::build(&doc).unwrap();
+        let mut resolved_cache = HashMap::new();
+        let mut out = BTreeMap::new();
+        index
+            .load_all_dr(&doc, &mut resolved_cache, &mut out)
+            .unwrap();
+        assert_ne!(out["F1"].metrics, out["F2"].metrics);
+        assert!(Arc::ptr_eq(&out["F1"].bytes, &out["F2"].bytes));
     }
 }
