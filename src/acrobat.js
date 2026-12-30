@@ -1380,7 +1380,7 @@ var __host = (function () {
     },
     snapshotDelta(){
       const dirtyList=[];
-      const dirtyObj={};
+      const dirtyObj=Object.create(null);
       const assets={};
       for(const n of dirtyFields){
         const f=fields[n];
