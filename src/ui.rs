@@ -260,15 +260,16 @@ pub fn main() -> Result<()> {
                                 .as_object()
                                 .ok_or_else(|| anyhow::anyhow!("assert needs values"))?
                             {
-                                if state[k]["value"]
+                                let value = &state[crate::pdf::snapshot_key(k).as_ref()]["value"];
+                                if value
                                     .as_str()
                                     .map(str::to_owned)
-                                    .unwrap_or_else(|| state[k]["value"].to_string())
+                                    .unwrap_or_else(|| value.to_string())
                                     != v.as_str()
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| v.to_string())
                                 {
-                                    bail!("field {k}: got {}, expected {v}", state[k]["value"])
+                                    bail!("field {k}: got {}, expected {v}", value)
                                 }
                             }
                             Ok(Value::Null)

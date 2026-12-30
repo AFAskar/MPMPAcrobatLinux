@@ -267,7 +267,7 @@ fn summarize_samples_ns(samples_ns: &[u64]) -> Result<PhaseStats> {
 
 fn snapshot_field_key(state: &Value, field: &str, key: &str) -> String {
     let val = state
-        .get(field)
+        .get(crate::pdf::snapshot_key(field).as_ref())
         .and_then(|entry| entry.get(key))
         .unwrap_or(&Value::Null);
     val.as_str()

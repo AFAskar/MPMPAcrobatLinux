@@ -1562,10 +1562,13 @@ impl Runtime {
             entry.insert("value".into(), field.value.clone());
             entry.insert("formatted".into(), field.value.clone());
             entry.insert("__unchanged".into(), Value::Bool(true));
-            out.insert(name.clone(), Value::Object(entry));
+            out.insert(
+                crate::pdf::snapshot_key(name.as_str()).into_owned(),
+                Value::Object(entry),
+            );
         }
         for (name, entry) in dirty_fields {
-            out.insert(name, entry);
+            out.insert(crate::pdf::snapshot_key(name).into_owned(), entry);
         }
         Ok(Value::Object(out))
     }
@@ -3017,14 +3020,14 @@ mod tests {
         });
         let beta_field = doc.add_object(dictionary! {
             "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
-            "T" => Object::string_literal("Other"),
+            "T" => Object::string_literal("__proto__"),
             "V" => Object::string_literal("beta-default"),
             "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
             "P" => beta_page, "F" => 4,
         });
         let main_field = doc.add_object(dictionary! {
             "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
-            "T" => Object::string_literal("Zebra"),
+            "T" => Object::string_literal("__structure"),
             "V" => Object::string_literal("last"),
             "Rect" => vec![10.into(), 640.into(), 120.into(), 660.into()],
             "P" => page, "F" => 4,
@@ -3089,7 +3092,7 @@ mod tests {
             crate::pdf::CalculationEntry::Field("Note".into()),
             crate::pdf::CalculationEntry::Preserved { reference: (99, 0) },
         ];
-        let trace_list = vec!["Note", "Zebra"];
+        let trace_list = vec!["Note", "__structure"];
         let exposed_file = "fixture.pdf";
         let exposed_path = json!("/virtual/fixture.pdf");
         let pages = pdf.doc.get_pages().len();
@@ -3280,12 +3283,29 @@ mod tests {
             json!({
                 "hadTemplateDataGlobal":false, "scriptAfterShadow":true,
                 "alphaBefore":true, "betaBefore":true, "listed":"Alpha,Beta",
-                "missingNull":true, "protoNull":true, "fieldOrder":"Note,Other,Zebra",
+                "missingNull":true, "protoNull":true, "fieldOrder":"Note,__proto__,__structure",
                 "skippedInvalid":true, "cached":true, "betaStillLazy":true,
                 "p1":"edited", "p2":"tpl-default", "sharedAdded":true,
                 "unknownThrew":true, "protoThrew":true
             })
         );
+
+        // A field called __structure must coexist with the spawn journal on
+        // both the save and print paths.
+        rt.eval("getField('__structure').value='edited';getField('__proto__').value='other'")
+            .unwrap();
+        let full = serde_json::from_str(&rt.raw("__host.snapshot()").unwrap()).unwrap();
+        for state in [rt.snapshot().unwrap(), full] {
+            assert_eq!(state["__structure"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                state[crate::pdf::snapshot_key("__proto__").as_ref()]["value"],
+                "other"
+            );
+            assert_eq!(
+                state[crate::pdf::snapshot_key("__structure").as_ref()]["value"],
+                "edited"
+            );
+        }
     }
 
     #[test]

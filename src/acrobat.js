@@ -1371,7 +1371,8 @@ var __host = (function () {
       if(data.bookmarksChanged)o.__bookmarks=bookmarkRoot;
       for(let i=0;i<names.length;i++){
         const n=names[i],f=fields[n];
-        o[n]=fieldSnapshotEntry(f);
+        // Match pdf::snapshot_key so a field cannot overwrite the page journal.
+        o[n.startsWith('__')?'_'+n:n]=fieldSnapshotEntry(f);
         if(f._icon&&f._icon.asset)assets[f._icon.asset.id]=f._icon.asset;
       }
       if(Object.keys(assets).length)o.__iconAssets=assets;
@@ -1379,7 +1380,7 @@ var __host = (function () {
     },
     snapshotDelta(){
       const dirtyList=[];
-      const dirtyObj={};
+      const dirtyObj=Object.create(null);
       const assets={};
       for(const n of dirtyFields){
         const f=fields[n];
