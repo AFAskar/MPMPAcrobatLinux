@@ -715,7 +715,12 @@ var __host = (function () {
 
   Object.assign(Field.prototype,{
     getItemAt(i,exportValue){const v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v;},
-    setItems(items){const next=items.slice();if(items===this.items||!sameItems(this.items,next)){revision++;markFieldDirty(this);}this.items=next;},
+    setItems(items){
+      // A shallow copy can still share edited [export, label] pairs with the field.
+      const shared=items===this.items||items.some((item,i)=>Array.isArray(item)&&item===this.items[i]);
+      if(shared||!sameItems(this.items,items)){revision++;markFieldDirty(this);}
+      this.items=items.map(item=>Array.isArray(item)?item.slice():item);
+    },
     clearItems(){if(this.items.length){revision++;markFieldDirty(this);}this.items=[];},
     insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);revision++;markFieldDirty(this);},
     deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length){revision++;markFieldDirty(this);}},

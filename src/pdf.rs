@@ -3483,7 +3483,7 @@ mod action_tests {
             "Ff"=>2097152, // MultiSelect listbox
             "T"=>Object::string_literal("Tags"),
             "Opt"=>vec![
-                Object::string_literal("a"),
+                Object::Array(vec![Object::string_literal("a"), Object::string_literal("Alpha")]),
                 Object::string_literal("b"),
                 Object::string_literal("c")
             ],
@@ -3524,6 +3524,8 @@ mod action_tests {
         rt.eval("var tags=getField('Tags'), v=tags.value; v.pop(); tags.value=v; v.push('c');")
             .unwrap();
         assert_eq!(rt.snapshot().unwrap()["Tags"]["value"], json!(["a"]));
+        rt.eval("var opts=tags.items.slice(); opts[0][1]='Edited'; tags.setItems(opts); opts[0][1]='Later';")
+            .unwrap();
         rt.eval("getField('Tags').currentValueIndices = [0, 1]")
             .unwrap();
         assert_eq!(
@@ -3554,6 +3556,7 @@ mod action_tests {
         // Reopen into fresh runtime and confirm round-trip fidelity.
         let reopened = std::sync::Arc::new(Pdf::open(&saved).unwrap());
         assert_eq!(reopened.fields["Tags"].value, json!(["a", "b"]));
+        assert_eq!(reopened.fields["Tags"].items[0], json!(["a", "Edited"]));
         let rt2 =
             crate::runtime::Runtime::new(&reopened, vec![], vec![], false, None, None).unwrap();
         assert_eq!(
