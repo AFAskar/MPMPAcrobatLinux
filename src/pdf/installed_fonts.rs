@@ -10,6 +10,9 @@ use std::{
     sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
+// Cache misses also retain names supplied by documents across reader sessions.
+const MAX_FONT_LOOKUPS: usize = 256;
+
 type ResolvedNameCacheMap = HashMap<(String, Option<String>), Option<EmbeddedFont>>;
 type ResolvedFamilyCacheMap = HashMap<(String, u16, bool, Option<String>), Option<EmbeddedFont>>;
 
@@ -239,10 +242,13 @@ impl Resolver {
                 font_name,
             })
         })();
-        RESOLVED_FAMILY_CACHE
-            .lock()
-            .unwrap()
-            .insert(cache_key, resolved.clone());
+        {
+            let mut cache = RESOLVED_FAMILY_CACHE.lock().unwrap();
+            if cache.len() >= MAX_FONT_LOOKUPS {
+                cache.clear();
+            }
+            cache.insert(cache_key, resolved.clone());
+        }
         if let Some(asset) = resolved {
             fonts.insert(alias.to_owned(), asset);
         }
@@ -289,10 +295,13 @@ impl Resolver {
                 font_name,
             })
         })();
-        RESOLVED_NAME_CACHE
-            .lock()
-            .unwrap()
-            .insert(cache_key, resolved.clone());
+        {
+            let mut cache = RESOLVED_NAME_CACHE.lock().unwrap();
+            if cache.len() >= MAX_FONT_LOOKUPS {
+                cache.clear();
+            }
+            cache.insert(cache_key, resolved.clone());
+        }
         if let Some(asset) = resolved {
             fonts.insert(name.to_owned(), asset);
         }

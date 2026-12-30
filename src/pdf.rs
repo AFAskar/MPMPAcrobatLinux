@@ -937,6 +937,9 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
+// Each spec retains both compressed and raw font files and glyph maps.
+const MAX_UNICODE_FONT_SPECS: usize = 16;
+
 fn get_or_build_unicode_font_spec(bytes: &[u8]) -> Result<Arc<CachedUnicodeFont>> {
     static CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<CachedUnicodeFont>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1007,7 +1010,11 @@ fn get_or_build_unicode_font_spec(bytes: &[u8]) -> Result<Arc<CachedUnicodeFont>
         raw_gidmap,
         compressed_gidmap,
     });
-    CACHE.lock().unwrap().insert(key, Arc::clone(&spec));
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= MAX_UNICODE_FONT_SPECS {
+        cache.clear();
+    }
+    cache.insert(key, Arc::clone(&spec));
     Ok(spec)
 }
 
