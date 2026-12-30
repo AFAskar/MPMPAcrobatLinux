@@ -3490,8 +3490,8 @@ mod action_tests {
             "Ff"=>2097152, // MultiSelect listbox
             "T"=>Object::string_literal("Tags"),
             "Opt"=>vec![
-                Object::string_literal("a"),
-                Object::string_literal("b"),
+                Object::Array(vec![Object::string_literal("a"), Object::string_literal("Alpha")]),
+                Object::string_literal("2"),
                 Object::string_literal("c")
             ],
             "V"=>vec![Object::string_literal("a"), Object::string_literal("c")],
@@ -3527,13 +3527,23 @@ mod action_tests {
             rt.eval("getField('Tags').currentValueIndices").unwrap(),
             json!([0, 2])
         );
-        rt.eval("getField('Tags').currentValueIndices = [0, 1]")
+        // Editing a selection in place must still reach the delta snapshot.
+        rt.eval("var tags=getField('Tags'), v=tags.value; v.pop(); tags.value=v; v.push('c');")
+            .unwrap();
+        assert_eq!(rt.snapshot().unwrap()["Tags"]["value"], json!(["a"]));
+        rt.eval("var opts=tags.items.slice(); opts[0][1]='Edited'; tags.setItems(opts); opts[0][1]='Later';")
+            .unwrap();
+        rt.eval("tags.currentValueIndices = [0, 1]").unwrap();
+        // An unchanged Calculate event exposes a string but must retain the PDF array.
+        rt.eval("getField('Tags').setAction('Calculate', '/* unchanged */'); calculateNow()")
             .unwrap();
         assert_eq!(
             rt.eval("getField('Tags').value").unwrap(),
-            json!(["a", "b"])
+            json!(["a", "2"])
         );
 
+        // Numeric exports must still serialize as PDF strings.
+        rt.eval("tags.value = ['a', 2]").unwrap();
         pdf.save_new(&rt.snapshot().unwrap(), &saved).unwrap();
 
         // Independently verify saved PDF object types: /V is Array of strings, /I is Array of ints.
@@ -3545,7 +3555,7 @@ mod action_tests {
             .as_array()
             .expect("/V must be a PDF array");
         let decoded_v: Vec<String> = v_arr.iter().map(|o| text(&raw_saved, o)).collect();
-        assert_eq!(decoded_v, vec!["a", "b"]);
+        assert_eq!(decoded_v, vec!["a", "2"]);
         let i_arr = saved_dict
             .get(b"I")
             .unwrap()
@@ -3556,13 +3566,24 @@ mod action_tests {
 
         // Reopen into fresh runtime and confirm round-trip fidelity.
         let reopened = std::sync::Arc::new(Pdf::open(&saved).unwrap());
-        assert_eq!(reopened.fields["Tags"].value, json!(["a", "b"]));
+        assert_eq!(reopened.fields["Tags"].value, json!(["a", "2"]));
+        assert_eq!(reopened.fields["Tags"].items[0], json!(["a", "Edited"]));
         let rt2 =
             crate::runtime::Runtime::new(&reopened, vec![], vec![], false, None, None).unwrap();
         assert_eq!(
             rt2.eval("getField('Tags').currentValueIndices").unwrap(),
             json!([0, 1])
         );
+        // An unchanged option list must leave the reopened field clean.
+        assert_eq!(
+            rt2.eval("var tags=getField('Tags'), opts=tags.items, rev=__host.revision; tags.setItems(opts); __host.revision===rev").unwrap(),
+            json!(true)
+        );
+        // A label edit alone must dirty a freshly reopened field.
+        rt2.eval("opts[0][1]='Only'; tags.setItems(opts)").unwrap();
+        assert_eq!(rt2.snapshot().unwrap()["Tags"]["items"][0][1], "Only");
+        rt2.eval("tags.value=[]; tags.value=''").unwrap();
+        assert_eq!(rt2.snapshot().unwrap()["Tags"]["value"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -383,7 +383,7 @@ var __host = (function () {
     this.buttonPosition=0;
     this.buttonAlignX=50;
     this.buttonAlignY=50;
-    this.items=x.items||[];
+    this._items=x.items||[];
     this.exportValues=x.export_values||['Yes'];
     const defaultWidgetFlags=displayFlags(xDisplay,4);
     const rawWidgets=x.widgets||[];
@@ -441,13 +441,19 @@ var __host = (function () {
   Object.defineProperties(Field.prototype,{
     value:{
       enumerable:true,
-      get(){return this._numVal;},
+      // A script may edit the returned selection and assign it back. Do not
+      // let the edit mutate the previous value before the setter compares it.
+      get(){return Array.isArray(this._numVal)?this._numVal.slice():this._numVal;},
       set(v){
         const f=this,xKind=f._kind,xFlags=f._exportFlags,n=f.name;
         if(v===undefined||v===null||(typeof v==='object'&&!(xKind==='Ch'&&xFlags&2097152&&Array.isArray(v))))v=String(v);
         if(xKind==='Btn'&&!(xFlags&65536)&&v==='')v='Off';
+        // Clearing an already empty multiselect must not create a scalar /V.
+        if(v===''&&Array.isArray(f._raw)&&!f._raw.length)v=[];
+        if(Array.isArray(v))v=v.map(String);
         if(typeof v==='string'&&xKind==='Tx')v=textValue(f,v);
-        if(!f._richText&&!f._importInput&&String(f._raw)===String(v)){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
+        const unchanged=Array.isArray(v)||Array.isArray(f._raw)?sameItems(f._raw,v):String(f._raw)===String(v);
+        if(!f._richText&&!f._importInput&&unchanged){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
         if(data.trace&&data.trace.includes(n))__log(n+': '+String(f._raw)+' -> '+String(v)+'\n'+new Error().stack);
         const nested=assigning.has(n),crossCalculation=calculating&&globalThis.event&&event.type==='Field'&&event.target!==f;
         if(nested&&!crossCalculation){
@@ -492,7 +498,9 @@ var __host = (function () {
       }
     },
     valueAsString:{get(){return String(this._raw);}},
-    numItems:{get(){return this.items.length;}},
+    // Keep editable option pairs separate from the field until setItems commits them.
+    items:{get(){return cloneVal(this._items);}},
+    numItems:{get(){return this._items.length;}},
     defaultStyle:{
       enumerable:true,
       get(){if(this._kind!=='Tx'||!this._richText)return invalidFieldGet();return cloneVal(ensureDefaultStyle(this));},
@@ -657,7 +665,7 @@ var __host = (function () {
     },
     currentValueIndices:{
       get(){
-        const items=this.items;
+        const items=this._items;
         if(!items.length)return (this._exportFlags&2097152)?[]:-1;
         const val=this.value;
         const values=Array.isArray(val)?val:[val];
@@ -680,7 +688,7 @@ var __host = (function () {
       },
       set(v){
         const ids=Array.isArray(v)?v:[v];
-        if(ids.some(i=>!Number.isInteger(Number(i))||Number(i)<0||Number(i)>=this.items.length))throw Error('Invalid choice index');
+        if(ids.some(i=>!Number.isInteger(Number(i))||Number(i)<0||Number(i)>=this._items.length))throw Error('Invalid choice index');
         this.value=(this._exportFlags&2097152)?ids.map(i=>this.getItemAt(Number(i),true)):this.getItemAt(Number(ids[0]),true);
       }
     },
@@ -710,11 +718,16 @@ var __host = (function () {
   });
 
   Object.assign(Field.prototype,{
-    getItemAt(i,exportValue){const v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v;},
-    setItems(items){const next=items.slice();if(!sameItems(this.items,next)){revision++;markFieldDirty(this);}this.items=next;},
-    clearItems(){if(this.items.length){revision++;markFieldDirty(this);}this.items=[];},
-    insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);revision++;markFieldDirty(this);},
-    deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length){revision++;markFieldDirty(this);}},
+    getItemAt(i,exportValue){const v=this._items[i];return Array.isArray(v)?v[exportValue?0:1]:v;},
+    setItems(items){
+      if(!Array.isArray(items))throw new TypeError('setItems expects an array');
+      if(sameItems(this._items,items))return;
+      this._items=cloneVal(items);
+      revision++;markFieldDirty(this);
+    },
+    clearItems(){if(this._items.length){revision++;markFieldDirty(this);}this._items=[];},
+    insertItemAt(label,exp,i){this._items.splice(i===undefined?this._items.length:i,0,exp===undefined?label:[exp,label]);revision++;markFieldDirty(this);},
+    deleteItemAt(i){const removed=this._items.splice(i,1);if(removed.length){revision++;markFieldDirty(this);}},
     checkThisBox(i,on){this.value=on?(this.exportValues[i]||'Yes'):'Off';},
     isBoxChecked(i){return String(this._raw)===(this.exportValues[i]||'Yes')?1:0;},
     setAction(type,code){
@@ -899,8 +912,8 @@ var __host = (function () {
   function choiceItemMatch(f,value){
     if(f.type!=='combobox'&&f.type!=='listbox')return null;
     const target=String(value);
-    for(let i=0;i<f.items.length;i++){
-      const item=f.items[i];
+    for(let i=0;i<f._items.length;i++){
+      const item=f._items[i];
       if(Array.isArray(item)){
         const exp=String(item[0]),label=String(item.length>1?item[1]:item[0]);
         if(exp===target||label===target)return {change:label,changeEx:exp};
@@ -1013,8 +1026,10 @@ var __host = (function () {
           const f=ensureField(n);
           if(!f)throw Error('Missing calculation target '+n);
           if(f._actions.C){
-            const e=eventRun(f,'C',f.value);
-            if(e.rc)f.value=e.value;
+            const original=f.value;
+            const e=eventRun(f,'C',original);
+            // Calculate exposes selections as text. Keep the array if that text is unchanged.
+            if(e.rc)f.value=Array.isArray(original)&&e.value===String(original)?original:e.value;
           }
         }
         if(++passes>8)throw Error('calculation did not settle');
@@ -1238,7 +1253,7 @@ var __host = (function () {
       submitName:f._submitName,
       readonly:f._readonly,
       editable:f.type==='combobox'&&!!(f._exportFlags&262144),
-      items:f.items
+      items:f._items
     };
   }
   function getFieldFast(n){
