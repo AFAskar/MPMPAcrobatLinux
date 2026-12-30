@@ -448,7 +448,7 @@ var __host = (function () {
         const f=this,xKind=f._kind,xFlags=f._exportFlags,n=f.name;
         if(v===undefined||v===null||(typeof v==='object'&&!(xKind==='Ch'&&xFlags&2097152&&Array.isArray(v))))v=String(v);
         if(xKind==='Btn'&&!(xFlags&65536)&&v==='')v='Off';
-        if(Array.isArray(v))v=v.slice();
+        if(Array.isArray(v))v=v.map(String);
         if(typeof v==='string'&&xKind==='Tx')v=textValue(f,v);
         const unchanged=Array.isArray(v)||Array.isArray(f._raw)?sameItems(f._raw,v):String(f._raw)===String(v);
         if(!f._richText&&!f._importInput&&unchanged){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
@@ -1022,8 +1022,10 @@ var __host = (function () {
           const f=ensureField(n);
           if(!f)throw Error('Missing calculation target '+n);
           if(f._actions.C){
-            const e=eventRun(f,'C',f.value);
-            if(e.rc)f.value=e.value;
+            const original=f.value;
+            const e=eventRun(f,'C',original);
+            // Calculate exposes selections as text. Keep the array if that text is unchanged.
+            if(e.rc)f.value=Array.isArray(original)&&e.value===String(original)?original:e.value;
           }
         }
         if(++passes>8)throw Error('calculation did not settle');
