@@ -3520,6 +3520,10 @@ mod action_tests {
             rt.eval("getField('Tags').currentValueIndices").unwrap(),
             json!([0, 2])
         );
+        // Editing a selection in place must still reach the delta snapshot.
+        rt.eval("var tags=getField('Tags'), v=tags.value; v.pop(); tags.value=v; v.push('c');")
+            .unwrap();
+        assert_eq!(rt.snapshot().unwrap()["Tags"]["value"], json!(["a"]));
         rt.eval("getField('Tags').currentValueIndices = [0, 1]")
             .unwrap();
         assert_eq!(

@@ -441,13 +441,17 @@ var __host = (function () {
   Object.defineProperties(Field.prototype,{
     value:{
       enumerable:true,
-      get(){return this._numVal;},
+      // A script may edit the returned selection and assign it back. Do not
+      // let the edit mutate the previous value before the setter compares it.
+      get(){return Array.isArray(this._numVal)?this._numVal.slice():this._numVal;},
       set(v){
         const f=this,xKind=f._kind,xFlags=f._exportFlags,n=f.name;
         if(v===undefined||v===null||(typeof v==='object'&&!(xKind==='Ch'&&xFlags&2097152&&Array.isArray(v))))v=String(v);
         if(xKind==='Btn'&&!(xFlags&65536)&&v==='')v='Off';
+        if(Array.isArray(v))v=v.slice();
         if(typeof v==='string'&&xKind==='Tx')v=textValue(f,v);
-        if(!f._richText&&!f._importInput&&String(f._raw)===String(v)){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
+        const unchanged=Array.isArray(v)||Array.isArray(f._raw)?sameItems(f._raw,v):String(f._raw)===String(v);
+        if(!f._richText&&!f._importInput&&unchanged){reformat(f,calculating&&globalThis.event&&event.name==='Calculate'&&event.target!==f);return;}
         if(data.trace&&data.trace.includes(n))__log(n+': '+String(f._raw)+' -> '+String(v)+'\n'+new Error().stack);
         const nested=assigning.has(n),crossCalculation=calculating&&globalThis.event&&event.type==='Field'&&event.target!==f;
         if(nested&&!crossCalculation){
@@ -711,7 +715,7 @@ var __host = (function () {
 
   Object.assign(Field.prototype,{
     getItemAt(i,exportValue){const v=this.items[i];return Array.isArray(v)?v[exportValue?0:1]:v;},
-    setItems(items){const next=items.slice();if(!sameItems(this.items,next)){revision++;markFieldDirty(this);}this.items=next;},
+    setItems(items){const next=items.slice();if(items===this.items||!sameItems(this.items,next)){revision++;markFieldDirty(this);}this.items=next;},
     clearItems(){if(this.items.length){revision++;markFieldDirty(this);}this.items=[];},
     insertItemAt(label,exp,i){this.items.splice(i===undefined?this.items.length:i,0,exp===undefined?label:[exp,label]);revision++;markFieldDirty(this);},
     deleteItemAt(i){const removed=this.items.splice(i,1);if(removed.length){revision++;markFieldDirty(this);}},
