@@ -3020,7 +3020,7 @@ mod tests {
         });
         let beta_field = doc.add_object(dictionary! {
             "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
-            "T" => Object::string_literal("Other"),
+            "T" => Object::string_literal("__proto__"),
             "V" => Object::string_literal("beta-default"),
             "Rect" => vec![10.into(), 670.into(), 120.into(), 690.into()],
             "P" => beta_page, "F" => 4,
@@ -3283,7 +3283,7 @@ mod tests {
             json!({
                 "hadTemplateDataGlobal":false, "scriptAfterShadow":true,
                 "alphaBefore":true, "betaBefore":true, "listed":"Alpha,Beta",
-                "missingNull":true, "protoNull":true, "fieldOrder":"Note,Other,__structure",
+                "missingNull":true, "protoNull":true, "fieldOrder":"Note,__proto__,__structure",
                 "skippedInvalid":true, "cached":true, "betaStillLazy":true,
                 "p1":"edited", "p2":"tpl-default", "sharedAdded":true,
                 "unknownThrew":true, "protoThrew":true
@@ -3292,10 +3292,15 @@ mod tests {
 
         // A field called __structure must coexist with the spawn journal on
         // both the save and print paths.
-        rt.eval("getField('__structure').value='edited'").unwrap();
+        rt.eval("getField('__structure').value='edited';getField('__proto__').value='other'")
+            .unwrap();
         let full = serde_json::from_str(&rt.raw("__host.snapshot()").unwrap()).unwrap();
         for state in [rt.snapshot().unwrap(), full] {
             assert_eq!(state["__structure"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                state[crate::pdf::snapshot_key("__proto__").as_ref()]["value"],
+                "other"
+            );
             assert_eq!(
                 state[crate::pdf::snapshot_key("__structure").as_ref()]["value"],
                 "edited"
