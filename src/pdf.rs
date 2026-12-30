@@ -3574,10 +3574,16 @@ mod action_tests {
             rt2.eval("getField('Tags').currentValueIndices").unwrap(),
             json!([0, 1])
         );
+        // An unchanged option list must leave the reopened field clean.
+        assert_eq!(
+            rt2.eval("var tags=getField('Tags'), opts=tags.items, rev=__host.revision; tags.setItems(opts); __host.revision===rev").unwrap(),
+            json!(true)
+        );
         // A label edit alone must dirty a freshly reopened field.
-        rt2.eval("var tags=getField('Tags'), opts=tags.items.slice(); opts[0][1]='Only'; tags.setItems(opts)")
-            .unwrap();
+        rt2.eval("opts[0][1]='Only'; tags.setItems(opts)").unwrap();
         assert_eq!(rt2.snapshot().unwrap()["Tags"]["items"][0][1], "Only");
+        rt2.eval("tags.value=[]; tags.value=''").unwrap();
+        assert_eq!(rt2.snapshot().unwrap()["Tags"]["value"], json!([]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
