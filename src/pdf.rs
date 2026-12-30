@@ -22,6 +22,20 @@ use std::{
 };
 use structure::Template;
 
+// Snapshot metadata occupies the double-underscore namespace. Escape field
+// names there injectively, including names already starting with three underscores.
+// Keep the full snapshot in acrobat.js in sync with the delta snapshot.
+pub(crate) fn snapshot_key<'a>(
+    name: impl Into<std::borrow::Cow<'a, str>>,
+) -> std::borrow::Cow<'a, str> {
+    let name = name.into();
+    if name.starts_with("__") {
+        format!("_{name}").into()
+    } else {
+        name
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Widget {
     pub id: ObjectId,
@@ -1564,7 +1578,7 @@ impl Pdf {
             None => Box::new(fields.iter()),
         };
         for (name, f) in field_iter {
-            let Some(s) = state.get(name) else {
+            let Some(s) = state.get(snapshot_key(name).as_ref()) else {
                 bail!("state lost field {name}")
             };
             if s.get("__unchanged").and_then(Value::as_bool) == Some(true) {
